@@ -1,0 +1,21 @@
+{
+  "meta": {
+    "timestamp": "2026-11-29T18:56:58+0800",
+    "python": "3.12.10",
+    "platform": "Windows-11-10.0.26200-SP0",
+    "loc_mode": "raw_physical_lines"
+  },
+  "code_files": 139,
+  "code_loc": 47056,
+  "json_files": 24,
+  "json_bytes": 110701,
+  "test_files": 117,
+  "test_loc": 47389,
+  "cases": 2774,
+  "elapsed_s": 318.4,
+  "skipped": 2,
+  "failed": 1,
+  "failure_names": [
+    "test_m2_review_fixes.TestAgentCooperativeCancel.test_cancel_hit_returns_partial_quickly_and_stops_calls"
+  ]
+}

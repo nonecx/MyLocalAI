@@ -27,7 +27,7 @@ archive/
 nul
 
 # æ¡£æ¡ˆåº“æ•°æ®æ–‡ä»¶ï¼ˆM1-3ï¼‰
-data/
+/data/
 .vscode/
 
 # Office ÁÙÊ±ËøÎÄ¼ş£¨WPS/Word ´ò¿ª docx Ê±Éú³É£©
@@ -35,3 +35,11 @@ data/
 
 # ÂÛÎÄ DOCX Îª¿ÉÑ¡µ¼³ö£¨docs/paper/experiments/make_docx.py Éú³É£©£¬²»Èë¿â
 docs/paper/*.docx
+# paper experiment local artifacts (models_experiment.json / api_runs.jsonl) - not tracked
+docs/paper/data/models_experiment.json
+docs/paper/data/api_runs.jsonl
+# paper build artifacts
+docs/paper/main.aux
+docs/paper/main.out
+docs/paper/main.log
+docs/paper/main.txt

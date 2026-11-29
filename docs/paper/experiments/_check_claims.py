@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import json
+import statistics
 import sys
 from pathlib import Path
 
@@ -44,12 +45,44 @@ def main() -> int:
     print(json.dumps({k: tests[k] for k in ("code_files", "code_loc", "json_files", "test_files",
                                             "test_loc", "cases", "elapsed_s", "skipped", "failed")},
                      ensure_ascii=False))
+    print("loc_mode =", tests.get("meta", {}).get("loc_mode"))
+
+    print("\n== 指纹口径 ==")
+    fp = det["fingerprint"]
+    print(json.dumps({k: fp.get(k) for k in ("pipeline", "threshold", "threshold_source",
+                                             "shingle_size", "precision", "recall")},
+                     ensure_ascii=False))
+
+    print("\n== bucket 实测（论文 §3.3 括号句的依据） ==")
+    print(json.dumps(det["verdict"].get("bucket_examples"), ensure_ascii=False))
 
     print("\n== API ==")
     print(json.dumps({"cold": api["cold_latency_s"], "warm": api["warm_latency_s"],
                       "identical": api["warm_cache_hit_identical"], "degraded": api["degraded_items"],
                       "tokens": api["total_tokens"], "drift": api["no_cache_drift"],
                       "conc": api["concurrency"]["upstream"]["requests"]}, ensure_ascii=False))
+
+    warm_vals = [r["warm"]["latency_s"] for r in api["records"] if r["warm"].get("latency_s") is not None]
+    recomputed = statistics.fmean(warm_vals) if warm_vals else None
+    claimed = api["warm_latency_s"].get("mean")
+    if recomputed is not None and claimed is not None:
+        ok = abs(recomputed - claimed) <= 0.01
+        print(f"\n== warm 均值一致性 == 汇总段 mean={claimed} records 重算={recomputed:.4f} "
+              f"-> {'CONSISTENT' if ok else 'MISMATCH（统计段与逐条记录不一致，禁止用于论文）'}")
+
+    inj_path = DATA / "injection.json"
+    if inj_path.exists():
+        inj = json.loads(inj_path.read_text(encoding="utf-8"))
+        print("\n== 注入实验 ==")
+        print(json.dumps({k: inj[k] for k in ("n_runs", "changed_rate", "by_payload",
+                                              "emotion_shift_mean", "emotion_shift_max")},
+                         ensure_ascii=False))
+    base_path = DATA / "baseline.json"
+    if base_path.exists():
+        base = json.loads(base_path.read_text(encoding="utf-8"))
+        print("\n== 基线对照 ==")
+        print(json.dumps({k: base[k] for k in ("n_calls", "self_consistent_items", "rubric_agreement",
+                                               "label_distribution")}, ensure_ascii=False))
     return 0
 
 
