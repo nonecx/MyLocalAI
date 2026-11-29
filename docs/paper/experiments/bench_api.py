@@ -122,7 +122,7 @@ def main():
     no_cache = []
     started = time.strftime("%Y-%m-%dT%H:%M:%S%z")
     meta = {"started": started, "model": L.get_model(), "provider": L.get_provider(),
-            "base_url": L.get_base_url(), "limit": len(items), "deadline_s": args.deadline}
+            "limit": len(items), "deadline_s": args.deadline}
 
     if args.skip_baseline:
         previous = json.loads((DATA / "api_summary.json").read_text(encoding="utf-8"))

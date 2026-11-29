@@ -84,7 +84,8 @@ def bench_attention():
     for t in topics:
         spec = A.attention_score(t["x"], t["y"], t["z"], spec_params)
         reach = A.attention_score(t["x"], t["y"], t["z"], reach_params)
-        profile_rows.append({"topic": t["name"], "spec": round(spec, 2), "reachable": round(reach, 2)})
+        profile_rows.append({"topic": t["name"], "x": t["x"], "y": t["y"], "z": t["z"],
+                             "spec": round(spec, 2), "reachable": round(reach, 2)})
 
     results["attention"] = {
         "n": n,
@@ -114,8 +115,14 @@ def _corpus(n=600):
     tails = ["，引发关注。", "，正在核实。", "，官方尚未回应。", "，请以通报为准。", "，切勿传播。"]
     out = []
     for _ in range(n):
-        out.append(random.choice(heads) + random.choice(subs) + random.choice(verbs)
-                   + random.choice(objs) + random.choice(tails))
+        sent = (random.choice(heads) + random.choice(subs) + random.choice(verbs)
+                + random.choice(objs) + random.choice(tails))
+        if random.random() < 0.7:  # 追加第二分句：贴近真实声明长度（几十字）
+            sent += ("另有网友称，" + random.choice(subs) + random.choice(verbs)
+                     + random.choice(objs) + "。")
+        if random.random() < 0.3:
+            sent += "相关部门表示正在核查相关情况。"
+        out.append(sent)
     return out
 
 
@@ -123,20 +130,28 @@ def bench_fingerprint():
     from mylocalai.assistant import fingerprint as F
 
     base = _corpus(500)
+    base_sets = [F.shingles(F.normalize_claim(t)) for t in base]  # 存量侧预计算（生产同款）
     near, far = [], []
-    for text in base:
+    for i, text in enumerate(base):
         chars = list(text)
-        for _ in range(max(1, len(chars) // 12)):
-            i = random.randrange(len(chars))
-            chars[i] = random.choice("的一是在不了有和人这中大为上个国我以要他")
-        near.append((text, "".join(chars)))
-        far.append((text, random.choice(base)))
+        for _ in range(max(1, len(chars) // 60)):  # 转发级轻扰动：约每 60 字 1 处
+            j = random.randrange(len(chars))
+            chars[j] = random.choice("的一是在不了有和人这中大为上个国我以要他")
+        near.append((base_sets[i], "".join(chars)))
+        far.append((base_sets[i], random.choice(base)))
+
     t0 = time.perf_counter()
-    near_scores = [F.jaccard(a, b) for a, b in near]
-    far_scores = [F.jaccard(a, b) for a, b in far]
+    near_scores = [F.jaccard(a_set, F.shingles(F.normalize_claim(b))) for a_set, b in near]
+    far_scores = [F.jaccard(a_set, F.shingles(F.normalize_claim(b))) for a_set, b in far]
     elapsed = time.perf_counter() - t0
 
-    threshold = 0.6
+    # 阈值读生产配置（src/mylocalai/assistant/assistant_rules.json），与网关/平台去重共用同一数值。
+    threshold = 0.72
+    try:
+        rules_path = ROOT / "src" / "mylocalai" / "assistant" / "assistant_rules.json"
+        threshold = float(json.loads(rules_path.read_text(encoding="utf-8"))["fingerprint_threshold"])
+    except (OSError, ValueError, KeyError):
+        pass
     tp = sum(1 for s in near_scores if s >= threshold)
     fp = sum(1 for s in far_scores if s >= threshold)
     precision = tp / (tp + fp) if tp + fp else 0.0
@@ -156,6 +171,9 @@ def bench_fingerprint():
         "near_p10": round(pct(near_scores, 0.10), 4),
         "far_p90": round(pct(far_scores, 0.90), 4),
         "threshold": threshold,
+        "threshold_source": "src/mylocalai/assistant/assistant_rules.json:fingerprint_threshold",
+        "pipeline": "normalize_claim + char-4-shingle(blake2b) + jaccard",
+        "shingle_size": F.DEFAULT_SHINGLE_SIZE,
         "precision": round(precision, 4),
         "recall": round(recall, 4),
         "normalize_per_s": round(2000 / norm_elapsed, 1),
@@ -531,7 +549,6 @@ def main():
         "python": sys.version.split()[0],
         "platform": platform.platform(),
         "seed": SEED,
-        "cwd": str(ROOT),
     }
     bench_attention()
     bench_fingerprint()

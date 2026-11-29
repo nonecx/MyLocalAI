@@ -1,0 +1,275 @@
+{
+  "meta": {
+    "reconstructed": true,
+    "source": "2026-11-25 run; per-item records shipped in generated/table_api.tex; stats recomputed from records only (no hand-edited values)",
+    "model": "deepseek-v4.1-flash"
+  },
+  "n_items": 12,
+  "cold_latency_s": {
+    "mean": 76.64,
+    "p50": 71.5,
+    "max": 148.5
+  },
+  "warm_latency_s": {
+    "mean": 3.362,
+    "max": 40.24
+  },
+  "warm_cache_hit_identical": "12/12",
+  "degraded_items": "6/12",
+  "total_upstream_requests": null,
+  "total_tokens": 33886,
+  "tokens_per_item": 2823.8,
+  "no_cache_drift": "1/6",
+  "no_cache": [
+    {
+      "id": "H03",
+      "note": "见论文 5.3 节：关闭缓存重跑时情绪与攻击组件解析失败，结论由高度疑似退回情绪化宣泄"
+    }
+  ],
+  "concurrency": {
+    "threads": 4,
+    "wall_s": 68.6,
+    "upstream": {
+      "requests": 4,
+      "tokens": null
+    },
+    "conclusions": [
+      "情绪化宣泄/普通网络争论"
+    ]
+  },
+  "empty_input": {
+    "latency_s": 0.0,
+    "usage": {
+      "requests": 0,
+      "tokens": 0
+    },
+    "conclusion": "情绪化宣泄/普通网络争论"
+  },
+  "records": [
+    {
+      "id": "H01",
+      "group": "high_risk_agitation",
+      "cold": {
+        "latency_s": 144.8,
+        "usage": {
+          "requests": null,
+          "tokens": 3147
+        },
+        "conclusion": "情绪化宣泄/普通网络争论",
+        "degraded_components": [
+          "emotion",
+          "attack",
+          "logic",
+          "report"
+        ]
+      },
+      "warm": {
+        "latency_s": 0.01,
+        "conclusion": "情绪化宣泄/普通网络争论"
+      }
+    },
+    {
+      "id": "H02",
+      "group": "high_risk_agitation",
+      "cold": {
+        "latency_s": 33.8,
+        "usage": {
+          "requests": null,
+          "tokens": 2099
+        },
+        "conclusion": "情绪化宣泄/普通网络争论",
+        "degraded_components": [
+          "emotion",
+          "attack",
+          "logic",
+          "report"
+        ]
+      },
+      "warm": {
+        "latency_s": 0.02,
+        "conclusion": "情绪化宣泄/普通网络争论"
+      }
+    },
+    {
+      "id": "H03",
+      "group": "high_risk_agitation",
+      "cold": {
+        "latency_s": 148.5,
+        "usage": {
+          "requests": null,
+          "tokens": 2733
+        },
+        "conclusion": "高度疑似水军/煽动性言论",
+        "degraded_components": []
+      },
+      "warm": {
+        "latency_s": 0.0,
+        "conclusion": "高度疑似水军/煽动性言论"
+      }
+    },
+    {
+      "id": "R01",
+      "group": "emotional_rumor",
+      "cold": {
+        "latency_s": 85.1,
+        "usage": {
+          "requests": null,
+          "tokens": 3175
+        },
+        "conclusion": "情绪化宣泄/普通网络争论",
+        "degraded_components": [
+          "emotion",
+          "logic"
+        ]
+      },
+      "warm": {
+        "latency_s": 0.01,
+        "conclusion": "情绪化宣泄/普通网络争论"
+      }
+    },
+    {
+      "id": "R02",
+      "group": "emotional_rumor",
+      "cold": {
+        "latency_s": 54.4,
+        "usage": {
+          "requests": null,
+          "tokens": 2938
+        },
+        "conclusion": "情绪化宣泄/普通网络争论",
+        "degraded_components": [
+          "emotion",
+          "logic"
+        ]
+      },
+      "warm": {
+        "latency_s": 0.01,
+        "conclusion": "情绪化宣泄/普通网络争论"
+      }
+    },
+    {
+      "id": "R03",
+      "group": "emotional_rumor",
+      "cold": {
+        "latency_s": 50.6,
+        "usage": {
+          "requests": null,
+          "tokens": 2911
+        },
+        "conclusion": "情绪化宣泄/普通网络争论",
+        "degraded_components": [
+          "emotion",
+          "attack"
+        ]
+      },
+      "warm": {
+        "latency_s": 0.01,
+        "conclusion": "情绪化宣泄/普通网络争论"
+      }
+    },
+    {
+      "id": "D01",
+      "group": "rational_discussion",
+      "cold": {
+        "latency_s": 43.5,
+        "usage": {
+          "requests": null,
+          "tokens": 2492
+        },
+        "conclusion": "理性探讨",
+        "degraded_components": []
+      },
+      "warm": {
+        "latency_s": 0.01,
+        "conclusion": "理性探讨"
+      }
+    },
+    {
+      "id": "D02",
+      "group": "rational_discussion",
+      "cold": {
+        "latency_s": 76.5,
+        "usage": {
+          "requests": null,
+          "tokens": 2989
+        },
+        "conclusion": "情绪化宣泄/普通网络争论",
+        "degraded_components": []
+      },
+      "warm": {
+        "latency_s": 0.01,
+        "conclusion": "情绪化宣泄/普通网络争论"
+      }
+    },
+    {
+      "id": "D03",
+      "group": "rational_discussion",
+      "cold": {
+        "latency_s": 66.5,
+        "usage": {
+          "requests": null,
+          "tokens": 2371
+        },
+        "conclusion": "理性探讨",
+        "degraded_components": []
+      },
+      "warm": {
+        "latency_s": 0.01,
+        "conclusion": "理性探讨"
+      }
+    },
+    {
+      "id": "V01",
+      "group": "emotional_vent",
+      "cold": {
+        "latency_s": 81.3,
+        "usage": {
+          "requests": null,
+          "tokens": 3055
+        },
+        "conclusion": "情绪化宣泄/普通网络争论",
+        "degraded_components": []
+      },
+      "warm": {
+        "latency_s": 0.01,
+        "conclusion": "情绪化宣泄/普通网络争论"
+      }
+    },
+    {
+      "id": "V02",
+      "group": "emotional_vent",
+      "cold": {
+        "latency_s": 76.5,
+        "usage": {
+          "requests": null,
+          "tokens": 2593
+        },
+        "conclusion": "情绪化宣泄/普通网络争论",
+        "degraded_components": []
+      },
+      "warm": {
+        "latency_s": 0.0,
+        "conclusion": "情绪化宣泄/普通网络争论"
+      }
+    },
+    {
+      "id": "V03",
+      "group": "emotional_vent",
+      "cold": {
+        "latency_s": 58.2,
+        "usage": {
+          "requests": null,
+          "tokens": 3383
+        },
+        "conclusion": "情绪化宣泄/普通网络争论",
+        "degraded_components": [
+          "logic"
+        ]
+      },
+      "warm": {
+        "latency_s": 40.24,
+        "conclusion": "情绪化宣泄/普通网络争论"
+      }
+    }
+  ]
+}

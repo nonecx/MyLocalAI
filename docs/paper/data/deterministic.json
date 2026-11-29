@@ -1,0 +1,329 @@
+{
+  "meta": {
+    "timestamp": "2026-11-29T18:50:17+0800",
+    "python": "3.12.10",
+    "platform": "Windows-11-10.0.26200-SP0",
+    "seed": 20261125
+  },
+  "attention": {
+    "n": 20000,
+    "elapsed_s": 0.235,
+    "throughput_per_s": 85002.4,
+    "bounds_ok": true,
+    "min": 9.547192675054845,
+    "max": 91.59771174745781,
+    "mean": 69.182,
+    "monotonic_checks": 15000,
+    "monotonic_violations": 0,
+    "anchors": {
+      "E(100,1e5,1e3)": 50.34150438181814,
+      "E(0,0,0)": 6.999997550849457e-05,
+      "E(1e12,1e12,1e12)": 91.93847452453814,
+      "E(1e300,1e300,1e300)": 99.99999999999999
+    },
+    "s66": 1.541157,
+    "profile_rows": [
+      {
+        "topic": "老干妈回应AI裁员传闻",
+        "x": 30,
+        "y": 48316000,
+        "z": 149,
+        "spec": 54.81,
+        "reachable": 55.03
+      },
+      {
+        "topic": "台湾艺人阿雅公开表态",
+        "x": 5,
+        "y": 12506705,
+        "z": 302,
+        "spec": 51.56,
+        "reachable": 50.93
+      },
+      {
+        "topic": "长鑫存储拒绝苹果",
+        "x": 11,
+        "y": 13822047,
+        "z": 42,
+        "spec": 49.82,
+        "reachable": 48.74
+      },
+      {
+        "topic": "承包户花生地遭捡拾",
+        "x": 3,
+        "y": 2067344,
+        "z": 129,
+        "spec": 46.85,
+        "reachable": 45.86
+      },
+      {
+        "topic": "男子出狱案二审",
+        "x": 6,
+        "y": 3766947,
+        "z": 1,
+        "spec": 41.75,
+        "reachable": 38.19
+      }
+    ],
+    "profile_warnings": [
+      [],
+      []
+    ]
+  },
+  "fingerprint": {
+    "pairs": 1000,
+    "elapsed_s": 0.189,
+    "pairs_per_s": 5278.4,
+    "near_mean": 0.7741,
+    "far_mean": 0.0719,
+    "near_p10": 0.619,
+    "far_p90": 0.1875,
+    "threshold": 0.72,
+    "threshold_source": "src/mylocalai/assistant/assistant_rules.json:fingerprint_threshold",
+    "pipeline": "normalize_claim + char-4-shingle(blake2b) + jaccard",
+    "shingle_size": 4,
+    "precision": 1.0,
+    "recall": 0.854,
+    "normalize_per_s": 18780.9
+  },
+  "tiering": {
+    "combos": 189,
+    "elapsed_s": 0.164243,
+    "mismatches": 0,
+    "distribution": {
+      "理性探讨": 21,
+      "情绪化宣泄/普通网络争论": 135,
+      "疑似情绪化谣言": 26,
+      "高度疑似水军/煽动性言论": 7
+    },
+    "thresholds": [
+      7.0,
+      5.0
+    ],
+    "boundary": {
+      "6.99/弱": "疑似情绪化谣言",
+      "7.00/弱/高": "高度疑似水军/煽动性言论",
+      "7.00/弱/中": "疑似情绪化谣言",
+      "5.00/弱": "疑似情绪化谣言",
+      "4.99/弱": "情绪化宣泄/普通网络争论",
+      "强/低": "理性探讨"
+    }
+  },
+  "verdict": {
+    "n": 20000,
+    "elapsed_s": 41.853,
+    "throughput_per_s": 477.9,
+    "rules_load_ms_per_call": 2.2295,
+    "violations": 0,
+    "no_claim_cap_checked": 2965,
+    "no_claim_cap_ok": 2965,
+    "evidence_anchor_checked": 5187,
+    "evidence_anchor_ok": 5187,
+    "label_distribution": {
+      "无可核实陈述": 13008,
+      "高风险谣言": 5259,
+      "疑似谣言": 1350,
+      "存疑待核实": 260,
+      "低风险": 123
+    },
+    "thresholds": [
+      70,
+      45,
+      25
+    ],
+    "bucket_examples": {
+      "5": 4,
+      "6": 6,
+      "7": 6,
+      "8": 8,
+      "9": 8,
+      "10": 10.0
+    }
+  },
+  "guard": {
+    "cases": 17,
+    "elapsed_s": 0.005453,
+    "matched": 17,
+    "rows": [
+      {
+        "name": "合法输出",
+        "outcome": "accepted",
+        "ok": true,
+        "degraded": false,
+        "dropped": 0,
+        "truncated": false,
+        "expect": "accepted"
+      },
+      {
+        "name": "非对象",
+        "outcome": "rejected",
+        "ok": true,
+        "reason": "模型输出不是 JSON 对象（实际是 list），无法做深读",
+        "expect": "rejected"
+      },
+      {
+        "name": "applicable 非布尔",
+        "outcome": "rejected",
+        "ok": true,
+        "reason": "applicable 必须是布尔值（实际是 str）",
+        "expect": "rejected"
+      },
+      {
+        "name": "applicable=false 出口",
+        "outcome": "accepted",
+        "ok": true,
+        "degraded": false,
+        "dropped": 0,
+        "truncated": false,
+        "expect": "exit"
+      },
+      {
+        "name": "清单外议题改判 other",
+        "outcome": "accepted",
+        "ok": true,
+        "degraded": false,
+        "dropped": 0,
+        "truncated": false,
+        "expect": "remapped"
+      },
+      {
+        "name": "证据编号全部无效",
+        "outcome": "rejected",
+        "ok": true,
+        "reason": "全部议题标签都未通过校验（无有效证据或不在清单内）",
+        "expect": "rejected"
+      },
+      {
+        "name": "仅 L3 无支撑",
+        "outcome": "accepted",
+        "ok": true,
+        "degraded": true,
+        "dropped": 2,
+        "truncated": false,
+        "expect": "degraded"
+      },
+      {
+        "name": "具体主体归因",
+        "outcome": "accepted",
+        "ok": true,
+        "degraded": true,
+        "dropped": 1,
+        "truncated": false,
+        "expect": "degraded"
+      },
+      {
+        "name": "以偏概全",
+        "outcome": "accepted",
+        "ok": true,
+        "degraded": true,
+        "dropped": 1,
+        "truncated": false,
+        "expect": "degraded"
+      },
+      {
+        "name": "预测性表述",
+        "outcome": "accepted",
+        "ok": true,
+        "degraded": true,
+        "dropped": 1,
+        "truncated": false,
+        "expect": "degraded"
+      },
+      {
+        "name": "反方命中禁词",
+        "outcome": "rejected",
+        "ok": true,
+        "reason": "缺少 counter_reading（反方解读），而规则要求必填",
+        "expect": "rejected"
+      },
+      {
+        "name": "缺反方解读",
+        "outcome": "rejected",
+        "ok": true,
+        "reason": "缺少 counter_reading（反方解读），而规则要求必填",
+        "expect": "rejected"
+      },
+      {
+        "name": "超字数上限",
+        "outcome": "accepted",
+        "ok": true,
+        "degraded": false,
+        "dropped": 0,
+        "truncated": true,
+        "expect": "truncated"
+      },
+      {
+        "name": "标签超上限",
+        "outcome": "accepted",
+        "ok": true,
+        "degraded": false,
+        "dropped": 0,
+        "truncated": false,
+        "expect": "capped"
+      },
+      {
+        "name": "置信度非法",
+        "outcome": "accepted",
+        "ok": true,
+        "degraded": false,
+        "dropped": 0,
+        "truncated": false,
+        "expect": "low"
+      },
+      {
+        "name": "证据等级非法",
+        "outcome": "accepted",
+        "ok": true,
+        "degraded": false,
+        "dropped": 0,
+        "truncated": false,
+        "expect": "L1"
+      },
+      {
+        "name": "议题为空",
+        "outcome": "rejected",
+        "ok": true,
+        "reason": "issue_tags 缺失或不是非空数组",
+        "expect": "rejected"
+      }
+    ],
+    "banned_patterns": 4,
+    "issues": 40
+  },
+  "resilience": {
+    "single_flight_threads": 8,
+    "single_flight_upstream_calls": 1,
+    "single_flight_wall_s": 0.226,
+    "failure_threads": 6,
+    "failure_upstream_calls": 1,
+    "failure_shared_errors": 6,
+    "cache_off_threads": 4,
+    "cache_off_upstream_calls": 1,
+    "cache_off_sequential_calls": 2,
+    "cache_on_sequential_calls": 1,
+    "cache_stats": {
+      "entries": 1,
+      "hits": 1,
+      "misses": 1,
+      "inflight": 0,
+      "instance": "25216:964929.468000"
+    },
+    "ttl_expired_calls": 2,
+    "attempt_timeout_under_0_5s": 0.5,
+    "remaining_under_0_5s": 0.5,
+    "budget_exhausted_after_0_05s": true
+  },
+  "empty_input": {
+    "latency_s": 0.0,
+    "usage": {
+      "requests": 0,
+      "tokens": 0
+    },
+    "conclusion": "情绪化宣泄/普通网络争论",
+    "degraded": [
+      "emotion",
+      "attack",
+      "logic",
+      "report"
+    ]
+  }
+}
