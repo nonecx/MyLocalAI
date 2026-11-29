@@ -246,7 +246,7 @@ def add_table(doc: Document, caption: str, header: list[str], rows: list[list[st
 def build():
     text = (PAPER / "main.tex").read_text(encoding="utf-8")
 
-    for name in ("generated/numbers.tex", "generated/table_api.tex"):
+    for name in ("generated/numbers.tex", "generated/table_api.tex", "generated/table_topics.tex"):
         content = (PAPER / name).read_text(encoding="utf-8")
         text = text.replace(r"\input{" + name + "}", content)
 

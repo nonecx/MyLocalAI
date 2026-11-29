@@ -8,6 +8,7 @@
 | --- | --- |
 | `main.tex` | 论文正文（XeLaTeX + ctex，17 页；中英文摘要、7 节正文、声明与参考文献） |
 | `main.pdf` | 由 `main.tex` 编译的成品 |
+| `MyLocalAI-论文.docx` | 由 `make_docx.py` 从 `main.tex` 生成的 DOCX 版本，随库提交；**改论文后需重新生成** |
 | `generated/numbers.tex` | 正文所有数字宏，**由脚本从原始 JSON 生成，禁止手改** |
 | `generated/table_api.tex` | 端到端结果表，同样自动生成 |
 | `generated/table_topics.tex` | 五个真实话题的原始计量与两档关注度表，自动生成 |
@@ -99,14 +100,18 @@ arXiv abs 页 / OpenAlex / 出版商与官方网站），**无 FAIL 条目**。�
 
 ## DOCX 说明
 
-DOCX 是可选导出，**不入库**（`docs/paper/*.docx` 已在 `.gitignore` 中），由脚本按需生成：
+DOCX 为**随库提交**的导出物（2026-11-29 起改为入库，`.gitignore` 仅保留 `~$*.docx` 锁文件
+规则），由脚本从 `main.tex` 生成——改完论文必须重新生成并随代码一起提交：
 
 ```powershell
-python docs\paper\experiments\make_docx.py
+.venv\Scripts\python.exe -X utf8 docs\paper\experiments\make_docx.py
 ```
 
-`make_docx.py` 默认写 `MyLocalAI-论文.docx`。若该文件正被 Word/WPS 打开，脚本会改写到
-`MyLocalAI-论文.updated.docx` 并打印告警（不会留下半成品）。关闭阅读器后覆盖重命名即可：
+依赖 `python-docx`（如缺：`.venv\Scripts\python.exe -m pip install python-docx -i
+https://pypi.tuna.tsinghua.edu.cn/simple`）。脚本展开 `generated/*.tex` 宏与三张表，
+图用 `figures/arch-1.png`。`make_docx.py` 默认写 `docs/paper/MyLocalAI-论文.docx`；若该
+文件正被 Word/WPS 打开，脚本会改写到 `MyLocalAI-论文.updated.docx` 并打印告警（不会留下
+半成品）。关闭阅读器后覆盖重命名即可：
 
 ```powershell
 Move-Item 'MyLocalAI-论文.updated.docx' 'MyLocalAI-论文.docx' -Force

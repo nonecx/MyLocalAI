@@ -30,11 +30,10 @@ nul
 /data/
 .vscode/
 
+# paper DOCX export (docs/paper/experiments/make_docx.py output) is tracked; lock files still ignored
 # Office 临时锁文件（WPS/Word 打开 docx 时生成）
 ~$*.docx
 
-# 论文 DOCX 为可选导出（docs/paper/experiments/make_docx.py 生成），不入库
-docs/paper/*.docx
 # paper experiment local artifacts (models_experiment.json / api_runs.jsonl) - not tracked
 docs/paper/data/models_experiment.json
 docs/paper/data/api_runs.jsonl
