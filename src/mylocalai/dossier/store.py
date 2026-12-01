@@ -30,7 +30,7 @@ logger = logging.getLogger("mylocalai.dossier.store")
 __all__ = ["SCHEMA_VERSION", "DEFAULT_DB_PATH", "connect", "migrate",
            "DossierStore", "default_db_path", "title_similarity"]
 
-SCHEMA_VERSION = 12
+SCHEMA_VERSION = 13
 
 #: 顺序迁移：索引 i 的脚本把库从版本 i 升到 i+1。永不修改已发布的条目，只允许追加。
 MIGRATIONS: List[str] = [
@@ -426,6 +426,13 @@ MIGRATIONS: List[str] = [
         payload    TEXT NOT NULL DEFAULT '{}',
         created_at TEXT NOT NULL
     );
+    """,
+    # v13: 深查可观测状态（2026-12-01）。新增字段与既有 feed_entries.status
+    # 正交。旧行留空表示历史未知（不根据旧 status 猜测是否触发或完成深查）。
+    # 仅记录封闭状态与稳定原因码，不存模型错误、URL、密钥或提示词。
+    """
+    ALTER TABLE feed_entries ADD COLUMN deep_status TEXT NOT NULL DEFAULT '';
+    ALTER TABLE feed_entries ADD COLUMN deep_reason TEXT NOT NULL DEFAULT '';
     """,
 ]
 

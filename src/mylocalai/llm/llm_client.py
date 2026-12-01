@@ -43,7 +43,7 @@ import json
 import os
 import re
 import threading
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from mylocalai.llm import llm_cache
 # 顶部直接 import 不会成环：model_registry 刻意不 import 本模块（它抄了一份兜底提供方表），
@@ -979,13 +979,15 @@ def _chat_raw(
     use_cache: bool = True,
     namespace: str = "",
     extra_params: Optional[dict] = None,
+    cache_accept: Optional[Callable[[Tuple[str, str]], bool]] = None,
 ) -> Tuple[str, str]:
     """
     底层对话调用（带缓存与请求级时限），返回 (正文文本, 错误信息)。
 
     缓存：同一段提示词 + 同一批参数在进程内只真正调用一次（TTL/上限见 mylocalai/llm/llm_cache.py）。
       这既省 API，也让"同一文本重复分析"拿到同一个结果——上游不认 seed，只能在调用侧钉住。
-      只缓存成功结果；失败与预算耗尽都不写缓存，下次仍会真正重试。
+      只缓存成功结果；失败与预算耗尽都不写缓存，下次仍会真正重试。`cache_accept` 可进一步
+      限定缓存成功条件；JSON 调用要求正文可解析为对象，也会拒绝不符合条件的既有缓存。
       `use_cache=False` 只跳过读/写缓存，**不跳过 single-flight**（并发同请求仍只算一次），
       用于"同一文本再取一个独立样本"的边界复核（core_judge 的档位边界复核会用）。
       `namespace` 是缓存分区名，见 `_cache_key`：不同链路复用同一份进程内缓存时用它隔开，
@@ -1017,14 +1019,26 @@ def _chat_raw(
     if not key:
         return _chat_raw_providers(system_prompt, user_text, temperature, max_tokens,
                                    enable_thinking, extra_params=extra_params)
-    return llm_cache.call(
-        key,
-        produce=lambda: _chat_raw_providers(system_prompt, user_text, temperature,
-                                            max_tokens, enable_thinking,
-                                            extra_params=extra_params),
-        accept=lambda result: bool(result[0]) and not result[1],
-        use_cache=use_cache,
+    produce = lambda: _chat_raw_providers(
+        system_prompt, user_text, temperature, max_tokens, enable_thinking,
+        extra_params=extra_params)
+    accept = lambda result: (
+        bool(result[0]) and not result[1]
+        and (cache_accept is None or cache_accept(result))
     )
+    if cache_accept is not None:
+        # Existing entries can have been cached by chat_text under the same stable key.
+        # Validate cache hits too, not only new results; bypass a rejected entry while
+        # retaining llm_cache's single-flight behavior, then replace it on valid JSON.
+        if use_cache:
+            hit, cached = llm_cache.get(key)
+            if hit and cache_accept(cached):
+                return cached
+        result = llm_cache.call(key, produce=produce, accept=accept, use_cache=False)
+        if use_cache and accept(result):
+            llm_cache.put(key, result)
+        return result
+    return llm_cache.call(key, produce=produce, accept=accept, use_cache=use_cache)
 
 
 def _chat_raw_providers(
@@ -1115,8 +1129,15 @@ def chat_json(
     namespace：缓存分区名，见 `_cache_key`。不同链路复用同一份缓存时用它隔开。
     """
     try:
-        content, err = _chat_raw(system_prompt, user_text, temperature, max_tokens,
-                                 enable_thinking, use_cache, namespace)
+        content, err = _chat_raw(
+            system_prompt, user_text, temperature, max_tokens,
+            enable_thinking, use_cache, namespace,
+            cache_accept=lambda result: (
+                isinstance(result, tuple) and len(result) == 2
+                and isinstance(result[0], str) and not result[1]
+                and extract_json_obj(result[0]) is not None
+            ),
+        )
     except Exception as exc:  # noqa: BLE001  这句"永不抛异常"必须靠兜底成立
         return None, f"调用异常: {type(exc).__name__}: {exc}"
     if err:

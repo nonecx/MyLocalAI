@@ -478,7 +478,7 @@ scripts\ci.cmd
 .venv/Scripts/python.exe tests/rumor_agent_e2e.py --out .tmp/verify/out
 ```
 
-离线套件共 2774 个用例（unittest discover 全量，2026-11-27 技能最大功率模式、移动端抽屉控件防缩放、调度器多 worker 门控与路径 ID 404 语义收口后实测
+离线套件共 2781 个用例（unittest discover 全量，2026-11-27 技能最大功率模式、移动端抽屉控件防缩放、调度器多 worker 门控与路径 ID 404 语义收口后实测
 （全站视觉层重写 + PWA 主题色同源契约 1 例）；2026-11-26 四条分支合并后实测
 （结论卡挂关注度 E / 现象判读层 / 检索层韧性 / 能力使用率审计）；2026-11-25 能力使用率审计落地后实测，
 本次新增 44 例（`tests/test_capability_audit.py`：只读契约 / 空库 / 坏库 / 聚合 /
@@ -1057,7 +1057,7 @@ E 分首末差，不外推）。
   测试：`tests.test_insights_api`（端点 + 前后端自洽）、`tests.test_insights`、
   `tests.test_source_profile_lift`。
 
-## 监测平台（2026-11-20 起；schema v10–v12）
+## 监测平台（2026-11-20 起；schema v10–v13）
 
 后台按监控词**自动发现**热门信息 → 本地初筛（零 LLM）→ 对过门槛候选联网深查 →
 **纯函数推导传播风险** → 平台页分级展示与预警；一轮巡检收尾再生成一份结构化
@@ -1065,7 +1065,15 @@ E 分首末差，不外推）。
 CLI + 计划任务是另一通道），隐私 fail-closed（外部检索未授权 → 整轮 skipped，
 不外发、不落库、不静默）。完整契约见 `docs/监测平台规格-2026-11-20.md`。
 
-### 巡检报告（2026-11-24，schema v12：scan_reports）
+信息流 `GET /api/platform/feed` 在原 `status`（发现/深查结论状态）之外透出
+`deep_status` 与 `deep_reason`，不改变旧 `status` 的含义。深查状态闭合集合为
+`not_triggered` / `budget_exhausted` / `deadline_exhausted` / `failed` / `degraded` /
+`completed`；平台页徽章与展开详情依服务端状态和原因码显示，不自行计算触发阈值。
+新巡检记录由服务端写入实际原因；v13 迁移不推断旧记录历史，新增字段留空。若旧记录
+字段为空或状态未知，平台页保留原徽章并标明“历史原因未知”。具体原因码、触发口径见
+`docs/监测平台规格-2026-11-20.md` 的“信息流深查状态字段”章节。
+
+### 巡检报告（2026-11-24，schema v12：scan_reports；当前总 schema v13）
 
 巡检收尾（status 定稿后、`scan_runs` 落账前）由 `platform/report` 技能生成一份
 结构化报告：代码汇总（计数/分布/环比，零 LLM）+ LLM 一次调用（只做语言组织与

@@ -420,6 +420,16 @@ def _unpack_llm(result: Any) -> Tuple[Any, str]:
     return None, f"llm_bad_shape:{type(result).__name__}"
 
 
+def _is_budget_error(error: str) -> bool:
+    """识别共享 LLM 客户端的中英文时限耗尽错误，HTTP 503 始终按不可用处理。"""
+    # 503 是服务端不可用，即使响应正文碰巧含有 budget 一词也不能误归为本地预算耗尽。
+    if re.search(r"\b503\b", error):
+        return False
+    lowered = error.lower()
+    return ("budget" in lowered or "时限预算" in error
+            or ("预算" in error and any(word in error for word in ("耗尽", "用尽", "超出"))))
+
+
 # ---------------------------------------------------------------------------
 # 聚合纯函数（零 LLM；铁律：计数/分级/排序全部代码算）
 # ---------------------------------------------------------------------------
@@ -745,7 +755,7 @@ class PatrolReport:
 
         obj, err = _unpack_llm(result)
         if err:
-            if "budget" in err.lower():
+            if _is_budget_error(err):
                 errors.append({"stage": "report", "category": "llm_budget",
                                "detail": f"模型返回预算耗尽：{err}"})
                 gaps.append("本轮未生成叙述性报告：模型调用预算已用尽")

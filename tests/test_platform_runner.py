@@ -95,18 +95,31 @@ class StubProvider:
 class StubAgent:
     """桩 RumorAgent：记录每次 analyze 的 text 与 domain_hints（透传断言用）。"""
 
-    def __init__(self, label="疑似谣言", risk_score=62.0, raise_exc=False):
+    def __init__(self, label="疑似谣言", risk_score=62.0, raise_exc=False,
+                 degraded_components=None, agent_error=""):
         self.label = label
         self.risk_score = risk_score
         self.raise_exc = raise_exc
-        self.calls = []          # [{"text": ..., "domain_hints": ...}]
+        self.degraded_components = list(degraded_components or [])
+        self.agent_error = agent_error
+        self.funcs = {name: (lambda _text, n=name: {"component": n})
+                      for name in ("emotion", "aggression", "logic")}
+        self.on_component_done = None
+        self.source_profile = {"example.org": {"refutes": 1}}
+        self.calls = []          # [{"text", "domain_hints", "state"}]
 
-    def analyze(self, text, cancel_check=None, domain_hints=None):
-        self.calls.append({"text": text, "domain_hints": domain_hints})
+    def analyze(self, text, cancel_check=None, state=None, domain_hints=None):
+        marker_result = state.ensure("markers") if state is not None else None
+        if state is not None:
+            domain_hints = state.domain_hints
+        self.calls.append({"text": text, "domain_hints": domain_hints,
+                           "state": state, "marker_result": marker_result})
         if self.raise_exc:
             raise RuntimeError("引擎炸了")
         return {"label": self.label, "risk_score": self.risk_score,
-                "degraded_components": [], "evidence_book": {"entries": []}}
+                "degraded_components": self.degraded_components,
+                "agent_error": self.agent_error,
+                "evidence_book": {"entries": []}}
 
 
 def _cand(title, url, tier="一般门户媒体", snippet=""):
@@ -192,7 +205,11 @@ class TestTwoStageFlow(_RunnerTestBase):
         entries = {e["title"]: e for e in summary["entries"]}
         self.assertEqual(entries[hot.title]["status"], "verified")
         self.assertEqual(entries[hot.title]["verdict_label"], "疑似谣言")
+        self.assertEqual(entries[hot.title]["deep_status"], "completed")
+        self.assertEqual(entries[hot.title]["deep_reason"], "heat_threshold_met")
         self.assertEqual(entries[cold.title]["status"], "screened")
+        self.assertEqual(entries[cold.title]["deep_status"], "not_triggered")
+        self.assertEqual(entries[cold.title]["deep_reason"], "below_threshold")
         # 落库：条目、verdict、风险分级都在
         rows = runner.store.list_feed_entries(limit=10)
         self.assertEqual(len(rows), 2)
@@ -215,6 +232,16 @@ class TestTwoStageFlow(_RunnerTestBase):
         runner = self._runner(rules=rules, providers=[provider], agent=agent)
         summary = runner.scan(queries=["某物"])
         self.assertEqual(summary["counters"]["verified"], 1)
+        self.assertEqual(summary["entries"][0]["deep_status"], "completed")
+        self.assertEqual(summary["entries"][0]["deep_reason"], "marker_triggered")
+        shared_state = agent.calls[0]["state"]
+        self.assertIsNotNone(shared_state)
+        for component in ("markers", "emotion", "aggression", "logic"):
+            self.assertIn(component, shared_state._funcs)
+        self.assertEqual(shared_state.domain_hints, None)
+        self.assertEqual(shared_state.source_profile, agent.source_profile)
+        self.assertIs(shared_state.peek("markers"), agent.calls[0]["marker_result"])
+        self.assertIs(shared_state.peek("markers"), shared_state.ensure("markers"))
 
     def test_budget_caps_deep_verifications(self):
         """四条都过热门槛（摘要含公开阅读量），深查预算封顶只查 1 条。"""
@@ -227,6 +254,10 @@ class TestTwoStageFlow(_RunnerTestBase):
         summary = runner.scan(queries=["热门"])
         self.assertEqual(summary["counters"]["candidates"], 4)
         self.assertEqual(summary["counters"]["verified"], 1)   # 封顶 1 次深查
+        self.assertEqual(sum(e["deep_status"] == "budget_exhausted"
+                             for e in summary["entries"]), 3)
+        self.assertTrue(all(e["deep_reason"] == "verification_budget_exhausted"
+                            for e in summary["entries"] if e["deep_status"] == "budget_exhausted"))
 
     def test_cross_scan_url_dedup_and_prev_heat(self):
         provider = StubProvider([_cand("话题甲", "https://news.example.com/1")])
@@ -271,11 +302,51 @@ class TestDegradeAndCancel(_RunnerTestBase):
         summary = runner.scan(queries=["热门"])
         entry = summary["entries"][0]
         self.assertEqual(entry["status"], "verify_failed")
+        self.assertEqual(entry["deep_status"], "failed")
+        self.assertEqual(entry["deep_reason"], "analysis_exception")
         self.assertEqual(entry["verdict_label"], "")     # 不编 verdict
+        self.assertNotIn("引擎炸了", " ".join(summary["warnings"]))
         self.assertGreaterEqual(summary["counters"]["degraded"], 1)
         row = runner.store.list_feed_entries()[0]
         self.assertEqual(row["status"], "verify_failed")
         self.assertTrue(row["risk_level"])               # 风险仍由热度/来源推导
+
+    def test_deadline_exhausted_marks_deep_status(self):
+        provider = StubProvider([_cand("热门话题", "https://news.example.com/1",
+                                       snippet="阅读量 1200万")])
+        agent = StubAgent()
+        runner = self._runner(providers=[provider], agent=agent)
+        with mock.patch("mylocalai.platform.runner._deadline_left", return_value=0):
+            summary = runner.scan(queries=["热门"])
+        entry = summary["entries"][0]
+        self.assertEqual(entry["deep_status"], "deadline_exhausted")
+        self.assertEqual(entry["deep_reason"], "deadline_exhausted")
+        self.assertEqual(agent.calls, [])
+
+    def test_agent_degraded_result_marks_deep_status(self):
+        provider = StubProvider([_cand("热门话题", "https://news.example.com/1",
+                                       snippet="阅读量 1200万")])
+        agent = StubAgent(degraded_components=["evidence"])
+        runner = self._runner(providers=[provider], agent=agent)
+        summary = runner.scan(queries=["热门"])
+        entry = summary["entries"][0]
+        self.assertEqual(entry["status"], "verified")  # 原 status 含义不变
+        self.assertEqual(entry["deep_status"], "degraded")
+        self.assertEqual(entry["deep_reason"], "analysis_degraded")
+
+    def test_agent_error_without_verdict_marks_failed(self):
+        provider = StubProvider([_cand("热门话题", "https://news.example.com/1",
+                                       snippet="阅读量 1200万")])
+        agent = StubAgent(label="", agent_error="sensitive model error URL=https://secret.invalid")
+        runner = self._runner(providers=[provider], agent=agent)
+        summary = runner.scan(queries=["热门"])
+        entry = summary["entries"][0]
+        self.assertEqual(entry["status"], "verify_failed")
+        self.assertEqual(entry["deep_status"], "failed")
+        self.assertEqual(entry["deep_reason"], "agent_error")
+        persisted = runner.store.get_feed_entry(entry["id"])
+        self.assertNotIn("sensitive model error", str(persisted))
+        self.assertNotIn("secret.invalid", str(persisted))
 
     def test_provider_degraded_recorded(self):
         provider = StubProvider([], degraded=True, error="captcha")
@@ -587,6 +658,8 @@ class TestDomainWiring(_DomainTestBase):
         self.assertEqual(len(agent.calls), 1)
         self.assertEqual(agent.calls[0]["domain_hints"],
                          FakeDomains.HINTS["public_health"])     # hints 透传给 agent
+        self.assertEqual(agent.calls[0]["state"].domain_hints,
+                         FakeDomains.HINTS["public_health"])
         self.assertEqual(domains.hints_calls, ["public_health"])
 
     def test_no_domain_means_no_hints(self):

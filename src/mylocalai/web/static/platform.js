@@ -70,6 +70,16 @@
     urgent: { label: "紧急", cls: "critical" },
   };
 
+  /* 深查状态 → 徽章和详情文案（deep_status 服务端封闭值；阈值和触发逻辑不在 UI 推断）。 */
+  const DEEP_STATUS = {
+    not_triggered: { label: "未触发深查", cls: "gray", detail: "服务端未触发深查" },
+    budget_exhausted: { label: "深查预算耗尽", cls: "amber", detail: "服务端深查预算已耗尽" },
+    deadline_exhausted: { label: "深查时限耗尽", cls: "amber", detail: "服务端深查时限已耗尽" },
+    failed: { label: "深查失败", cls: "red", detail: "服务端深查失败" },
+    degraded: { label: "深查降级", cls: "amber", detail: "服务端深查降级完成" },
+    completed: { label: "已深查", cls: "green", detail: "服务端深查完成" },
+  };
+
   /* 巡检状态 → 中文（与 CLI _STATUS_TEXT 同口径） */
   const SCAN_STATUS = {
     completed: "完成", partial: "部分完成", cancelled: "已取消",
@@ -541,15 +551,51 @@
   }
 
   /* ---------- 渲染：信息流 ---------- */
-  function feedEntryHtml(e) {
-    const level = RISK_LEVELS[e.risk_level] || RISK_LEVELS.notice;
-    const riskCls = e.risk_level === "high" ? " platform-risk-high"
-      : e.risk_level === "urgent" ? " platform-risk-urgent" : "";
-    const statusBadge = e.status === "verified"
+  const DEEP_REASON = {
+    below_threshold: "未达到服务端深查触发条件",
+    heat_threshold_met: "达到服务端热度触发条件",
+    marker_triggered: "命中服务端初筛标记",
+    completed: "深查成功（兼容/兜底原因）",
+    verification_budget_exhausted: "深查预算耗尽",
+    deadline_exhausted: "深查时限耗尽",
+    analysis_exception: "深查分析异常",
+    agent_error: "深查引擎异常或无可用结论",
+    analysis_degraded: "深查结果包含降级组件",
+  };
+
+  /* 历史兼容：旧记录未存 deep_status 时沿用 status 徽章，明确标注原因未知；
+     新状态只读服务端 deep_status/deep_reason，不按热度、标记或本地阈值推断。 */
+  function deepStatusView(e) {
+    const state = String(e.deep_status || "").trim();
+    const known = DEEP_STATUS[state];
+    if (known) {
+      const reason = String(e.deep_reason || "").trim();
+      const reasonText = reason
+        ? `${DEEP_REASON[reason] || "服务端原因码"}（${escapeHtml(reason)}）`
+        : "历史记录未提供原因";
+      return {
+        badge: `<span class="badge ${known.cls}">${escapeHtml(known.label)}</span>`,
+        detail: `${known.detail}；${reasonText}`,
+      };
+    }
+    const legacyBadge = e.status === "verified"
       ? '<span class="badge green">已深查</span>'
       : e.status === "verify_failed"
         ? '<span class="badge amber">深查失败</span>'
         : '<span class="badge gray">未深查</span>';
+    const oldState = state ? `（未知状态：${escapeHtml(state)}）` : "";
+    return {
+      badge: legacyBadge,
+      detail: `历史记录${oldState}；深查原因未知（旧数据未记录该字段）`,
+    };
+  }
+
+  function feedEntryHtml(e) {
+    const level = RISK_LEVELS[e.risk_level] || RISK_LEVELS.notice;
+    const riskCls = e.risk_level === "high" ? " platform-risk-high"
+      : e.risk_level === "urgent" ? " platform-risk-urgent" : "";
+    const deepView = deepStatusView(e);
+    const statusBadge = deepView.badge;
     const hasScore = e.risk_score !== null && e.risk_score !== undefined
       && !Number.isNaN(Number(e.risk_score));
     const verdict = e.verdict_label
@@ -577,6 +623,7 @@
         ${hasDossier ? `<span class="platform-feed-dossier">档案 #${dossierId}</span>` : ""}
       </div>
       <div class="platform-feed-detail hidden">
+        <div>深查状态：${deepView.detail}</div>
         <div class="platform-feed-reasons">传播风险理由：${
           reasons.length
             ? `<ol>${reasons.map((r) => `<li>${escapeHtml(r)}</li>`).join("")}</ol>`

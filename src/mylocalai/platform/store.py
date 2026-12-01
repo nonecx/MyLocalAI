@@ -44,6 +44,15 @@ WARNING_LEVELS = ("high", "urgent")
 #: feed 状态封闭集合（越界值写入即 ValueError，绝不猜）。
 FEED_STATUSES = ("new", "screened", "verified", "verify_failed", "deduped")
 
+#: 深查执行结果封闭集合；与既有 status 正交，不改既有状态含义。
+DEEP_STATUSES = ("not_triggered", "budget_exhausted", "deadline_exhausted",
+                 "failed", "degraded", "completed")
+
+#: 深查原因封闭集合（只存稳定码，不落原始模型/检索错误文本）。
+DEEP_REASONS = ("below_threshold", "marker_triggered", "heat_threshold_met",
+                "verification_budget_exhausted", "deadline_exhausted",
+                "analysis_exception", "analysis_degraded", "completed", "agent_error")
+
 #: scan 状态封闭集合。
 SCAN_STATUSES = ("running", "completed", "partial", "failed", "skipped", "cancelled")
 
@@ -62,6 +71,13 @@ PATROL_SOURCE_KINDS = ("rss", "page")
 #:   error             其他错误兜底（异常路径，不静默吞成 ok）。
 REPORT_LLM_STATUSES = ("ok", "disabled", "unavailable", "budget_exhausted",
                        "cancelled", "skipped_empty", "error")
+
+
+def _validate_deep_fields(status: Any, reason: Any) -> None:
+    if status not in DEEP_STATUSES:
+        raise ValueError(f"深查状态非法: {status}")
+    if reason not in DEEP_REASONS:
+        raise ValueError(f"深查原因非法: {reason}")
 
 
 def _now() -> str:
@@ -321,34 +337,33 @@ class PlatformStore:
                        domain: str = "", domain_tier: str = "", topic_domain: str = "",
                        topic_domain_source: str = "", discovered_at: str = "",
                        e_score: Optional[float] = None, status: str = "new",
+                       deep_status: str = "not_triggered",
+                       deep_reason: str = "below_threshold",
                        scan_id: Optional[int] = None,
                        result_expires_at: Optional[str] = None) -> Optional[int]:
         """写入信息流条目；URL 已存在返回 None（去重第一道闸，调用方按 deduped 处理）。
 
         domain 是 v6 起就有的 **URL 主机域**（runner 传 cand.domain，展示用）；
-        topic_domain/topic_domain_source 是 v7 新增的**信息流领域**及其来源
-        （如 "user"/"inferred"），落 feed_entries.topic_domain/topic_domain_source
-        两列——两者分列存放，互不覆盖。
-
-        status 越界抛 ValueError（调用方 bug，不静默纠正）。
-        query_id 不存在（监控词被删）触发外键冲突时**原样抛 IntegrityError**——
-        那不是"去重"，是调用方状态问题，不许伪装成 None 让上层误记 deduped
-        （runner 有前置存在性检查；这里是纵深防御，冒烟测试抓到过该 race）。
+        topic_domain/topic_domain_source 是 v7 新增的**信息流领域**及其来源。
+        status 以及 deep_status/deep_reason 均有各自封闭集合。深查字段不接受任意文本，
+        避免模型错误、URL、密钥或提示词进入数据库。
         """
         if status not in FEED_STATUSES:
             raise ValueError(f"feed 状态非法: {status}")
+        _validate_deep_fields(deep_status, deep_reason)
         with self._lock, self._conn:
             try:
                 cur = self._conn.execute(
                     "INSERT INTO feed_entries (query_id, scan_id, title, url, snippet,"
                     " domain, domain_tier, topic_domain, topic_domain_source,"
-                    " discovered_at, e_score, status,"
+                    " discovered_at, e_score, status, deep_status, deep_reason,"
                     " result_expires_at, created_at)"
-                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (int(query_id), scan_id, str(title or "")[:200], str(url or ""),
                      str(snippet or "")[:2000], str(domain or ""), str(domain_tier or ""),
                      str(topic_domain or ""), str(topic_domain_source or ""),
-                     str(discovered_at or ""), e_score, status, result_expires_at, _now()))
+                     str(discovered_at or ""), e_score, status, deep_status, deep_reason,
+                     result_expires_at, _now()))
             except sqlite3.IntegrityError as exc:
                 if "foreign key" in str(exc).lower():
                     raise                   # 外键冲突不是去重：上层按降级处理
@@ -356,20 +371,16 @@ class PlatformStore:
             return int(cur.lastrowid)
 
     def update_feed_entry(self, entry_id: int, **fields: Any) -> bool:
-        """更新条目（深查回填：dossier_id/verdict_label/risk_score/risk_level/
-        risk_reasons/e_prev/status；领域回填：topic_domain/topic_domain_source）。
-        白名单字段，其余键忽略（防注入任意列）。"""
+        """更新条目；仅白名单字段可写，其他键忽略（防任意列注入）。"""
         allowed = {"dossier_id", "verdict_label", "risk_score", "risk_level",
                    "risk_reasons", "e_prev", "status", "topic_domain",
-                   "topic_domain_source"}
+                   "topic_domain_source", "deep_status", "deep_reason"}
         sets: List[str] = []
         args: List[Any] = []
         for key in ("dossier_id", "verdict_label", "risk_score", "risk_level",
                     "risk_reasons", "e_prev", "status", "topic_domain",
-                    "topic_domain_source"):
-            if key not in fields:
-                continue
-            if key not in allowed:      # 理论上到不了（键名来自上面的元组），双保险
+                    "topic_domain_source", "deep_status", "deep_reason"):
+            if key not in fields or key not in allowed:
                 continue
             value = fields[key]
             if key == "risk_reasons":
@@ -379,6 +390,16 @@ class PlatformStore:
                 if value not in FEED_STATUSES:
                     raise ValueError(f"feed 状态非法: {value}")
                 sets.append("status = ?")
+                args.append(value)
+            elif key == "deep_status":
+                if value not in DEEP_STATUSES:
+                    raise ValueError(f"深查状态非法: {value}")
+                sets.append("deep_status = ?")
+                args.append(value)
+            elif key == "deep_reason":
+                if value not in DEEP_REASONS:
+                    raise ValueError(f"深查原因非法: {value}")
+                sets.append("deep_reason = ?")
                 args.append(value)
             else:
                 sets.append(f"{key} = ?")
@@ -577,7 +598,7 @@ class PlatformStore:
         return self._report_row(row) if row else None
 
     def latest_report(self) -> Optional[Dict[str, Any]]:
-        """最近一份报告（id 倒序第一条）；一份都没有 → None。
+        """最近一份巡检报告（id 倒序第一条）；一份都没有 → None。
 
         为什么按 id 而不是 created_at 倒序：created_at 在 upsert 覆盖时不改
         （保留首建时刻），自增 id 才反映"最近一次落到库里的报告"，与

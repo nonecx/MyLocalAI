@@ -143,6 +143,30 @@ class PlatformRunner:
             return None
         return list(hints) if hints else None
 
+    def _verify_state(self, text: str, hints: Optional[List[str]], agent: Any,
+                      marker_result: Optional[Dict[str, Any]] = None) -> Any:
+        """创建 RumorAgent 共享 AnalysisState，保留 agent 的组件/回调/画像注入。
+
+        状态文本按与 RumorAgent.analyze 相同的 sanitize/strip/截断口径准备；
+        marker_result 是初筛中已经算过的本地结果，复用它避免重复扫描。
+        """
+        from mylocalai.rumor.state import AnalysisState
+        from mylocalai.util.text_safety import sanitize_text
+
+        clean = sanitize_text(str(text or "")).strip()[:AGENT_MAX_CHARS]
+        funcs = dict(getattr(agent, "funcs", None) or {})
+        if isinstance(marker_result, dict):
+            funcs["markers"] = lambda _text, result=marker_result: result
+        state = AnalysisState(
+            clean, funcs or None,
+            on_component_done=getattr(agent, "on_component_done", None),
+            source_profile=getattr(agent, "source_profile", None),
+            domain_hints=list(hints) if hints else None)
+        if isinstance(marker_result, dict):
+            # 初筛已经计算了 markers：直接预填 compute-once 缓存，避免 Agent 再算一次。
+            state._results["markers"] = marker_result
+        return state
+
     # ---- 监控词解析 ----
 
     def _resolve_queries(self, explicit: Optional[List[str]]) -> List[Tuple[int, str]]:
@@ -186,8 +210,8 @@ class PlatformRunner:
         try:
             scan_id = self.store.start_scan_run()
             summary["scan_id"] = scan_id
-        except Exception as exc:  # noqa: BLE001  连 scan 记录都写不了也只影响记账
-            summary["warnings"].append(f"scan_runs 记录失败：{type(exc).__name__}")
+        except Exception:  # noqa: BLE001  连 scan 记录都写不了也只影响记账
+            summary["warnings"].append("scan_runs 记录失败（store_error）")
 
         persist = bool(self.privacy.result_allowed())
         if not persist:
@@ -225,10 +249,9 @@ class PlatformRunner:
                                         cancel_check):
                         cancelled = True     # 候选循环里取消：已完成的条目保留
                         break
-                except Exception as exc:  # noqa: BLE001  单条监控词失败不拖垮整次巡检
+                except Exception:  # noqa: BLE001  单条监控词失败不拖垮整次巡检
                     summary["counters"]["degraded"] += 1
-                    summary["warnings"].append(f"监控词「{query[:40]}」处理失败："
-                                               f"{type(exc).__name__}: {exc}")
+                    summary["warnings"].append("监控词处理失败（analysis_degraded）")
 
         if cancelled:
             summary["status"] = "cancelled"
@@ -259,8 +282,7 @@ class PlatformRunner:
             res = provider.discover(query, k, query_id=query_id)
             if res.degraded:
                 summary["counters"]["degraded"] += 1
-                summary["warnings"].append(
-                    f"源 {getattr(provider, 'name', '?')} 降级：{res.error or '未知原因'}")
+                summary["warnings"].append("来源降级（evidence_search_status）")
             raw.extend(res.candidates or [])
         batch = dedup_candidates(raw)
         # 批内指纹去重：同一事件多家转载只保留第一条（检索排序优先）
@@ -296,8 +318,7 @@ class PlatformRunner:
             # 记 degraded——不让外键冲突伪装成"去重"（冒烟测试抓到的真实 race）。
             if persist and not self.store.watch_query_exists(query_id):
                 summary["counters"]["degraded"] += 1
-                summary["warnings"].append(
-                    f"监控词「{query[:40]}」在巡检中途被删除，其余候选已跳过")
+                summary["warnings"].append("监控词在巡检中途被删除，其余候选已跳过")
                 return False
             self._process_candidate(query_id, cand, summary, persist, e_score,
                                     e_prev, growth, breadth, screen_e, state,
@@ -334,9 +355,8 @@ class PlatformRunner:
             if not (isinstance(out, tuple) and len(out) == 2):
                 return "", "none"
             return str(out[0] or ""), str(out[1] or "none")
-        except Exception as exc:  # noqa: BLE001  领域解析失败 → 无领域模式
-            summary["warnings"].append(
-                f"领域解析失败（{query[:40]}）：{type(exc).__name__}: {exc}")
+        except Exception:  # noqa: BLE001  领域解析失败 → 无领域模式
+            summary["warnings"].append("领域解析失败（analysis_degraded）")
             return "", "none"
 
     def _process_candidate(self, query_id: int, cand: FeedCandidate,
@@ -362,14 +382,25 @@ class PlatformRunner:
 
         # 阶段一：本地初扫（零 LLM）+ 深查门槛
         from mylocalai.rumor.patterns import scan_markers
-        markers = scan_markers(f"{cand.title} {cand.snippet}")
+        markers = scan_markers(f"{cand.title}\n{cand.snippet}")
         hot = e_score is not None and e_score >= screen_e
         needs_deep = hot or bool(markers.get("risk_hits"))
 
         rumor: Optional[Dict[str, Any]] = None
         status = "screened"
-        if needs_deep and state["verify_left"] > 0 and _deadline_left() > 0:
-            status, rumor = self._deep_verify(cand, summary, state, domain)
+        deep_status = "not_triggered"
+        deep_reason = "below_threshold"
+        if needs_deep:
+            if state["verify_left"] <= 0:
+                deep_status = "budget_exhausted"
+                deep_reason = "verification_budget_exhausted"
+            elif _deadline_left() <= 0:
+                deep_status = "deadline_exhausted"
+                deep_reason = "deadline_exhausted"
+            else:
+                trigger_reason = "marker_triggered" if markers.get("risk_hits") else "heat_threshold_met"
+                status, rumor, deep_status, deep_reason = self._deep_verify(
+                    cand, summary, state, domain, trigger_reason, markers)
 
         risk = assess_spread_risk(
             heat=e_score if e_score is not None else 0.0,
@@ -382,6 +413,7 @@ class PlatformRunner:
                  "discovered_at": cand.published_at, "e_score": e_score,
                  "e_prev": e_prev, "risk_level": risk["level"],
                  "risk_reasons": risk["reasons"], "status": status,
+                 "deep_status": deep_status, "deep_reason": deep_reason,
                  "verdict_label": (rumor or {}).get("label", ""),
                  "risk_score": (rumor or {}).get("risk_score"),
                  "dossier_id": None, "markers": markers.get("marker_points", 0)}
@@ -391,29 +423,58 @@ class PlatformRunner:
                 risk_reasons=risk["reasons"],
                 verdict_label=entry["verdict_label"],
                 risk_score=entry["risk_score"], e_prev=e_prev,
-                topic_domain=domain, topic_domain_source=domain_source)
+                topic_domain=domain, topic_domain_source=domain_source,
+                deep_status=deep_status, deep_reason=deep_reason)
             entry["id"] = entry_id
         summary["entries"].append(entry)
 
     def _deep_verify(self, cand: FeedCandidate, summary: Dict[str, Any],
-                     state: Dict[str, int],
-                     domain: str = "") -> Tuple[str, Optional[Dict[str, Any]]]:
-        """阶段二：RumorAgent 全链路 + 建档。失败降级不抛，不编 verdict。"""
+                     state: Dict[str, int], domain: str = "",
+                     trigger_reason: str = "completed",
+                     marker_result: Optional[Dict[str, Any]] = None
+                     ) -> Tuple[str, Optional[Dict[str, Any]], str, str]:
+        """阶段二：RumorAgent 全链路 + 建档。失败降级不抛，不编 verdict。
+
+        第四、五返回值是封闭的 deep_status/deep_reason 领域维度；不改变既有
+        status 的语义。AnalysisState 与传给 analyze 的已规整、截断文本一致，
+        使本地 marker 初扫结果可由 RumorAgent 的共享 state 复用。
+        """
+        from mylocalai.rumor.state import AnalysisState
+        from mylocalai.util.text_safety import sanitize_text
+
         state["verify_left"] = max(0, state["verify_left"] - 1)   # 预算先扣后跑
-        text = f"{cand.title}\n{cand.snippet}".strip()[:AGENT_MAX_CHARS]
+        text = sanitize_text(f"{cand.title}\n{cand.snippet}").strip()[:AGENT_MAX_CHARS]
         hints = self._domain_hints(domain)
         t0 = time.perf_counter()
         try:
-            result = self._get_agent().analyze(text, domain_hints=hints)
+            agent = self._get_agent()
+            analysis_state = self._verify_state(text, hints, agent, marker_result)
+            import inspect
+            try:
+                supports_state = "state" in inspect.signature(agent.analyze).parameters
+            except (TypeError, ValueError):
+                supports_state = False
+            if supports_state:
+                result = agent.analyze(text, state=analysis_state)
+            else:
+                # 老桩/兼容 Agent 可能还没有 state 参数；真实 RumorAgent 支持共享状态。
+                # 仍传 domain_hints，保持此前领域检索行为。
+                result = agent.analyze(text, domain_hints=hints)
         except Exception as exc:  # noqa: BLE001  引擎异常 → 候选保留、状态如实
             summary["counters"]["degraded"] += 1
-            summary["warnings"].append(
-                f"深查失败（{cand.title[:30]}…）：{type(exc).__name__}: {exc}")
-            return "verify_failed", None
-        if not isinstance(result, dict) or "label" not in result:
+            # 报告会持久化 warnings；只暴露稳定原因码，不把异常文本、URL、密钥
+            # 或可能包含提示词的模型错误串写入报告 payload。
+            summary["warnings"].append("深查失败（analysis_exception）")
+            return "verify_failed", None, "failed", "analysis_exception"
+        if not isinstance(result, dict) or not result.get("label"):
             summary["counters"]["degraded"] += 1
-            return "verify_failed", None
-        if result.get("degraded_components") or result.get("agent_error"):
+            return "verify_failed", None, "failed", "agent_error"
+        degraded = bool(result.get("degraded_components") or result.get("agent_error"))
+        evidence = result.get("evidence_book")
+        degraded = degraded or (isinstance(evidence, dict) and
+                                 (bool(evidence.get("error")) or
+                                  bool(evidence.get("llm_error"))))
+        if degraded:
             summary["counters"]["degraded"] += 1
 
         dossier_id = None
@@ -429,14 +490,20 @@ class PlatformRunner:
                     heat_detail = _heat_detail_for_dossier(result)
                     if heat_detail:
                         self.dossiers.record_heat(dossier_id, heat_detail)
-        except Exception as exc:  # noqa: BLE001  建档失败不影响结论呈现
+        except Exception:  # noqa: BLE001  建档失败不影响结论呈现
             summary["counters"]["degraded"] += 1
-            summary["warnings"].append(f"建档失败：{type(exc).__name__}: {exc}")
+            # warnings 会进入巡检报告持久层，仅记录稳定码，不存异常串。
+            summary["warnings"].append("建档失败（dossier_error）")
             dossier_id = None
 
         summary["counters"]["verified"] += 1
+        if result.get("mode") == "timeout":
+            deep_status, deep_reason = "deadline_exhausted", "deadline_exhausted"
+        else:
+            deep_status = "degraded" if degraded else "completed"
+            deep_reason = "analysis_degraded" if degraded else trigger_reason
         return "verified", {"label": str(result.get("label") or ""),
-                            "risk_score": result.get("risk_score")}
+                            "risk_score": result.get("risk_score")}, deep_status, deep_reason
 
     def _build_report(self, summary: Dict[str, Any], scan_id: Optional[int],
                       persist: bool,
@@ -470,9 +537,8 @@ class PlatformRunner:
             if scan_id is not None:
                 try:
                     prev_scan = self.store.previous_scan_run(scan_id)
-                except Exception as exc:  # noqa: BLE001  基准轮缺失只影响环比
-                    summary["warnings"].append(
-                        f"上一轮巡检读取失败，报告不含环比：{type(exc).__name__}")
+                except Exception:  # noqa: BLE001  基准轮缺失只影响环比
+                    summary["warnings"].append("上一轮巡检读取失败，报告不含环比")
             # 报告 LLM 调用有独立预算面（rules["report"]["deadline_s"]，默认
             # 60s；<=0 不限）——与深查的 deadline scope 同一机制、互不占用。
             try:
@@ -490,9 +556,8 @@ class PlatformRunner:
                     warnings=summary.get("warnings") or [],
                     prev_scan=prev_scan,
                     cancel_check=cancel_check)
-        except Exception as exc:  # noqa: BLE001  报告是增益面：绝不炸 scan
-            summary["warnings"].append(
-                f"巡检报告生成失败：{type(exc).__name__}: {exc}")
+        except Exception:  # noqa: BLE001  报告是增益面：绝不炸 scan
+            summary["warnings"].append("巡检报告生成失败（report_error）")
             return None
         if not isinstance(report, dict):
             summary["warnings"].append("巡检报告生成失败：返回形状不是对象")
@@ -504,9 +569,8 @@ class PlatformRunner:
                     scan_id, title=report.get("title", ""),
                     llm_status=report.get("llm_status", ""),
                     status=report.get("scan_status", ""), payload=report)
-            except Exception as exc:  # noqa: BLE001  落库失败不影响报告呈现
-                summary["warnings"].append(
-                    f"巡检报告落库失败：{type(exc).__name__}: {exc}")
+            except Exception:  # noqa: BLE001  落库失败不影响报告呈现
+                summary["warnings"].append("巡检报告落库失败（report_persist_error）")
         return report
 
     def _finish(self, scan_id: Optional[int], summary: Dict[str, Any],
@@ -522,8 +586,8 @@ class PlatformRunner:
                 verified=summary["counters"]["verified"],
                 degraded=summary["counters"]["degraded"],
                 error=summary["error"])
-        except Exception as exc:  # noqa: BLE001
-            summary["warnings"].append(f"scan_runs 收尾失败：{type(exc).__name__}")
+        except Exception:  # noqa: BLE001
+            summary["warnings"].append("scan_runs 收尾失败（store_error）")
 
 
 # ---- 模块级纯助手 ----
