@@ -37,8 +37,8 @@ sys.path.insert(0, str(ROOT))
 
 from mylocalai.dossier.store import (MIGRATIONS, SCHEMA_VERSION,  # noqa: E402
                                       connect, migrate)
-from mylocalai.platform.store import (FEED_STATUSES, REPORT_LLM_STATUSES,  # noqa: E402
-                                      SCAN_STATUSES, PlatformStore)
+from mylocalai.platform.store import (DEEP_REASONS, DEEP_STATUSES, FEED_STATUSES,
+                                      REPORT_LLM_STATUSES, SCAN_STATUSES, PlatformStore)
 
 
 class TestV6Migration(unittest.TestCase):
@@ -194,6 +194,30 @@ class TestFeedEntries(unittest.TestCase):
         self.assertIsInstance(eid, int)
         self.assertIsNone(self._add())                            # URL 唯一 → None
         self.assertIsInstance(self._add(url="https://b.example.com/2"), int)
+        row = self.store.get_feed_entry(eid)
+        self.assertEqual(row["deep_status"], "not_triggered")
+        self.assertEqual(row["deep_reason"], "below_threshold")
+
+    def test_deep_status_fields_are_closed_and_whitelisted(self):
+        eid = self._add(url="https://a.example.com/deep",
+                        deep_status="completed", deep_reason="marker_triggered")
+        self.assertEqual(self.store.get_feed_entry(eid)["deep_status"], "completed")
+        self.assertTrue(self.store.update_feed_entry(
+            eid, deep_status="degraded", deep_reason="analysis_degraded",
+            diagnostics="raw error https://secret.invalid/key"))
+        row = self.store.get_feed_entry(eid)
+        self.assertEqual(row["deep_status"], "degraded")
+        self.assertEqual(row["deep_reason"], "analysis_degraded")
+        self.assertNotIn("diagnostics", row)
+        for kwargs in ({"deep_status": "unknown", "deep_reason": "below_threshold"},
+                       {"deep_status": "completed", "deep_reason": "raw model error"}):
+            with self.assertRaises(ValueError):
+                self._add(url=f"https://a.example.com/bad-{len(kwargs)}-{kwargs['deep_status']}",
+                          **kwargs)
+        with self.assertRaises(ValueError):
+            self.store.update_feed_entry(eid, deep_status="unknown")
+        with self.assertRaises(ValueError):
+            self.store.update_feed_entry(eid, deep_reason="raw URL https://x.invalid")
 
     def test_get_and_list_filters(self):
         self._add(url="https://a.example.com/1", e_score=12.0)
@@ -595,31 +619,44 @@ class TestScanReports(unittest.TestCase):
             conn.close()
 
     def test_v11_database_upgrades_and_is_idempotent(self):
-        """v11 老库升级：手工只跑 MIGRATIONS[:SCHEMA_VERSION-1] 建库并记账到 v11，
-        再 migrate 自动补建 scan_reports；重复 migrate 幂等不炸。"""
+        """v11 老库升级补 v12/v13；存量条目深查状态留空表示历史未知。"""
         conn = connect(self.db)
         try:
-            # schema_migrations 由 migrate() 引导创建，不在迁移脚本里——手工补上
-            # （与 test_dossier_store.TestMarkersStore 的老库构造手法同口径）
+            # schema_migrations 由 migrate() 引导创建，不在迁移脚本里——手工补上。
             conn.execute("""CREATE TABLE IF NOT EXISTS schema_migrations (
                                 version    INTEGER PRIMARY KEY,
                                 applied_at TEXT NOT NULL)""")
-            for i, script in enumerate(MIGRATIONS[:SCHEMA_VERSION - 1], start=1):
+            for i, script in enumerate(MIGRATIONS[:11], start=1):
                 with conn:
                     conn.executescript(script)
                     conn.execute("INSERT INTO schema_migrations (version, applied_at)"
                                  " VALUES (?, '2026-11-24T00:00:00+08:00')", (i,))
             self.assertEqual(
-                conn.execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0],
-                SCHEMA_VERSION - 1)                     # 确实停在 v11
+                conn.execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0], 11)
             self.assertIsNone(conn.execute(
                 "SELECT name FROM sqlite_master WHERE type='table'"
                 " AND name='scan_reports'").fetchone())
-            # 升级：只补 v12 一段
-            self.assertEqual(migrate(conn), 1)
+            self.assertNotIn("deep_status", {r["name"] for r in conn.execute(
+                "PRAGMA table_info(feed_entries)")})
+            # 建一条真实 v11 存量 feed 行，迁移后不猜它历史上的深查结果。
+            with conn:
+                qid = conn.execute(
+                    "INSERT INTO watch_queries (query, created_at) VALUES ('legacy', 't')"
+                ).lastrowid
+                conn.execute(
+                    "INSERT INTO feed_entries (query_id, title, url, created_at)"
+                    " VALUES (?, 'legacy title', 'https://legacy.invalid/1', 't')", (qid,))
+            # 升级：补 scan_reports v12 与 deep fields v13。
+            self.assertEqual(migrate(conn), 2)
             self.assertIsNotNone(conn.execute(
                 "SELECT name FROM sqlite_master WHERE type='table'"
                 " AND name='scan_reports'").fetchone())
+            old = conn.execute(
+                "SELECT status, deep_status, deep_reason FROM feed_entries"
+                " WHERE url = 'https://legacy.invalid/1'").fetchone()
+            self.assertEqual(old["status"], "new")
+            self.assertEqual(old["deep_status"], "")
+            self.assertEqual(old["deep_reason"], "")
             self.assertEqual(migrate(conn), 0)          # 幂等：重复 migrate 不炸
         finally:
             conn.close()

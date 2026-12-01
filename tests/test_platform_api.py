@@ -152,6 +152,16 @@ class TestPlatformEndpoints(PlatformApiTestBase):
         self.store.update_feed_entry(eid, risk_level="high")
         feed = self.client.get("/api/platform/feed").json()["entries"]
         self.assertEqual(len(feed), 1)
+        self.assertEqual(feed[0]["status"], "verified")
+        self.assertIn("deep_status", feed[0])
+        self.assertIn("deep_reason", feed[0])
+        # 端点增加深查契约字段，但不会改写既有 status 含义。
+        self.store.update_feed_entry(eid, deep_status="degraded",
+                                     deep_reason="analysis_degraded")
+        enriched = self.client.get("/api/platform/feed").json()["entries"][0]
+        self.assertEqual(enriched["status"], "verified")
+        self.assertEqual(enriched["deep_status"], "degraded")
+        self.assertEqual(enriched["deep_reason"], "analysis_degraded")
         warnings = self.client.get("/api/platform/warnings").json()["entries"]
         self.assertEqual(len(warnings), 1)
         self.assertEqual(warnings[0]["risk_level"], "high")
@@ -567,6 +577,13 @@ class TestPlatformFrontendConsistency(unittest.TestCase):
         # 监控词行徽章：手设领域 / 推断缓存
         self.assertIn("watchDomainBadgeHtml", self.js)
         self.assertIn("inferred_domain", self.js)
+        # 深查状态徽章/详情依服务端 deep_status/deep_reason；不从热度或阈值推断。
+        for state in ("not_triggered", "budget_exhausted", "deadline_exhausted",
+                      "failed", "degraded", "completed"):
+            self.assertIn(f"{state}: {{ label:", self.js)
+        self.assertIn("e.deep_status", self.js)
+        self.assertIn("e.deep_reason", self.js)
+        self.assertIn("深查原因未知（旧数据未记录该字段）", self.js)
         # 信息源 CRUD + 试运行接线
         self.assertIn("loadSources", self.js)
         self.assertIn("renderSources", self.js)

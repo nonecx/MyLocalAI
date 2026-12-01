@@ -364,6 +364,17 @@ class TestDegradation(unittest.TestCase):
         self.assertTrue(any("预算" in g for g in payload["gaps"]))
         self.assertTrue(any(e["category"] == "llm_budget" for e in payload["errors"]))
 
+    def test_chinese_shared_client_deadline_error_is_budget_exhausted(self):
+        payload, _ = _run(llm=StubLLM(
+            obj=None, err="已超出本次分析的时限预算，未发起调用"))
+        self.assertEqual(payload["llm_status"], "budget_exhausted")
+        self.assertTrue(any(e["category"] == "llm_budget" for e in payload["errors"]))
+
+    def test_503_error_remains_unavailable(self):
+        payload, _ = _run(llm=StubLLM(obj=None, err="API 调用失败: HTTP 503 Service Unavailable"))
+        self.assertEqual(payload["llm_status"], "unavailable")
+        self.assertTrue(any(e["category"] == "llm_unavailable" for e in payload["errors"]))
+
     def test_other_err_unavailable(self):
         payload, _ = _run(llm=StubLLM(obj=None, err="boom"))
         self.assertEqual(payload["llm_status"], "unavailable")

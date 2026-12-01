@@ -160,11 +160,23 @@ def platform_status() -> Dict[str, Any]:
     return status
 
 
+def _feed_entry_with_deep_fields(entry: Dict[str, Any]) -> Dict[str, Any]:
+    """补齐信息流深查状态契约字段；不改写既有 status 的含义。
+
+    空值是旧记录没有保存深查原因/状态，不在 API 层推断或伪造原因。
+    """
+    item = dict(entry)
+    item["deep_status"] = str(item.get("deep_status") or "")
+    item["deep_reason"] = str(item.get("deep_reason") or "")
+    return item
+
+
 @router.get("/feed")
 def platform_feed(risk: str = "", limit: int = 50) -> Dict[str, Any]:
     """信息流（created_at 倒序）。risk 可传单档或逗号分隔多档过滤。"""
     entries = get_store().list_feed_entries(risk=risk or None, limit=limit)
-    return {"entries": entries, "external_authorized": _external_authorized()}
+    return {"entries": [_feed_entry_with_deep_fields(entry) for entry in entries],
+            "external_authorized": _external_authorized()}
 
 
 @router.get("/warnings")

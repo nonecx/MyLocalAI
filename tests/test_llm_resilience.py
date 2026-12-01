@@ -80,13 +80,15 @@ class _FakeCompletion:
         self.reply = reply
         self.reasoning = reasoning
         self.error = error
+        self.replies = None
         self.calls = 0
 
     def create(self, **kwargs):
         self.calls += 1
         if self.error is not None:
             raise self.error
-        msg = _FakeMessage(self.reply, self.reasoning)
+        reply = self.replies.pop(0) if self.replies else self.reply
+        msg = _FakeMessage(reply, self.reasoning)
         return type("Resp", (), {"choices": [type("Ch", (), {"message": msg})()]})()
 
 
@@ -211,6 +213,27 @@ class TestFallbackDrill(unittest.TestCase):
         self.assertEqual(llm_client.usage_snapshot()["requests"], 0,
                          "全部失败（无真实返回）不计入真实用量")
         self.assertEqual(llm_client.empty_content_streak(), 0)
+
+    def test_invalid_json_is_not_cached_and_same_request_retries(self):
+        """非空截断 JSON 不写缓存；相同请求重试后得到合法 JSON 并正常缓存。"""
+        os.environ["LLM_PROVIDER"] = "longcat"
+        os.environ["LONGCAT_API_KEY"] = "sk-longcat"
+        client = _FakeClient()
+        client.completions.replies = ['{"partial":', '{"ok": 2}']
+        built = []
+        patches = self._patch_chain(built, {"primary": client}, ("longcat",))
+        with patches[0], patches[1], patches[2]:
+            first, first_err = llm_client.chat_json("sys", "截断 JSON 重试探针")
+            second, second_err = llm_client.chat_json("sys", "截断 JSON 重试探针")
+            third, third_err = llm_client.chat_json("sys", "截断 JSON 重试探针")
+        self.assertIsNone(first)
+        self.assertIn("无法解析", first_err)
+        self.assertEqual(second, {"ok": 2})
+        self.assertEqual(second_err, "")
+        self.assertEqual(third, {"ok": 2})
+        self.assertEqual(third_err, "")
+        self.assertEqual(client.completions.calls, 2,
+                         "首次坏 JSON 与第二次合法 JSON 应各发一次；第三次命中合法缓存")
 
     # ------------------------------------------------------------------
     # 场景 B：主链空 content → 备用链（先读实现后演练，行为如实刻画）
