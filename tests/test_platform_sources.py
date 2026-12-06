@@ -65,19 +65,78 @@ PAGE_NO_MATCH_FIXTURE = """<html><body>
 
 
 class _FakeResp:
-    def __init__(self, status=200, content=b"", url=""):
+    """requests 响应的最小替身：支持逐跳抓取用到的 headers/iter_content/close。
+
+    chunks 非 None 时 iter_content 按块产出（测流式累计上限/提前停止）；
+    否则整块 content 产出（兼容既有用例）。
+    """
+
+    def __init__(self, status=200, content=b"", url="", headers=None, chunks=None):
         self.status_code = status
         self.content = content
         self.url = url
+        self.headers = dict(headers or {})
+        self._chunks = list(chunks) if chunks is not None else None
+        self.closed = False
+        self.iter_calls = 0
+        self.yielded = 0
+
+    def iter_content(self, chunk_size=None):
+        self.iter_calls += 1
+        if self._chunks is None:
+            self.yielded += 1
+            yield self.content
+            return
+        for chunk in self._chunks:
+            self.yielded += 1
+            yield chunk
 
     def close(self):
-        pass
+        self.closed = True
 
 
 def _public_host():
     """解析用例专用：放行主机校验（测试域名不可解析，SSRF 防护按失败拒绝；
     真实 SSRF 行为由 test_private_host_rejected 用 IP 字面量覆盖）。"""
     return mock.patch("mylocalai.retrieval.search._host_is_public", return_value=True)
+
+
+#: 抓取路径的授权门要求 public-search 显式授权（BUG-03/04）。测试不能依赖
+#: 本机 data/privacy_preferences.json（CI 干净 checkout 下不存在 → 未授权），
+#: 统一用临时偏好文件隔离。
+AUTHORIZED_PREFS = {
+    "schema_version": 1,
+    "retention_days": {"results": 90, "raw_input": 30, "external_cache": 7},
+    "save_enabled": {"results": False, "raw_input": False, "external_cache": False},
+    "external_processing_enabled": True,
+    "external_processing_providers": ["public-search"],
+}
+
+UNAUTHORIZED_PREFS = dict(AUTHORIZED_PREFS,
+                          external_processing_enabled=False,
+                          external_processing_providers=[])
+
+
+class _PrefsFileMixin(unittest.TestCase):
+    """把 MYLOCALAI_PRIVACY_PREFERENCES_PATH 指向临时偏好文件（默认已授权）。"""
+
+    prefs_data = AUTHORIZED_PREFS
+
+    def setUp(self):
+        super().setUp()
+        self._prefs_tmp = TemporaryDirectory()
+        self.addCleanup(self._prefs_tmp.cleanup)
+        self._prefs_path = Path(self._prefs_tmp.name) / "privacy.json"
+        self._prefs_path.write_text(json.dumps(self.prefs_data), encoding="utf-8")
+        patcher = mock.patch.dict(
+            "os.environ",
+            {"MYLOCALAI_PRIVACY_PREFERENCES_PATH": str(self._prefs_path)})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+
+class _AuthorizedFetchMixin(_PrefsFileMixin):
+    """已授权偏好：抓取路径的授权门放行，只测 SSRF/大小/解析等其余行为。"""
 
 
 class _StubPatrolStore:
@@ -162,7 +221,7 @@ class TestSearchProviderAuthGate(unittest.TestCase):
         self.assertTrue(res.degraded)
 
 
-class TestRssProvider(unittest.TestCase):
+class TestRssProvider(_AuthorizedFetchMixin):
     def _provider(self, feeds=None):
         return RssDiscoveryProvider(feeds if feeds is not None
                                     else [{"name": "测试源",
@@ -244,7 +303,7 @@ class TestRssProvider(unittest.TestCase):
         self.assertIn("no_rss_sources", res.error)
 
 
-class TestPatrolSourceProvider(unittest.TestCase):
+class TestPatrolSourceProvider(_AuthorizedFetchMixin):
     """巡检信息源：page 链接粗糖提取 + rss 路径复用 + store 源路由 + 降级。"""
 
     def _provider(self, sources=None, store=None):
@@ -459,11 +518,15 @@ class TestPatrolSourceProvider(unittest.TestCase):
 @unittest.skipUnless(hasattr(PlatformStore, "sources_for_query")
                      and hasattr(PlatformStore, "add_patrol_source"),
                      "数据层 v7（patrol_sources）未落地，跳过真库路由用例")
-class TestPatrolRealStoreRouting(unittest.TestCase):
+class TestPatrolRealStoreRouting(_AuthorizedFetchMixin):
     """真 PlatformStore 的源路由：全局/绑定/停用语义由库层过滤，
     这里锁"provider 只碰生效源、query_id 正确透传"。"""
 
     def setUp(self):
+        # 授权门（BUG-03/04）每次现取偏好：本类必须继承 _AuthorizedFetchMixin 的
+        # 临时偏好文件隔离（不能依赖本机 data/privacy_preferences.json 已授权，
+        # 干净 checkout / CI 下外部处理默认关闭，不隔离会被门拦成"零抓取"）。
+        super().setUp()
         self.tmp = TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.store = PlatformStore(Path(self.tmp.name) / "dossier.db")

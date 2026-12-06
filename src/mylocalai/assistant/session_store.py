@@ -11,13 +11,16 @@ import json
 import threading
 from typing import Any, Dict, List, Optional
 
-from mylocalai.core.privacy import PrivacyPreferences, load_preferences
+from mylocalai.core.privacy import PrivacyPreferences, current_preferences
 from mylocalai.dossier.store import _expiry, connect, default_db_path
 
-__all__ = ["SessionStore", "derive_session_title"]
+__all__ = ["SessionStore", "derive_session_title", "COST_SEGMENTS"]
 
 VALID_ROLES = ("user", "assistant", "system_note")
 VALID_KINDS = ("text", "card", "tool_event", "refusal")
+#: record_turn_cost 的约定段名（route/tool/narration/summary；未知段名也接受并原样
+#: 记录——记账宁可多记一个可诊断的段名，也不丢成本）。
+COST_SEGMENTS = ("route", "tool", "narration", "summary")
 
 
 def _now() -> str:
@@ -48,11 +51,18 @@ def derive_session_title(text: Any, limit: int = 24) -> str:
 
 
 class SessionStore:
+    """会话域三表 + 每轮成本明细（turn_costs）。
+
+    隐私新鲜度（N3 / BUG-06）：`privacy=` 是调用方显式注入的快照或测试替身；
+    **未传时每个写决策点现取 `current_preferences()`**（隐私 PUT 后下一笔写入
+    即生效，不用重启/重建 store）。`persist_input=` 仍是显式测试开关，优先级最高。
+    """
+
     def __init__(self, db_path: Optional[object] = None,
                  privacy: Optional[PrivacyPreferences] = None,
                  persist_input: Optional[bool] = None) -> None:
         self._conn = connect(db_path if db_path is not None else default_db_path())
-        self._privacy = privacy or load_preferences()
+        self._privacy_override = privacy
         self._persist_input_override = persist_input
         self._lock = threading.RLock()
         from mylocalai.dossier.store import migrate
@@ -63,20 +73,27 @@ class SessionStore:
         with self._lock:
             self._conn.close()
 
-    def _can_persist_input(self) -> bool:
+    def _current_privacy(self) -> PrivacyPreferences:
+        """写决策点的偏好现取（显式注入优先；否则按文件签名刷新）。"""
+        return self._privacy_override if self._privacy_override is not None \
+            else current_preferences()
+
+    def _can_persist_input(self, prefs: Optional[PrivacyPreferences] = None) -> bool:
         if self._persist_input_override is not None:
             return bool(self._persist_input_override)
-        return self._privacy.raw_input_allowed()
+        return (prefs if prefs is not None else self._current_privacy()).raw_input_allowed()
 
-    def _can_persist_result(self) -> bool:
-        return self._privacy.result_allowed()
+    def _can_persist_result(self, prefs: Optional[PrivacyPreferences] = None) -> bool:
+        return (prefs if prefs is not None else self._current_privacy()).result_allowed()
 
     # ---- sessions ----
 
     def create_session(self, title: str = "", profile_id: Optional[int] = None) -> int:
+        prefs = self._current_privacy()
         now = _now()
-        persisted_title = str(title or "") if self._can_persist_input() else ""
-        raw_expiry = _expiry(self._privacy.retention_days("raw_input")) if persisted_title else None
+        persisted_title = str(title or "") if self._can_persist_input(prefs) else ""
+        raw_expiry = (_expiry(prefs.retention_days("raw_input"))
+                      if persisted_title else None)
         if profile_id is None:
             # 未显式指定 → 归当前激活的档案工作区（v6 多 Profile 分家）。
             from mylocalai.dossier.profiles import active_profile_id
@@ -154,14 +171,16 @@ class SessionStore:
                     tool_run_id: Optional[int] = None) -> int:
         assert role in VALID_ROLES, f"role 非法: {role}"
         assert kind in VALID_KINDS, f"kind 非法: {kind}"
+        prefs = self._current_privacy()
         if kind == "tool_event":
             category = "operational"
             allowed = True
         else:
             category = "raw_input" if role == "user" or role == "system_note" else "results"
-            allowed = self._can_persist_input() if category == "raw_input" else self._can_persist_result()
+            allowed = self._can_persist_input(prefs) if category == "raw_input" \
+                else self._can_persist_result(prefs)
         persisted = str(content or "") if allowed and category != "operational" else ""
-        expires = (_expiry(self._privacy.retention_days(category))
+        expires = (_expiry(prefs.retention_days(category))
                    if allowed and category in ("raw_input", "results") else None)
         with self._lock, self._conn:
             cur = self._conn.execute(
@@ -208,10 +227,13 @@ class SessionStore:
         tool_runs 对应列（编排层 per-step 持久化，workflow.runner.StepRunRecorder 消费）。
         """
         persisted_args = args or {}
-        if not self._can_persist_input():
+        prefs = self._current_privacy()
+        can_input = self._can_persist_input(prefs)
+        can_result = self._can_persist_result(prefs)
+        if not can_input:
             persisted_args = self._redact_args(persisted_args)
-        raw_expiry = _expiry(self._privacy.retention_days("raw_input")) if self._can_persist_input() else None
-        result_expiry = _expiry(self._privacy.retention_days("results")) if self._can_persist_result() else None
+        raw_expiry = (_expiry(prefs.retention_days("raw_input")) if can_input else None)
+        result_expiry = (_expiry(prefs.retention_days("results")) if can_result else None)
         with self._lock, self._conn:
             cur = self._conn.execute(
                 "INSERT INTO tool_runs (session_id, tool, args, status, created_at,"
@@ -261,3 +283,119 @@ class SessionStore:
             d["degraded"] = bool(d["degraded"])
             out.append(d)
         return out
+
+    # ---- 每轮成本明细（修复契约第 4 节：route/tool/narration/summary 分段落库） ----
+
+    @staticmethod
+    def _non_negative_int(value: Any, field: str) -> int:
+        if isinstance(value, bool) or value is None:
+            return 0 if value is None else int(value)
+        try:
+            number = int(value)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"{field} 必须是非负整数") from exc
+        return max(0, number)
+
+    @classmethod
+    def _normalize_cost_segments(cls, segments: Any) -> Dict[str, Dict[str, int]]:
+        """segments 归一：{段名: {"requests": int, "tokens": int}}；坏形状 ValueError。"""
+        if segments is None:
+            return {}
+        if not isinstance(segments, dict):
+            raise ValueError("segments 必须是 {段名: {requests, tokens}} 对象")
+        normalized: Dict[str, Dict[str, int]] = {}
+        for raw_name, raw_value in segments.items():
+            name = str(raw_name or "").strip()
+            if not name:
+                continue
+            if not isinstance(raw_value, dict):
+                raise ValueError(f"segments.{name} 必须是 {{requests, tokens}} 对象")
+            normalized[name] = {
+                "requests": cls._non_negative_int(raw_value.get("requests", 0),
+                                                  f"segments.{name}.requests"),
+                "tokens": cls._non_negative_int(raw_value.get("tokens", 0),
+                                                f"segments.{name}.tokens"),
+            }
+        return normalized
+
+    def record_turn_cost(self, session_id: int, turn_id: Any, segments: Any,
+                         complete: bool = True) -> None:
+        """落一轮成本明细（幂等 upsert：同 session+turn 覆盖，不新增行）。
+
+        segments 形如 {"route": {"requests": 1, "tokens": 120},
+        "tool": {"requests": 2, "tokens": 300}, ...}（route/tool/narration/summary
+        是约定段名，其他段名也原样保留）。requests/tokens 由各段求和得出，调用方
+        不用另传；`complete=False` 表示该轮有计量盲区（如 LangChain 工具轮不计数）。
+        """
+        sid = int(session_id)
+        normalized = self._normalize_cost_segments(segments)
+        requests = sum(seg["requests"] for seg in normalized.values())
+        tokens = sum(seg["tokens"] for seg in normalized.values())
+        now = _now()
+        with self._lock, self._conn:
+            self._conn.execute(
+                "INSERT INTO turn_costs (session_id, turn_id, segments, requests, tokens,"
+                " complete, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+                " ON CONFLICT(session_id, turn_id) DO UPDATE SET"
+                " segments = excluded.segments, requests = excluded.requests,"
+                " tokens = excluded.tokens, complete = excluded.complete,"
+                " updated_at = excluded.updated_at",
+                (sid, str(turn_id or ""), json.dumps(normalized, ensure_ascii=False),
+                 requests, tokens, 1 if complete else 0, now, now))
+            self._conn.execute("UPDATE sessions SET updated_at = ? WHERE id = ?", (now, sid))
+
+    def session_cost(self, session_id: int) -> Dict[str, Any]:
+        """会话成本汇总：{requests, tokens, complete, turns[, legacy...]}。
+
+        口径（BUG-07/20/21、N10）：
+          - requests/tokens 只加总 turn_costs 里**按轮记录**的真实值，不按字数估算；
+          - complete = 所有轮都 complete（有计量盲区即 false）；
+          - 旧数据（本表为空、成本只存在于 tool_runs）标 `legacy=True` 且
+            `complete=False`，`legacy_tool_runs` 只报出旧口径数、**不并入**汇总
+            （不补造/不冒充新口径）。
+        """
+        sid = int(session_id)
+        with self._lock:
+            rows = [dict(r) for r in self._conn.execute(
+                "SELECT * FROM turn_costs WHERE session_id = ? ORDER BY id", (sid,))]
+            legacy_row = self._conn.execute(
+                "SELECT COALESCE(SUM(requests), 0) AS requests,"
+                " COALESCE(SUM(tokens), 0) AS tokens"
+                " FROM tool_runs WHERE session_id = ? AND (requests != 0 OR tokens != 0)",
+                (sid,)).fetchone()
+        turns: List[Dict[str, Any]] = []
+        total_requests = total_tokens = 0
+        for row in rows:
+            try:
+                segments = json.loads(row.get("segments") or "{}")
+            except (TypeError, ValueError):
+                segments = {}
+            if not isinstance(segments, dict):
+                segments = {}
+            requests = int(row.get("requests") or 0)
+            tokens = int(row.get("tokens") or 0)
+            total_requests += requests
+            total_tokens += tokens
+            turns.append({"turn_id": str(row.get("turn_id") or ""),
+                          "segments": segments,
+                          "requests": requests,
+                          "tokens": tokens,
+                          "complete": bool(row.get("complete"))})
+        legacy_requests = int(legacy_row["requests"] or 0) if legacy_row else 0
+        legacy_tokens = int(legacy_row["tokens"] or 0) if legacy_row else 0
+        # 旧口径判定：没有任何按轮明细、但 tool_runs 里已有成本 → 只可能是修复前的数据。
+        legacy = not turns and (legacy_requests > 0 or legacy_tokens > 0)
+        complete = all(turn["complete"] for turn in turns) and not legacy
+        result: Dict[str, Any] = {
+            "requests": total_requests,
+            "tokens": total_tokens,
+            "complete": complete,
+            "turns": turns,
+            "legacy": legacy,
+            "legacy_tool_runs": {"requests": legacy_requests, "tokens": legacy_tokens},
+        }
+        if legacy:
+            result["legacy_note"] = ("旧口径：该会话成本只记录在 tool_runs（未按轮拆分），"
+                                     "标记为不完整；汇总不补造数字")
+        return result
+

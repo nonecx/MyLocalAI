@@ -826,18 +826,18 @@ def _ensure_secrets() -> Tuple[Dict[str, str], List[str]]:
         return secrets, warns
 
 
-def _atomic_write_json(target: Path, data: Any, private: bool = False) -> None:
-    """原子写：同目录 mkstemp → fsync → os.replace。
+def _atomic_write_bytes(target: Path, data: bytes, private: bool = False) -> None:
+    """原子写任意字节：同目录 mkstemp → write → fsync → os.replace。
 
-    先写临时文件再改名，读者永远看不到半截 JSON；顺手在改名**前**把权限收紧，
-    这样密钥文件从出现的第一刻就是 0600（Windows 上 chmod 只影响只读位，失败就忽略）。
+    与 `_atomic_write_json` 共用同一套纪律。单独抽出来的原因见删除提供方的回滚流程：
+    还原时按**原始字节**写回，重新序列化 JSON 会改变格式，那就不是"还原"了。
+    密钥文件顺手在改名**前**把权限收紧（Windows 上 chmod 只影响只读位，失败就忽略）。
     """
     target.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=target.name + ".", suffix=".tmp", dir=str(target.parent))
     try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as stream:
-            json.dump(data, stream, ensure_ascii=False, indent=2)
-            stream.write("\n")
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(data)
             stream.flush()
             os.fsync(stream.fileno())
         if private:
@@ -852,6 +852,12 @@ def _atomic_write_json(target: Path, data: Any, private: bool = False) -> None:
         except OSError:
             pass
         raise
+
+
+def _atomic_write_json(target: Path, data: Any, private: bool = False) -> None:
+    """原子写 JSON 文件（UTF-8、LF、缩进 2）：先写临时文件再改名，读者永远看不到半截 JSON。"""
+    text = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+    _atomic_write_bytes(target, text.encode("utf-8"), private=private)
 
 
 def _save_state(state: Dict[str, Any]) -> None:
@@ -880,6 +886,79 @@ def _save_secrets(secrets: Dict[str, str]) -> None:
     global _SECRETS_CACHE
     with _LOCK:
         _SECRETS_CACHE = None
+
+
+# ---------------------------------------------------------------------------
+# 删除提供方的备份 / 回滚（N12：models.json 与 model_secrets.json 两步写收敛）
+# ---------------------------------------------------------------------------
+
+def _read_file_bytes(path: Path) -> Optional[bytes]:
+    """读取文件**原始字节**（不存在 → None）；读失败按 OSError 上抛。
+
+    备份读失败时删除流程必须直接中止：宁可删不掉，也不要删到一半没有还原依据。
+    """
+    try:
+        return path.read_bytes()
+    except FileNotFoundError:
+        return None
+
+
+def _restore_file_bytes(path: Path, backup: Optional[bytes]) -> None:
+    """把文件按备份原样还原；备份为 None = 原本不存在，回滚时删掉半成品。"""
+    if backup is None:
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            return
+        return
+    _atomic_write_bytes(path, backup)
+
+
+def _purge_orphan_secret(pid: str) -> List[str]:
+    """回滚后兜底：配置里已无该提供方、密钥文件里却还有它 → 尽力清掉残留密钥。
+
+    这是 N12 组合风险的最后一道闸：即使文件还原失败，也不能留下"同 pid 重建时被
+    静默复用"的凭据。直接读盘判断（不信进程内缓存，它可能还停在删除前的快照上）。
+    返回值是清理失败原因（空列表 = 无需清理或已清干净）。
+    """
+    providers: Any = {}
+    try:
+        raw = json.loads(registry_path().read_text(encoding="utf-8"))
+        providers = raw.get("providers") if isinstance(raw, dict) else {}
+    except Exception:  # noqa: BLE001  读不出配置就不猜，避免误删别的提供方的密钥
+        return []
+    if not isinstance(providers, dict) or pid in providers:
+        return []
+    try:
+        secrets, _warns = _load_secrets(secrets_path())
+    except Exception as exc:  # noqa: BLE001
+        return [f"读取密钥文件失败（{type(exc).__name__}: {exc}）"]
+    if pid not in secrets:
+        return []
+    try:
+        cleaned = dict(secrets)
+        cleaned.pop(pid, None)
+        _save_secrets(cleaned)
+        return []
+    except Exception as exc:  # noqa: BLE001
+        return [f"清理残留密钥失败（{type(exc).__name__}: {exc}）"]
+
+
+def _rollback_deleted_provider(pid: str, models_backup: Optional[bytes],
+                               secrets_backup: Optional[bytes]) -> Dict[str, List[str]]:
+    """删除失败后的还原：按备份写回两份文件，再兜底清理"配置已删、密钥还在"的孤儿。
+
+    返回 {"rollback": [...], "cleanup": [...]}，各自是失败原因（空列表 = 成功）。
+    """
+    rollback_errors: List[str] = []
+    for path, backup in ((secrets_path(), secrets_backup), (registry_path(), models_backup)):
+        try:
+            _restore_file_bytes(path, backup)
+        except Exception as exc:  # noqa: BLE001  回滚失败也要继续处理另一份并报出来
+            rollback_errors.append(f"{path}: {type(exc).__name__}: {exc}")
+    cleanup_errors = _purge_orphan_secret(pid)
+    reset_cache()
+    return {"rollback": rollback_errors, "cleanup": cleanup_errors}
 
 
 def warnings() -> List[str]:
@@ -1037,14 +1116,38 @@ def _default_provider_id(providers: Dict[str, Any]) -> str:
     return next(iter(providers), "")
 
 
+def _model_entry_of(state: Dict[str, Any], provider: str, model_id: str) -> Optional[Dict[str, Any]]:
+    """该提供方目录里 id 匹配的模型对象；目录里没有 → None（不改写历史配置）。"""
+    entry = state["providers"].get(provider) or {}
+    for model in entry.get("models") or []:
+        if model.get("id") == model_id:
+            return model
+    return None
+
+
 def _resolve_active_model(state: Dict[str, Any], provider: str) -> Optional[str]:
-    """当前模型：文件里存的 → 内置规格声明的 model → 目录里第一个启用的模型。"""
+    """当前模型：文件里存的 → 内置规格声明的 model → 目录里第一个启用的模型。
+
+    N11：三级来源都要过模型级 `enabled`——用户停用一个模型后，运行期不能再解析到它，
+    否则"停用"只停了个下拉框，上游调用照发、照计费。目录里没有该模型时保持既有
+    "照用"口径（历史配置指向目录外模型不误判为停用）。
+    """
+    def usable(model_id: str) -> bool:
+        model = _model_entry_of(state, provider, model_id)
+        if model is None:
+            return True
+        return bool(model.get("enabled", True))
+
     stored = state["active"]["model"]
     if isinstance(stored, str) and stored.strip() and state["active"]["provider"] == provider:
-        return stored.strip()
+        candidate = stored.strip()
+        if usable(candidate):
+            return candidate
     spec = _builtin_spec(provider)
     if spec and spec.get("model"):
-        return str(spec["model"])
+        candidate = str(spec["model"])
+        if usable(candidate):
+            return candidate
     entry = state["providers"].get(provider) or {}
     for model in entry.get("models") or []:
         if model.get("enabled", True):
@@ -1196,7 +1299,18 @@ def upsert_provider(pid: str, payload: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def delete_provider(pid: str) -> bool:
-    """删除自定义提供方（内置抛 ModelRegistryError）；未知提供方返回 False。"""
+    """删除自定义提供方（内置抛 ModelRegistryError）；未知提供方返回 False。
+
+    N12：`models.json` 与 `model_secrets.json` 的两步写入收敛为一个可回滚流程：
+
+    1. 先在内存里算好两份新内容（删提供方 / 删密钥），并读两份文件的**原始字节**做备份；
+       备份读失败直接中止——宁可删不掉，也不要删到一半没有还原依据；
+    2. 先撤密钥、再撤提供方配置（顺序固定）：最危险的中间态是"提供方已删、密钥还留着"
+       ——同 pid 重建指向别处时会静默复用旧密钥；先撤密钥保证任何失败点都不会出现它；
+    3. 任一步写失败：按备份把两份文件还原；还原本身失败时再兜底检查"配置里已无该提供方、
+       密钥文件里却还有它"的孤儿组合，尽力清掉残留密钥，并把还原/清理失败写进异常说明。
+       调用方（web/models_api.py 的 `_save`）会把 OSError 翻成 500 + 可诊断中文 detail。
+    """
     pid = _validate_provider_id(pid)
     if _is_builtin(pid):
         raise ModelRegistryError(
@@ -1206,14 +1320,32 @@ def delete_provider(pid: str) -> bool:
         state, _warns = _ensure_models()
         if pid not in state["providers"]:
             return False
-        del state["providers"][pid]
-        _reconcile_active(state)
-        _save_state(state)
+        new_state = copy.deepcopy(state)
+        del new_state["providers"][pid]
+        _reconcile_active(new_state)
         secrets, _swarns = _ensure_secrets()
-        if pid in secrets:
-            updated = dict(secrets)
-            updated.pop(pid, None)
-            _save_secrets(updated)
+        new_secrets = dict(secrets)
+        new_secrets.pop(pid, None)
+
+        models_path = registry_path()
+        secrets_path_ = secrets_path()
+        models_backup = _read_file_bytes(models_path)
+        secrets_backup = _read_file_bytes(secrets_path_)
+        try:
+            if pid in secrets:
+                # 先撤密钥：不让"提供方已删、密钥还在"的孤儿状态出现（哪怕后面失败）
+                _save_secrets(new_secrets)
+            _save_state(new_state)
+        except Exception as exc:  # noqa: BLE001  写盘失败/任意意外都走同一套还原
+            outcome = _rollback_deleted_provider(pid, models_backup, secrets_backup)
+            detail = f"删除提供方 {pid!r} 失败（{type(exc).__name__}: {exc}）"
+            if outcome["rollback"]:
+                detail += f"；还原配置失败：{'；'.join(outcome['rollback'])}"
+            else:
+                detail += "；已把模型配置与密钥文件还原到删除前状态"
+            if outcome["cleanup"]:
+                detail += f"；{'；'.join(outcome['cleanup'])}"
+            raise OSError(detail) from exc
     return True
 
 
@@ -1343,6 +1475,9 @@ def set_active(provider: str, model: Optional[str] = None) -> Dict[str, Any]:
 
     运行期只执行 openai 协议，所以选中 anthropic/gemini 的提供方在这里就拒绝，
     比让 llm_client 到调用时才炸更早、更好解释。
+
+    N11：已停用（`enabled=false`）的提供方、以及显式指定了目录里已停用的模型，
+    一律拒绝并给中文原因——否则面板显示"已停用"，实际却被设成当前提供方继续调用。
     """
     provider = _validate_provider_id(provider)
     if model is not None:
@@ -1360,10 +1495,20 @@ def set_active(provider: str, model: Optional[str] = None) -> Dict[str, Any]:
         entry = state["providers"].get(provider)
         if entry is None:
             raise ModelRegistryError(f"未知提供方 {provider!r}：请先创建提供方。")
+        if not bool(entry.get("enabled", True)):
+            raise ModelRegistryError(
+                f"提供方 {provider!r} 已停用（enabled=false）：它不参与分析调用，不能设为当前提供方。"
+                f"请先在设置面板里打开该提供方的「启用」开关，再设为当前。")
         if entry["protocol"] not in RUNTIME_PROTOCOLS:
             raise ModelRegistryError(
                 f"提供方 {provider!r} 的协议是 {entry['protocol']}，本站运行期只支持 "
                 f"{'、'.join(RUNTIME_PROTOCOLS)}，不能设为当前提供方。")
+        if model is not None:
+            target = _model_entry_of(state, provider, model)
+            if target is not None and not bool(target.get("enabled", True)):
+                raise ModelRegistryError(
+                    f"模型 {model!r} 已停用（enabled=false）：它不参与分析调用，不能设为当前模型。"
+                    f"请先在设置面板里打开该模型的「启用」开关，或不指定模型（用该提供方第一个启用的模型）。")
         state["active"] = {"provider": provider, "model": model}
         _save_state(state)
     view_result = provider_view(provider)

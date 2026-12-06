@@ -198,12 +198,24 @@ class TestActionSkipsRouter(ChatActionTestBase):
         tool_end = [p for n, p in frames if n == "tool_end"][0]
         self.assertEqual(tool_end["tool"], "insights")
 
-    def test_narrate_still_runs_after_action_tool(self):
-        """卡片之后照常走叙述（复用既有流水线，不是"只出卡不出话"）。"""
-        self.run_turn(message="算关注度",
-                      action={"name": "compute_heat", "args": {"x": 1, "y": 2, "z": 3}})
-        self.assertEqual(len(self.narrate.calls), 1)
-        self.assertIn("[热度评估]", self.narrate.calls[0]["user"])
+    def test_heat_action_fastlane_skips_narrate(self):
+        """BUG-19（计划 2.2）：结构化热度 action 整轮零 LLM，不进 _narrate。
+
+        工具返回 local_reply（本地模板）→ loop 直接用本回合本地回复，narrate 与摘要
+        调用都不发生；回复含 [热度评估]、与卡片同源 as_of；done.cost 全零。
+        """
+        frames = self.run_turn(
+            message="算关注度",
+            action={"name": "compute_heat", "args": {"x": 1, "y": 2, "z": 3}})
+        self.assertEqual(self.narrate.calls, [], "零 LLM 快车道不得调用叙述模型")
+        card = [p for n, p in frames if n == "card"][0]
+        narrative = "".join(str(p.get("delta") or "")
+                            for n, p in frames if n == "narrative")
+        self.assertIn("[热度评估]", narrative)
+        self.assertIn(str(card["as_of"]), narrative)
+        done = [p for n, p in frames if n == "done"][0]
+        self.assertEqual(done["cost"], {"requests": 0, "tokens": 0},
+                         "整轮零 LLM：done.cost 必须如实为 0")
 
 
 # ===========================================================================

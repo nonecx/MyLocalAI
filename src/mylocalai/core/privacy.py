@@ -18,7 +18,9 @@ __all__ = [
     "DEFAULT_PREFERENCES",
     "PrivacyPreferences",
     "PrivacyAuthorizationError",
+    "current_preferences",
     "default_path",
+    "invalidate_preferences_cache",
     "load_preferences",
     "save_preferences",
 ]
@@ -168,6 +170,57 @@ def load_preferences(path: Optional[object] = None) -> PrivacyPreferences:
                                   f"privacy preferences invalid; fail-closed defaults applied: {type(exc).__name__}")
 
 
+_CACHE_LOCK = threading.RLock()
+# path 字符串 -> (文件签名, 快照)。签名 = (mtime_ns, size)，文件不存在记 (None, None)。
+# 上限只为防御异常调用方传大量不同 path；超过即整体清空（缓存是可重建的）。
+_CACHE: Dict[str, Any] = {}
+_CACHE_MAX = 64
+
+
+def _signature(target: Path) -> Any:
+    try:
+        stat = target.stat()
+    except OSError:
+        return (None, None)
+    return (int(stat.st_mtime_ns), int(stat.st_size))
+
+
+def invalidate_preferences_cache(path: Optional[object] = None) -> None:
+    """Drop cached snapshots so the next read re-reads the preferences file.
+
+    隐私 PUT 不必显式调用（save_preferences 已自动失效）；提供给"外部改了文件"
+    或测试隔离的调用方。
+    """
+    with _CACHE_LOCK:
+        if path is None:
+            _CACHE.clear()
+        else:
+            _CACHE.pop(str(Path(path) if path is not None else default_path()), None)
+
+
+def current_preferences(path: Optional[object] = None) -> PrivacyPreferences:
+    """Fresh-enough preference snapshot for long-lived stores (N3/BUG-06).
+
+    进程级单例（SessionStore / DossierService / PlatformRunner）不能只在构造时
+    读一次：用户关掉开关后必须立刻影响后续写入。这里按文件签名（mtime/size）
+    缓存——文件没变就不重复解析，变了（或 privacy PUT/显式失效）就返回新快照。
+    语义与 load_preferences 完全一致（损坏/缺失一律 fail-closed 默认值）。
+    """
+    target = Path(path) if path is not None else default_path()
+    key = str(target)
+    signature = _signature(target)
+    with _CACHE_LOCK:
+        cached = _CACHE.get(key)
+        if cached is not None and cached[0] == signature:
+            return cached[1]
+    prefs = load_preferences(target)
+    with _CACHE_LOCK:
+        if len(_CACHE) >= _CACHE_MAX:
+            _CACHE.clear()
+        _CACHE[key] = (signature, prefs)
+    return prefs
+
+
 def save_preferences(raw: Any, path: Optional[object] = None) -> PrivacyPreferences:
     data = _validated(raw)
     target = Path(path) if path is not None else default_path()
@@ -187,4 +240,6 @@ def save_preferences(raw: Any, path: Optional[object] = None) -> PrivacyPreferen
             except OSError:
                 pass
             raise
+    # 写入成功即让进程内的新鲜度缓存失效：下次 current_preferences() 必读到新值。
+    invalidate_preferences_cache(target)
     return PrivacyPreferences(data, target)

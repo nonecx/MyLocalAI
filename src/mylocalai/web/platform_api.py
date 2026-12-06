@@ -7,9 +7,10 @@
 
 隐私口径：本模块只读偏好状态（external_authorized）供前端出引导态；
 授权真正的执行门在 runner/sources（未授权时巡检 skipped、不外发）。
-信息源与领域两组端点同样不设隐私门——它们只改本机配置与手设领域，
-真正的外发发生在巡检（发现源）与试运行（单源抓取）里，由 provider 自己
-按授权/SSRF 口径把关。
+信息源与领域两组端点同样不设隐私门——它们只改本机配置与手设领域；
+真正的外发发生在巡检（发现源）与试运行（单源抓取）里——**单源试运行也是
+外发**（BUG-03）：本模块在调用 provider 前先过实时授权门，未授权返回 403 且
+零 HTTP；provider 侧另有一道同类门（纵深防御）。
 
 领域契约（v7）：`GET /domains` 是前端领域下拉与徽章中文名的唯一数据源；
 `feed_entries.domain` 是 URL 主机域，领域列叫 `topic_domain`（信息流徽章
@@ -97,6 +98,8 @@ def start_scheduler_if_enabled() -> bool:
 
 
 def _external_authorized() -> bool:
+    """实时外发授权态（load_preferences 每次现读文件，偏好改后立即生效；
+    读取异常 fail-closed）。"""
     try:
         return bool(load_preferences().external_allowed(SEARCH_PROVIDER_ID))
     except Exception:  # noqa: BLE001  偏好读取失败按未授权（fail-closed）
@@ -329,11 +332,20 @@ def platform_source_delete(source_id: int) -> Dict[str, Any]:
 def _run_source_test(source_id: int, query: str) -> Dict[str, Any]:
     """单源试运行的公共实现：经 PatrolSourceProvider.test_source 对该源单独跑
     一次发现逻辑（不走 store 清单，保存前也能先试）。同步抓取（RSS/网页），
-    超时由 provider 内部控制；绝不抛，失败如实进 error。"""
+    超时由 provider 内部控制；绝不抛，失败如实进 error。
+
+    试运行=外发（BUG-03）：调用 provider 前先过实时授权门——未授权直接 403
+    中文拒绝且零 HTTP；/test 与 alias（POST /sources/{id}）共用本实现，
+    两条路由口径一致。"""
     store = get_store()
     source = store.get_patrol_source(source_id)
     if source is None:
         raise HTTPException(status_code=404, detail=f"信息源不存在: {source_id}")
+    if not _external_authorized():
+        raise HTTPException(
+            status_code=403,
+            detail="外部处理未授权：试运行会发起外部网络请求，请先在隐私设置中"
+                   "启用并授权「public-search」提供方后再试")
     # query 缺省时用源名，再退备注——两者都空则由 provider 报 empty_query
     text = ((query or "").strip() or str(source.get("name") or "").strip()
             or str(source.get("note") or "").strip())

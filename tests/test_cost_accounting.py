@@ -310,9 +310,14 @@ class TestLoopCostWiring(LoopCostBase):
         self.assertEqual((runs[0]["requests"], runs[0]["tokens"]), (2, 642))
         self.assertEqual(len(stub.calls), 2)
 
-    def test_coarse_fallback_when_snapshot_unavailable(self):
-        """计数面不可用（usage_snapshot 炸）→ 逐段退回 M4 前粗口径：
-        chitchat 成本=路由 1；verify 回合 = 路由1 + llm_turns 3 + 叙述1 = 5。"""
+    def test_coarse_fallback_when_counter_unavailable(self):
+        """计数面不可用（usage_mark 炸）→ 逐段退回 M4 前粗口径：
+        chitchat 成本=路由 1；verify 回合 = 路由1 + llm_turns 3 + 叙述1 = 5。
+
+        依据：修复计划 2.1 / 契约第 4 节（N10，2026-12-06）——段计量改用线程本地
+        usage_mark/usage_since；计数面取不到时仍按旧粗口径兜底，并把该回合标注为
+        计量不完整（complete=False），不补造数字。
+        """
         def _boom():
             raise RuntimeError("计数面不可用（测试注入）")
 
@@ -328,7 +333,7 @@ class TestLoopCostWiring(LoopCostBase):
         def narrate_llm(system, user):
             return ("证据截至今天，仍缺官方细节。", "")
 
-        with mock.patch.object(llm_client, "usage_snapshot", side_effect=_boom):
+        with mock.patch.object(llm_client, "usage_mark", side_effect=_boom):
             loop = self.make_loop({"route_llm": route_llm, "narrate_llm": narrate_llm})
             from mylocalai.assistant.events import EventStream
             out = loop.handle(self.session_id, "你好呀", EventStream(), None)
@@ -383,7 +388,12 @@ class ApiCostSummaryBase(unittest.TestCase):
 
 class TestApiCostSummary(ApiCostSummaryBase):
     def test_session_messages_and_list_cost_summary(self):
-        """/api/sessions/{sid}/messages 与 /api/sessions 附 cost = Σ tool_runs 落库值。"""
+        """旧库（无 turn_costs）→ cost 用 tool_runs 旧口径顶上并标 legacy/incomplete。
+
+        阶段 2.1：cost 结构升级为逐轮 turn_costs 汇总；旧库没有该表数据时，
+        tool_runs 里那批历史数字仍如实展示（不抹成 0），但必须标 legacy=true /
+        complete=false，让前端知道缺路由/叙述/摘要段。
+        """
         sid = self.store.create_session("成本汇总会话")
         rid1 = self.store.start_run(sid, "verify_claim", {"text": "x"})
         self.store.finish_run(rid1, "ok", requests=2, tokens=99)
@@ -392,18 +402,26 @@ class TestApiCostSummary(ApiCostSummaryBase):
 
         msgs = self.client.get(f"/api/sessions/{sid}/messages").json()
         self.assertEqual(msgs["session_id"], sid)
-        self.assertEqual(msgs["cost"], {"requests": 3, "tokens": 110})
+        cost = msgs["cost"]
+        self.assertEqual((cost["requests"], cost["tokens"]), (3, 110))
+        self.assertTrue(cost["legacy"])
+        self.assertFalse(cost["complete"])
+        self.assertEqual(cost["turns"], [])
+        self.assertEqual(cost["legacy_tool_runs"], {"requests": 3, "tokens": 110})
         listing = self.client.get("/api/sessions").json()["sessions"]
         item = next(s for s in listing if s["id"] == sid)
-        self.assertEqual(item["cost"], {"requests": 3, "tokens": 110})
+        self.assertEqual((item["cost"]["requests"], item["cost"]["tokens"]), (3, 110))
+        self.assertTrue(item["cost"]["legacy"])
 
     def test_session_without_tool_runs_reports_zero_cost(self):
-        """纯 chitchat 会话（无 tool_runs）→ cost 如实全零（不编粗口径数字）。"""
+        """纯 chitchat 会话（无 turn_costs / 无 tool_runs）→ cost 如实全零，不编粗口径。"""
         sid = self.store.create_session("闲聊会话")
         self.store.add_message(sid, "user", "你好")
         self.store.add_message(sid, "assistant", "你好。")
         msgs = self.client.get(f"/api/sessions/{sid}/messages").json()
-        self.assertEqual(msgs["cost"], {"requests": 0, "tokens": 0})
+        cost = msgs["cost"]
+        self.assertEqual((cost["requests"], cost["tokens"]), (0, 0))
+        self.assertEqual(cost["turns"], [])
 
     def test_dossier_detail_cost_summary(self):
         """/api/dossiers/{id} 附 cost = Σ analysis_runs 落库值（多批次累加）。"""

@@ -219,8 +219,13 @@ class TestRegistryActiveSelection(LlmClientModelSettingsTestCase):
         self.assertEqual(table["deepseek"]["key_env"], "DEEPSEEK_API_KEY")
         self.assertEqual(table["deepseek"]["model_env"], "DEEPSEEK_MODEL")
         self.assertFalse(table["deepseek"]["supports_thinking_disable"])
-        self.assertEqual(table["longcat"], llm_client._BUILTIN_PROVIDERS["longcat"],
-                         "没被注册表提到的提供方一个字节都不该变")
+        # N11（计划 §0.8）：注册表存在时提供方表会多带一个 enabled 开关（主链/备用链
+        # 据此跳过停用提供方），其余键与内置底表逐字节一致——没有 models.json 时
+        # `providers()` 直接返回底表，连这个键都不会出现（见 TestNoRegistryFile）。
+        unchanged = {k: v for k, v in table["longcat"].items() if k != "enabled"}
+        self.assertEqual(unchanged, llm_client._BUILTIN_PROVIDERS["longcat"],
+                         "没被注册表改过的键一个字节都不该变")
+        self.assertTrue(table["longcat"]["enabled"])
         self.assertEqual(llm_client._resolve()["base_url"], "https://proxy.internal/v1")
         os.environ["DEEPSEEK_BASE_URL"] = "https://env-wins.internal/v1"
         try:

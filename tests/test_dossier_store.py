@@ -408,16 +408,17 @@ class TestMarkersStore(unittest.TestCase):
         migrate() 直接跳过，_ensure_default_profile 撞 no such table: profiles，
         PlatformStore/DossierStore 全构造失败，平台端点集体 500。
 
-        本用例复刻该态：只应用 1-5 与 8-12 段、却把 1..13 全记上账。migrate()
-        应逐段核对实态，只补跑 v6/v7 与 v13 缺失的 DDL（不碰已建好的段、不重放 v5 的
-        UPDATE 回填），返回 3，且库就此完整可用。
+        本用例复刻该态：只应用 1-5 与 8-12 段、却把 1..SCHEMA_VERSION 全记上账。migrate()
+        应逐段核对实态，只补跑 v6/v7、v13 与本轮新增 v14 缺失的 DDL（不碰已建好的段、
+        不重放 v5 的 UPDATE 回填），返回 4，且库就此完整可用。
         """
         conn = connect(self.db)
         try:
             conn.execute("""CREATE TABLE IF NOT EXISTS schema_migrations (
                                 version    INTEGER PRIMARY KEY,
                                 applied_at TEXT NOT NULL)""")
-            applied_scripts = {1, 2, 3, 4, 5, 8, 9, 10, 11, 12}   # v6/v7/v13 不建
+            # v6/v7/v13/v14 不建表/不加列
+            applied_scripts = {1, 2, 3, 4, 5, 8, 9, 10, 11, 12}
             for i, script in enumerate(ds.MIGRATIONS, start=1):
                 if i in applied_scripts:
                     conn.executescript(script)
@@ -427,14 +428,17 @@ class TestMarkersStore(unittest.TestCase):
             self.assertEqual(
                 conn.execute("SELECT COUNT(*) FROM schema_migrations").fetchone()[0],
                 SCHEMA_VERSION)                        # 账是全的，schema 是缺的
-            # 修复：只补 v6/v7 的缺失 DDL
-            self.assertEqual(migrate(conn), 3)
+            # 修复：只补 v6/v7/v13/v14 的缺失 DDL
+            self.assertEqual(migrate(conn), 4)
             tables = {r["name"] for r in conn.execute(
                 "SELECT name FROM sqlite_master WHERE type='table'")}
-            for t in ("profiles", "app_state", "batches", "batch_items"):
+            for t in ("profiles", "app_state", "batches", "batch_items", "turn_costs"):
                 self.assertIn(t, tables)
             dossier_cols = {r[1] for r in conn.execute("PRAGMA table_info(dossiers)")}
             self.assertIn("profile_id", dossier_cols)
+            batch_item_cols = {r[1] for r in conn.execute(
+                "PRAGMA table_info(batch_items)")}
+            self.assertIn("raw_input_expires_at", batch_item_cols)
             # _ensure_default_profile 已能跑：默认档案在场且激活态有值
             self.assertIsNotNone(conn.execute(
                 "SELECT id FROM profiles WHERE key='default'").fetchone())

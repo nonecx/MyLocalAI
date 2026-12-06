@@ -147,33 +147,50 @@ def _merge_registry_providers(base: Dict[str, Dict[str, Any]]) -> Dict[str, Dict
         # 两个键必须落在表里（哪怕注册表给的是空值）：_resolve / provider_spec 都按
         # spec["model"]、spec["base_url"] 直接取值，缺键会 KeyError 而不是"未配置"
         spec["base_url"] = override["base_url"] or str(spec.get("base_url") or "")
-        spec["model"] = override["model"] or str(spec.get("model") or "")
+        # N11：注册表的启用开关必须带进提供方表（主链/备用链据此跳过停用提供方）。
+        # 只有"注册表确实存在"时才写这个键——没有 models.json 时上面的 early return
+        # 保证提供方表与改动前逐字节一致（规格 §0.4 不变量，金样本缓存键依赖它）。
+        spec["enabled"] = bool(override.get("enabled", True))
+        if override.get("model"):
+            spec["model"] = str(override["model"])
+        elif override.get("has_models"):
+            # 注册表明确声明了模型目录、但一个启用的模型都没有：不静默回退到
+            # providers.json 的默认模型（那个模型很可能正是用户刚停用的那个）。
+            # 空模型会在调用链与诊断里被当成"没有可用模型"拦下，零外发。
+            spec["model"] = ""
+        else:
+            # 没有模型目录（自定义提供方/老配置）：保持原有回退口径不变
+            spec["model"] = str(spec.get("model") or "")
         spec.setdefault("supports_thinking_disable", False)
         merged[pid] = spec
     return merged
 
 
-def _registry_provider_overrides() -> Dict[str, Dict[str, str]]:
-    """注册表口径的提供方覆盖表：pid → {base_url, model, key_env}（规格 §5.1）。
+def _registry_provider_overrides() -> Dict[str, Dict[str, Any]]:
+    """注册表口径的提供方覆盖表：pid → {base_url, model, key_env, enabled, has_models}。
 
-    只取 llm_client 用得上的三项。模型取"当前选中的模型"（active.model），其余提供方取
+    只取 llm_client 用得上的几项。模型取"当前选中的模型"（active.model），其余提供方取
     目录里第一个启用的模型——与注册表 active() 的解析口径一致，避免两边对"当前模型"
     给出不同答案（那种不一致会变成"面板显示 A、客户端发 B"的鬼故事）。
+    N11 另外带上 enabled（提供方停用开关）与 has_models（"注册表声明过模型目录"）：
+    后者用来区分"没有模型目录"（回退 providers.json 默认模型，行为不变）与
+    "目录里的模型全停用"（不能回退，否则会调用用户刚停用的模型）。
     """
     data = model_registry.view()
     active = data.get("active") or {}
     active_pid = active.get("provider")
     active_model = active.get("model")
-    overrides: Dict[str, Dict[str, str]] = {}
+    overrides: Dict[str, Dict[str, Any]] = {}
     for entry in data.get("providers") or []:
         pid = str(entry.get("id") or "")
         if not pid:
             continue
+        models = entry.get("models") or []
         model = ""
         if pid == active_pid and active_model:
             model = str(active_model)
-        else:
-            for item in entry.get("models") or []:
+        if not model:
+            for item in models:
                 if item.get("enabled", True):
                     model = str(item.get("id") or "")
                     break
@@ -181,6 +198,8 @@ def _registry_provider_overrides() -> Dict[str, Dict[str, str]]:
             "base_url": str(entry.get("base_url") or ""),
             "model": model,
             "key_env": str(entry.get("key_env") or ""),
+            "enabled": bool(entry.get("enabled", True)),
+            "has_models": bool(models),
         }
     return overrides
 
@@ -316,6 +335,41 @@ def _registry_active_provider() -> str:
         return ""
 
 
+def _provider_model_name(pid: str, spec: Dict[str, Any]) -> str:
+    """该提供方当前生效的模型名（提供方自己的 *_MODEL 环境变量 → 注册表合并值）。
+
+    空串 = 该提供方没有可用的模型（注册表里模型全部停用，或根本没有声明模型）。
+    """
+    env_name = str(spec.get("model_env") or "")
+    from_env = os.environ.get(env_name, "").strip() if env_name else ""
+    return from_env or str(spec.get("model") or "")
+
+
+def _provider_blocked_reason(pid: str, spec: Optional[Dict[str, Any]]) -> str:
+    """N11：该提供方当前为何不能参与调用（已停用 / 没有可用模型）；可调用返回空串。
+
+    停用与"模型全部停用"都在**任何外发之前**拦下：主链、备用链、LangChain 适配层
+    （`first_available_provider`）与健康诊断用的是同一份口径，避免"面板关了、
+    客户端还在调用/计费"。未知提供方由调用方各自处理（这里不重复报"未知"）。
+    """
+    if spec is None:
+        return ""
+    if "enabled" not in spec:
+        # 只有注册表合并过的 spec 才带 enabled 键。注入式旧 spec / 测试替身可能
+        # 既没有 enabled 也没有 model——那不属于"用户把模型全停用了"，不能在这里
+        # 抢在隐私门之前误拦（后续解析会给出"未配置模型"类诊断）。
+        return ""
+    if not bool(spec.get("enabled", True)):
+        return (f"提供方 {pid} 已停用（enabled=false）：不参与主链与备用链调用；"
+                f"请在设置面板里启用它，或把当前提供方换成另一家已启用的提供方。")
+    # "模型全部停用"只在注册表声明过模型目录时才会出现空 model（见
+    # _merge_registry_providers 的 has_models 分支）：此时不能静默回退默认模型。
+    if not _provider_model_name(pid, spec):
+        return (f"提供方 {pid} 没有启用的模型（模型目录里的模型全部停用）："
+                f"请在设置面板里启用至少一个模型，或换一个提供方。")
+    return ""
+
+
 def _provider_key(pid: str, spec: Dict[str, Any]) -> Tuple[str, str]:
     """该提供方的 (密钥, 来源 env|stored|none)（规格 §5.2）。
 
@@ -359,9 +413,14 @@ def _resolve() -> Dict[str, str]:
 
         api_key, _key_source = _provider_key(primary, spec)
         base_url = os.environ.get(spec["base_url_env"], "").strip() or spec["base_url"]
-        model = os.environ.get(spec["model_env"], "").strip() or spec["model"]
+        model = _provider_model_name(primary, spec)
 
-        if not api_key:
+        # N11：停用 / 没有可用模型是比"密钥没配"更早的闸（调用链在隐私门与建客户端
+        # 之前就会跳过它们）。诊断与调用同序，否则健康检查会去让用户配一把用不上的密钥。
+        blocked = _provider_blocked_reason(primary, spec)
+        if blocked:
+            _CONFIG_ERROR = blocked
+        elif not api_key:
             mismatch = [name for name in _LEGACY_KEY_FALLBACK
                         if name != spec["key_env"] and os.environ.get(name, "").strip()]
             if mismatch:
@@ -419,6 +478,11 @@ def _config_diagnosis() -> Tuple[bool, str, str]:
     provider = _provider_names()[0]
     spec = providers().get(provider)
     if spec is not None:
+        # N11：停用 / 没有可用模型发生在隐私门与建客户端之前（调用链先跳过它们），
+        # 所以诊断也必须先报它们；否则"已停用"会被误报成"未授权"或"未配密钥"。
+        blocked = _provider_blocked_reason(provider, spec)
+        if blocked:
+            return False, blocked, "unknown"
         # 未知提供方时调用链在隐私门之前就跳过（spec is None → continue），所以这里
         # 同样不跑隐私门，直接由 config_error() 给出"未知提供方"（类别 unknown）——
         # 否则"提供方不存在"会被误报成"未授权"，那是另一种诊断与实况不符
@@ -579,11 +643,14 @@ def first_available_provider() -> Optional[str]:
     供 mylocalai.llm.adapter（LangChain 侧）复用"提供方表 + 备用链"的同一个口径，
     避免 Agent 只连主提供方、备用链路对它完全无效（2026-10-15 检验报告发现 3）。
     密钥口径同 `_provider_key`：注册表密钥文件里配了的提供方也算"有密钥"。
+    N11：已停用 / 模型全部停用的提供方即使有密钥也不选——适配层同样零调用。
     """
     names = _provider_names()
     for name in names:
         spec = providers().get(name)
         if spec is None:
+            continue
+        if _provider_blocked_reason(name, spec):
             continue
         if _provider_key(name, spec)[0]:
             return name
@@ -724,13 +791,58 @@ _usage_lock = threading.Lock()
 _usage_requests = 0
 _usage_tokens = 0
 
+# N10：进程全局计数会被并发回合互相串账（两轮时间重叠时同一笔上游请求可能被两段
+# delta 各计一次）。这里再加一份**线程本地**累积器：每个 Web 回合在自己的工作线程里
+# 打 mark、读 since，只统计"本线程发起的真实调用"。全局计数保持不变，旧调用方
+# （/api/health、测试断言）口径不受影响。
+_usage_local = threading.local()
+
+
+def _thread_totals() -> Dict[str, int]:
+    totals = getattr(_usage_local, "totals", None)
+    if totals is None:
+        totals = {"requests": 0, "tokens": 0}
+        _usage_local.totals = totals
+    return totals
+
 
 def record_usage(requests: int = 1, tokens: int = 0) -> None:
     """累加真实上游用量（内部使用；供计数点调用，测试也可直接注入）。"""
     global _usage_requests, _usage_tokens
+    delta_requests = int(requests)
+    delta_tokens = int(tokens)
     with _usage_lock:
-        _usage_requests += int(requests)
-        _usage_tokens += int(tokens)
+        _usage_requests += delta_requests
+        _usage_tokens += delta_tokens
+    totals = _thread_totals()
+    totals["requests"] += delta_requests
+    totals["tokens"] += delta_tokens
+
+
+def usage_mark() -> Dict[str, int]:
+    """当前线程的用量快照（N10 回合计量的起点；不读进程全局值）。"""
+    totals = _thread_totals()
+    return {"requests": int(totals["requests"]), "tokens": int(totals["tokens"])}
+
+
+def usage_since(mark: Any) -> Dict[str, int]:
+    """相对某次 usage_mark() 的本线程增量 {"requests", "tokens"}（不为负）。"""
+    totals = _thread_totals()
+    base = mark if isinstance(mark, dict) else {}
+    try:
+        base_requests = int(base.get("requests") or 0)
+        base_tokens = int(base.get("tokens") or 0)
+    except (TypeError, ValueError):
+        base_requests = base_tokens = 0
+    return {"requests": max(0, int(totals["requests"]) - base_requests),
+            "tokens": max(0, int(totals["tokens"]) - base_tokens)}
+
+
+def usage_reset() -> None:
+    """清零**当前线程**的用量累积器（回合开始/测试隔离用；不动进程全局值）。"""
+    totals = _thread_totals()
+    totals["requests"] = 0
+    totals["tokens"] = 0
 
 
 def usage_snapshot() -> Dict[str, int]:
@@ -1056,6 +1168,9 @@ def _chat_raw_providers(
     `extra_params`：这次要多发给上游的模型参数（推理等级档位），空/None = 不多带。
     由 `_chat_raw` 按**主提供方**推导后整链共用：缓存键钉的就是主提供方，参数口径跟着
     键走，备用链路换提供方时才不会悄悄换一批请求字节（否则同一个键会对应不同请求）。
+
+    N11：`enabled=false` 的提供方 / 模型不参与这条链——停用与"模型全部停用"都在
+    隐私门与建客户端、任何 HTTP 之前 `continue`，只把中文原因记进错误汇总。
     """
     errors: List[str] = []
     for index, name in enumerate(_provider_names()):
@@ -1066,6 +1181,11 @@ def _chat_raw_providers(
         spec = providers().get(name)
         if spec is None:
             errors.append(f"{name}: 未知提供方")
+            continue
+        blocked = _provider_blocked_reason(name, spec)
+        if blocked:
+            # 停用 / 没有可用模型：零外发、零计费，原因如实汇总（不静默跳过）
+            errors.append(f"{name}: {blocked}")
             continue
         base_url = os.environ.get(spec["base_url_env"], "").strip() or spec["base_url"]
         try:
@@ -1087,7 +1207,7 @@ def _chat_raw_providers(
             errors.append(f"{name}: {missing}")
             continue
         base_url = os.environ.get(spec["base_url_env"], "").strip() or spec["base_url"]
-        model = os.environ.get(spec["model_env"], "").strip() or spec["model"]
+        model = _provider_model_name(name, spec)
         # 关闭思维链：只对该提供方声明了 supports_thinking_disable 的发，别家一律不带
         # （不是所有提供方都认这个 extra_body；认的才发，省一次白打）
         use_no_thinking = (enable_thinking is False and supports_thinking_disable(name))

@@ -44,6 +44,7 @@ class PrivacyLifecycleTests(unittest.TestCase):
         self.assertEqual(self.store.evidence(did_cache)[0]["snippet"], "external excerpt")
         stats = self.store.purge_expired(now=NOW)
         self.assertEqual(stats, {"results_deleted": 1, "input_rows_cleared": 1,
+                                 "batch_input_rows_cleared": 0,
                                  "cache_rows_cleared": 1})
         self.assertIsNone(self.store.get_dossier(did_result))
         self.assertEqual(self.store.get_dossier(did_raw)["input_text"], "")
@@ -52,7 +53,7 @@ class PrivacyLifecycleTests(unittest.TestCase):
         self.assertEqual(cache_row["url"], "https://example.org/a")
         self.assertEqual(self.store.purge_expired(now=NOW),
                          {"results_deleted": 0, "input_rows_cleared": 0,
-                          "cache_rows_cleared": 0})
+                          "batch_input_rows_cleared": 0, "cache_rows_cleared": 0})
 
     def test_result_retention_is_not_extended_by_conclusion_versions(self):
         did = self.store.create_dossier("result", "", save_result=True,

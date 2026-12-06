@@ -250,21 +250,32 @@ def _router_system(registry: Optional[ToolRegistry], prompts: Dict[str, Any],
 
 
 def _role_allowlist(rules: Dict[str, Any], role: Optional[str]) -> List[str]:
-    """角色工具白名单解析（fail-open）。
+    """角色工具白名单解析。
 
-    - role 缺省 / role="full" → 全局 tool_allowlist（full 恒全量，不读配置）；
-    - role_tool_allowlists 段缺失 / 角色缺项 / 值非列表 / 空列表 → 回落全局
-      tool_allowlist（不裁剪，与加角色前行为逐位一致）；
-    - 否则返回该角色的白名单（专用工具 verify_claim/recheck_dossier 仅
-      layperson/full，见 assistant_rules.json 的段注释）。
+    - role 缺省（None，不加角色的旧调用形状）→ 全局 tool_allowlist（逐位不变）；
+    - role="full" → 全局 tool_allowlist（full 恒全量，不读配置）；
+    - **未知角色**（空串 / 不在角色枚举里）→ 空清单：fail-closed，受限能力全拒，
+      不授予 full（计划 0.7 / 契约 §6：角色解析失败或未知一律拒绝；web 层的
+      require_role_of() 在更早一步就会 503，这里是助手侧的最后一道闸）；
+    - **已知角色**：role_tool_allowlists 段缺失 / 角色缺项 / 值非列表 / 空列表
+      → 回落全局 tool_allowlist（既有角色配置规则保持不变，不裁剪）。
     """
     global_list: List[str] = [str(a) for a in (rules.get("tool_allowlist") or [])]
-    if not role or str(role) == "full":
+    if role is None or str(role) == "full":
         return global_list
+    role_key = str(role)
+    # 已知角色枚举的唯一来源是 dossier.profiles.ROLES（v6 封闭枚举）。
+    # 惰性 import：保持 router 模块导入轻量，也避免极端情况下的导入顺序问题。
+    try:
+        from mylocalai.dossier.profiles import ROLES as _known_roles
+    except Exception:  # noqa: BLE001  枚举读不到时按本地常量兜底（不放宽）
+        _known_roles = ("layperson", "analyst", "monitor", "full")
+    if role_key not in _known_roles:
+        return []
     section = rules.get("role_tool_allowlists")
     if not isinstance(section, dict):
         return global_list
-    raw = section.get(str(role))
+    raw = section.get(role_key)
     if not isinstance(raw, list) or not raw:
         return global_list
     return [str(a) for a in raw]

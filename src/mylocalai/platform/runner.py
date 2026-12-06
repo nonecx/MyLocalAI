@@ -10,6 +10,10 @@
 隐私与降级（fail-closed，与助手核心同一文化）：
   - 外部检索/抓取未授权（external_allowed("public-search")）→ 整次巡检跳过
     （status=skipped + 明确原因），不外发、不落库、不静默；
+  - 授权实时（BUG-04）：privacy= 未注入时每轮 scan 现取 current_preferences()，
+    并在每个 provider 发现/深查真正外发前再次核验；中途撤权立即停止后续外发
+    （已完成条目保留）；偏好读取/求值异常一律拒绝本轮（fail-closed），
+    绝不沿用构造时快照；
   - 结果保存未启用（result_allowed）→ 条目只进当次返回、不写库；档案由
     DossierService 自行门控（start_dossier 返 None）；
   - LLM 不可用/查验失败 → 条目保留、status=verify_failed，风险只由热度与
@@ -34,7 +38,7 @@ from __future__ import annotations
 import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from mylocalai.core.privacy import PrivacyPreferences, load_preferences
+from mylocalai.core.privacy import PrivacyPreferences, current_preferences
 from mylocalai.dossier.service import DossierService
 from mylocalai.platform.candidates import (FeedCandidate, dedup_candidates,
                                            near_duplicate)
@@ -57,6 +61,10 @@ _DOMAINS_UNSET = object()
 _REPORT_UNSET = object()
 
 
+class _ExternalProcessingRevoked(RuntimeError):
+    """巡检中途撤权：停止后续外发；已完成条目的结果保留、不回滚。"""
+
+
 class PlatformRunner:
     """一次巡检的编排门面。所有重依赖可注入；缺省惰性装配真实引擎。"""
 
@@ -72,8 +80,15 @@ class PlatformRunner:
         self.store = store or PlatformStore()
         loaded, self.rule_warnings = load_rules()
         self.rules = rules if rules is not None else loaded
-        self.privacy = privacy or load_preferences()
-        self.dossiers = dossiers or DossierService(privacy=self.privacy)
+        # 隐私偏好新鲜度（BUG-04）：privacy= 是调用方显式注入的快照/测试替身
+        # （传入即恒用注入值）；未注入时，每个决策点现取 current_preferences()，
+        # 绝不只在构造时读一次——scheduler 长期复用同一个 Runner，撤权必须对
+        # 下一轮立即生效。self.privacy 只是"本轮快照"的发布点，scan() 每轮刷新。
+        self._privacy_override = privacy
+        # 兼容读取用：构造时发布一份快照（旧调用方可能读 runner.privacy），但
+        # 授权判据不在构造期固定——每轮/每个外发点都用 _current_privacy() 现取。
+        self.privacy = privacy if privacy is not None else current_preferences()
+        self.dossiers = dossiers or DossierService(privacy=self._privacy_override)
         self._agent = agent
         # 领域线程（platform.domains）：注入优先；未注入走惰性 import property。
         self._domains = _DOMAINS_UNSET if domains is None else domains
@@ -87,6 +102,25 @@ class PlatformRunner:
         else:
             self.providers, w = build_providers(self.rules, store=self.store)
             self.rule_warnings.extend(w)
+
+    # ---- 实时授权（BUG-04：每轮刷新 + 外发前复核 + 读取异常 fail-closed）----
+
+    def _current_privacy(self) -> PrivacyPreferences:
+        """当前偏好快照：注入优先（测试替身/显式快照），否则现取。
+
+        用 core.privacy.current_preferences()（按文件签名缓存），避免构造期
+        一次性快照导致撤权/授权对后续轮次不生效。
+        """
+        if self._privacy_override is not None:
+            return self._privacy_override
+        return current_preferences()
+
+    def _external_authorized_now(self) -> bool:
+        """外发前复核：现取偏好判定 public-search 授权；任何读取/求值异常 → 拒绝。"""
+        try:
+            return bool(self._current_privacy().external_allowed(SEARCH_PROVIDER_ID))
+        except Exception:  # noqa: BLE001  偏好读取异常一律拒绝（fail-closed）
+            return False
 
     # ---- 引擎惰性装配（与 web 层 get_rumor_agent 同口径）----
 
@@ -213,12 +247,25 @@ class PlatformRunner:
         except Exception:  # noqa: BLE001  连 scan 记录都写不了也只影响记账
             summary["warnings"].append("scan_runs 记录失败（store_error）")
 
-        persist = bool(self.privacy.result_allowed())
+        # 每轮刷新偏好（BUG-04）：把本轮快照发布到 self.privacy，后续子方法
+        # （结果保存门控/建档门控）与外部授权判据用同一份；读取/求值异常一律
+        # 拒绝本轮（fail-closed），不沿用构造时快照、不默认放行。
+        try:
+            privacy = self._current_privacy()
+            persist = bool(privacy.result_allowed())
+            external_allowed = bool(privacy.external_allowed(SEARCH_PROVIDER_ID))
+        except Exception:  # noqa: BLE001  偏好读取异常 → 拒绝本轮外发
+            summary["status"] = "skipped"
+            summary["error"] = "privacy_check_failed"
+            summary["warnings"].append("偏好读取失败（privacy_check_failed）：本轮拒绝外发")
+            self._finish(scan_id, summary, started)
+            return summary
+        self.privacy = privacy
         if not persist:
             summary["warnings"].append("核查结果保存未启用：本次巡检结果只进当次返回，不落库")
 
         # 外部授权门：搜索与 RSS 抓取都算外发，未授权整次跳过（fail-closed）
-        if not self.privacy.external_allowed(SEARCH_PROVIDER_ID):
+        if not external_allowed:
             summary["status"] = "skipped"
             summary["error"] = "external_processing_not_authorized"
             self._finish(scan_id, summary, started)
@@ -237,6 +284,7 @@ class PlatformRunner:
         state = {"verify_left": max(0, int(self.rules.get("deep_verify", {})
                                            .get("max_per_scan", 3)))}
         cancelled = False
+        revoked = False
         scope_s = float(self.rules.get("deep_verify", {}).get("deadline_s", 120) or 0)
         from mylocalai.llm import llm_cache
         with llm_cache.deadline_scope(scope_s if scope_s > 0 else None):
@@ -249,11 +297,19 @@ class PlatformRunner:
                                         cancel_check):
                         cancelled = True     # 候选循环里取消：已完成的条目保留
                         break
+                except _ExternalProcessingRevoked:
+                    # 中途撤权：立即停止后续外发，不再开新的 provider/深查请求。
+                    revoked = True
+                    break
                 except Exception:  # noqa: BLE001  单条监控词失败不拖垮整次巡检
                     summary["counters"]["degraded"] += 1
                     summary["warnings"].append("监控词处理失败（analysis_degraded）")
 
-        if cancelled:
+        if revoked:
+            summary["status"] = "partial" if summary["entries"] else "skipped"
+            summary["error"] = "external_processing_not_authorized"
+            summary["warnings"].append("巡检中途撤权：已停止后续外发（已完成条目保留）")
+        elif cancelled:
             summary["status"] = "cancelled"
             summary["error"] = "已取消（用户中断）"
         elif summary["counters"]["degraded"] and not summary["entries"]:
@@ -279,6 +335,10 @@ class PlatformRunner:
         domain, domain_source = self._resolve_domain(query, row, summary)
         raw: List[FeedCandidate] = []
         for provider in self.providers:
+            # 实际外发前复核（BUG-04）：每轮/每个 provider 前现取授权；
+            # 撤权后不再开新请求，已完成的条目保留。
+            if not self._external_authorized_now():
+                raise _ExternalProcessingRevoked()
             res = provider.discover(query, k, query_id=query_id)
             if res.degraded:
                 summary["counters"]["degraded"] += 1
@@ -391,6 +451,9 @@ class PlatformRunner:
         deep_status = "not_triggered"
         deep_reason = "below_threshold"
         if needs_deep:
+            # 深查会发起检索/LLM 外发：开跑前再核验一次实时授权（BUG-04）。
+            if not self._external_authorized_now():
+                raise _ExternalProcessingRevoked()
             if state["verify_left"] <= 0:
                 deep_status = "budget_exhausted"
                 deep_reason = "verification_budget_exhausted"

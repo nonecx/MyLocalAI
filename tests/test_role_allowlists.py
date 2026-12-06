@@ -8,8 +8,11 @@
     （单条说法核查与统计说法核查是普通用户工作区的主责）；
     compare_dossiers → 仅 analyst + full（档案对比是专业用户·材料分析的主责）；
     event_timeline → 仅 monitor + full（事件时间线是专业用户·领域监测的主责）；
-  - fail-open：assistant_rules 缺 role_tool_allowlists 段 / 角色缺项 / 非列表 /
-    空 → 回落全局 tool_allowlist（不裁剪）；full 恒全量；
+  - 解析规则（2026-12-06 起）：已知角色的既有 allowlist 规则与缺配置回落不变；
+    **未知角色**（空串/不在四角色枚举里）→ 空允许集（fail-closed，不授予 full，
+    依据修复计划 0.7 / 契约 §6）；role=None 仍是"不加角色"的旧调用形状（全局）；
+  - fail-open（仅限已知角色的配置缺失）：assistant_rules 缺 role_tool_allowlists
+    段 / 角色缺项 / 非列表 / 空 → 回落全局 tool_allowlist（不裁剪）；full 恒全量；
   - 面板通道服务端闸：batch → {analyst, full}、monitor → {monitor, full}，
     403 带诚实中文 detail；读端点不设角色闸（只按 profile_id 归属分家）。
 
@@ -171,7 +174,7 @@ class TestRoleAllowlistConfig(unittest.TestCase):
 
 
 # ===========================================================================
-# 2. fail-open 解析：_role_allowlist 的回落路径
+# 2. 白名单解析：已知角色配置缺失的回落 + 未知角色 fail-closed
 # ===========================================================================
 class TestRoleAllowlistResolution(unittest.TestCase):
     def setUp(self) -> None:
@@ -195,13 +198,13 @@ class TestRoleAllowlistResolution(unittest.TestCase):
         self.assertNotIn("verify_claim", out)
 
     def test_missing_section_falls_back(self):
-        """缺 role_tool_allowlists 段 → 回落全局（不裁剪）。"""
+        """已知角色 + 缺 role_tool_allowlists 段 → 回落全局（既有规则不变）。"""
         rules = {k: v for k, v in self.rules.items() if k != "role_tool_allowlists"}
         out = router_mod._role_allowlist(rules, "analyst")
         self.assertEqual(out, [str(a) for a in rules["tool_allowlist"]])
 
     def test_missing_role_or_bad_shape_falls_back(self):
-        """角色缺项 / 值非列表 / 空列表 → 回落全局（fail-open，不裁剪）。"""
+        """已知角色的白名单缺项 / 值非列表 / 空列表 → 回落全局（既有规则不变）。"""
         global_list = [str(a) for a in self.rules["tool_allowlist"]]
         cases = (
             {"analyst": None},                              # 值为 None
@@ -215,10 +218,17 @@ class TestRoleAllowlistResolution(unittest.TestCase):
                 role = "analyst" if "analyst" in section else "monitor"
                 self.assertEqual(router_mod._role_allowlist(rules, role), global_list)
 
-    def test_unknown_role_falls_back(self):
-        """未知角色（白名单段里没有的名字）→ 回落全局。"""
-        self.assertEqual(router_mod._role_allowlist(self.rules, "no_such_role"),
-                         [str(a) for a in self.rules["tool_allowlist"]])
+    def test_unknown_role_is_denied(self):
+        """未知角色（白名单段里没有的名字）→ 空清单（fail-closed）。
+
+        依据：修复计划 0.7 / 契约 §6——角色解析失败或未知一律拒绝，不再回落全局
+        （原 fail-open 行为已按计划改为拒绝）。
+        """
+        self.assertEqual(router_mod._role_allowlist(self.rules, "no_such_role"), [])
+
+    def test_empty_role_is_denied(self):
+        """空角色串（未知，不冒充 full）→ 空清单（计划 0.7 fail-closed）。"""
+        self.assertEqual(router_mod._role_allowlist(self.rules, ""), [])
 
 
 # ===========================================================================
@@ -341,12 +351,18 @@ class TestRouteRoleFiltering(RouteRoleTestBase):
         self.assertEqual(legacy_calls[0]["system"], calls_with[0]["system"])
         self.assertIn("verify_claim", calls_with[0]["system"])
 
-    def test_fail_open_unknown_role_keeps_verify_claim(self):
-        """未知角色（白名单缺项）→ 回落全局，verify_claim 仍可用。"""
+    def test_unknown_role_denied_keeps_no_verify_claim(self):
+        """未知角色（不是闭环枚举里的角色）→ 空允许集：verify_claim 也被拒。
+
+        依据：修复计划 0.7（角色未知/解析失败一律拒绝，不授予 full）。
+        路由层表现为"枚举外 → clarify"，与既有降级话术一致。
+        """
         out, calls = self.route({"action": "verify_claim", "text": "x"},
                                 role="no_such_role")
-        self.assertEqual(out["action"], "verify_claim")
-        self.assertIn("verify_claim", calls[0]["system"])
+        self.assertEqual(out["action"], "clarify")
+        self.assertIn("verify_claim", out["error"])
+        # 目录也不列工具（fail-closed，不向模型暴露任何受限能力）
+        self.assertIn("可用工具目录", calls[0]["system"])
 
     def test_fail_open_missing_section_keeps_verify_claim(self):
         """rules 删掉 role_tool_allowlists 段 → 回落全局（不裁剪）。"""
@@ -482,15 +498,29 @@ class TestBatchPanelRoleGate(PanelGateTestBase):
         self.assertIn(bid, [b["id"] for b in resp.json()["batches"]])
         self.assertEqual(self.client.get(f"/api/batch/{bid}").status_code, 200)
 
-    def test_active_role_fail_open(self):
-        """profile store 读不到（旧库/故障）→ _active_role 返 full，闸放行。"""
+    def test_active_role_fail_closed(self):
+        """profile store 读不到（旧库/故障）→ _active_role 抛 503，受限写操作拒绝。
+
+        依据：修复计划 0.7 / 契约 §2、§6——角色解析失败改为 fail-closed，
+        不再默认 full 放行（原 test_active_role_fail_open 行为已按计划反转）。
+        """
+        from fastapi import HTTPException
         from mylocalai.web import profiles_api
 
         def _boom():
             raise RuntimeError("profile store 不可用")
 
         self._patch(profiles_api, "get_profile_store", _boom)
-        self.assertEqual(self.batch_api._active_role(), "full")
+        with self.assertRaises(HTTPException) as ctx:
+            self.batch_api._active_role()
+        self.assertEqual(ctx.exception.status_code, 503)
+        self.assertIn("角色", str(ctx.exception.detail))
+        # 受限写端点同样 fail-closed：503，且不落库
+        self.activate("ws-a", "材料分析区", "analyst")
+        resp = self.client.post("/api/batch", json={"items": ["材料甲"]})
+        self.assertEqual(resp.status_code, 503, resp.text)
+        self.assertIn("角色", str(resp.json()["detail"]))
+        self.assertEqual(self.store.list_batches(), [])
 
 
 class TestMonitorPanelRoleGate(PanelGateTestBase):
@@ -576,6 +606,24 @@ class TestMonitorPanelRoleGate(PanelGateTestBase):
         self.assertEqual(self.client.get(f"/api/subscriptions/{sid}").status_code, 200)
         self.assertEqual(self.client.get(f"/api/subscriptions/{sid}/runs").status_code,
                          200)
+
+    def test_active_role_fail_closed(self):
+        """角色读取失败 → 受限写（建订阅）503，不默认 full（计划 0.7）。"""
+        from fastapi import HTTPException
+        from mylocalai.web import profiles_api
+
+        def _boom():
+            raise RuntimeError("profile store 不可用")
+
+        self._patch(profiles_api, "get_profile_store", _boom)
+        with self.assertRaises(HTTPException) as ctx:
+            self.monitor_api._active_role()
+        self.assertEqual(ctx.exception.status_code, 503)
+        resp = self.client.post("/api/subscriptions",
+                                json={"topic": "某地自来水", "frequency_s": 3600})
+        self.assertEqual(resp.status_code, 503, resp.text)
+        self.assertIn("角色", str(resp.json()["detail"]))
+        self.assertEqual(self.store.list_subscriptions(), [])
 
 
 if __name__ == "__main__":

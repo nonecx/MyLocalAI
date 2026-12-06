@@ -22,10 +22,13 @@
 降级文化（§5.7）：路由失败 → clarify；工具异常 → error 事件 + 诚实降级回复 + run 状态
 error，会话不崩；叙述失败 → 卡片 + 固定模板收尾，**永不因叙述失败丢结论**。
 
-成本真实计数（M4，§6 M4/§8）：路由/叙述/摘要与每个工具段的真实 LLM 成本取自
-llm_client 进程计数器的快照 delta（真实上游调用数 + usage tokens），分别记入
-done.cost、tool_runs.finish_run 与档案 analysis_runs（经 _CostDossiers 在
-record_analysis 调用点注入）；计数面不可用时逐段退回 M4 前的粗口径，绝不挡回合。
+成本真实计数（M4/N10，§6 M4/§8；修复计划 2.1）：路由/工具/叙述/摘要各段的真实
+LLM 成本取自 llm_client **线程本地**累积器（usage_mark/usage_since）的段前/段后增量，
+分别记入 done.cost、tool_runs.finish_run 与档案 analysis_runs（经 _CostDossiers 在
+record_analysis 调用点注入），并在回合结束时把四段汇总交给
+SessionStore.record_turn_cost（存储接口由数据层实现；未落地时跳过落库，回合照常）；
+线程本地口径保证并发的两个 Web 回合互不串账（不再用进程全局快照差）；计数面不可用时
+逐段退回 M4 前的粗口径并把该回合标注为计量不完整，绝不挡回合。
 """
 
 from __future__ import annotations
@@ -308,43 +311,116 @@ class _ServiceBox:
 
 
 # ---------------------------------------------------------------------------
-# M4 成本真实计数接线（工作指导 §6 M4 / §8）
+# M4/N10 成本真实计数接线（工作指导 §6 M4 / §8；修复计划 2.1）
 # ---------------------------------------------------------------------------
-# 口径：路由/叙述/摘要与每个工具的真实 LLM 成本 = llm_client 进程计数器（真实上游
-# 调用数 / usage tokens）在**本回合本段前后**的快照 delta。快照取不到（计数面不可用）
-# 时退回 M4 前的粗口径（路由/叙述/摘要各记 1 次尝试、工具用其 out.cost 粗记），
-# 保证成本是增益面：计数器故障绝不挡回合。已知边界如实声明：Agent 的 LangChain
-# 工具轮不经 llm_client，不计入（见 llm_client.record_usage 处注释）。
+# 口径（N10，2026-12-06）：路由/工具/叙述/摘要与每个工具的真实 LLM 成本 = llm_client
+# **线程本地**累积器（usage_mark/usage_since）在**本回合本段前后**的增量。Web 的每个
+# 回合跑在独立工作线程里，线程本地累积器让两个时间重叠的回合各记各的账——不再使用
+# 进程全局 usage_snapshot 差值（并发时同一笔上游请求会被两段 delta 各计一次）。
+# 快照取不到（计数面不可用）时退回 M4 前的粗口径（路由/叙述/摘要各记 1 次尝试、
+# 工具用其 out.cost 粗记），并把本回合标注为计量不完整（complete=False），保证成本是
+# 增益面：计数器故障绝不挡回合。已知边界如实声明：Agent 的 LangChain 工具轮不经
+# llm_client，不计入（见 llm_client.record_usage 处注释）。
 
-def _usage_now() -> Optional[Dict[str, int]]:
-    """进程级真实用量快照；计数面不可用时返回 None（调用方退粗口径）。"""
+#: 回合成本分段名（契约第 4 节：route/tool/narration/summary，各 {"requests","tokens"}）。
+_TURN_COST_SEGMENTS = ("route", "tool", "narration", "summary")
+
+#: 生产路径上"会话归属解析失败/会话不存在"时拒绝执行的跨档案工具（BUG-14/26）。
+#: 这些工具要么经 tools_guard.dossier_visible 读档案，要么直接按 ctx.profile_id 读写
+#: 档案库（list_dossiers / check_heat / verify_claim / analyze_speech / insights）；
+#: 身份无法确认时一律不执行，避免 profile_id=None 变成"不检查"的通行证。
+_PROFILE_SCOPED_ACTIONS = frozenset({
+    "verify_claim", "analyze_speech", "check_heat", "list_dossiers", "get_dossier",
+    "recheck_dossier", "export_card", "read_opinions", "deep_read", "insights",
+    "compare_dossiers",
+})
+
+#: 身份不可用时的安全降级提示（用户可见；不含别的工作区任何信息）。
+_PROFILE_UNRESOLVED_REPLY = (
+    "本次请求涉及本机档案，但当前会话的工作区归属无法确认（会话归属解析失败或会话不存在），"
+    "已按安全策略拒绝执行跨档案工具，未读取、也未写入任何档案。请刷新页面重试；"
+    "若持续出现，请检查本机档案库/工作区配置。")
+
+
+def _usage_mark() -> Optional[Dict[str, int]]:
+    """当前线程用量快照（N10 分段计量起点）；计数面不可用返回 None（退粗口径）。"""
     try:
-        from mylocalai.llm.llm_client import usage_snapshot
-        return usage_snapshot()
+        from mylocalai.llm.llm_client import usage_mark
+        return usage_mark()
     except Exception:  # noqa: BLE001  计数是增益面：取不到就退回粗口径，绝不挡回合
         return None
 
 
-def _usage_delta(base: Optional[Dict[str, int]]) -> Optional[Dict[str, int]]:
-    """相对 base 的真实用量 delta；base/当前快照任一不可用 → None。"""
-    if base is None:
+def _usage_delta(mark: Optional[Dict[str, int]]) -> Optional[Dict[str, int]]:
+    """相对某次 _usage_mark 的**本线程**用量增量；mark/增量取不到 → None。"""
+    if mark is None:
         return None
-    now = _usage_now()
-    if now is None:
+    try:
+        from mylocalai.llm.llm_client import usage_since
+        delta = usage_since(mark)
+        return {"requests": int(delta.get("requests") or 0),
+                "tokens": int(delta.get("tokens") or 0)}
+    except Exception:  # noqa: BLE001
         return None
-    return {"requests": max(0, int(now["requests"]) - int(base["requests"])),
-            "tokens": max(0, int(now["tokens"]) - int(base["tokens"]))}
 
 
-def _add_usage_delta(cost: Dict[str, int], base: Optional[Dict[str, int]],
-                     fallback_requests: int = 0) -> None:
-    """把一段真实用量 delta 记入成本账；快照不可用退粗口径（fallback_requests 次尝试）。"""
-    delta = _usage_delta(base)
-    if delta is not None:
-        cost["requests"] += delta["requests"]
-        cost["tokens"] += delta["tokens"]
-    else:
-        cost["requests"] += fallback_requests
+class _TurnCost:
+    """单回合分段计量（N10）：{route,tool,narration,summary: {"requests","tokens"}}。
+
+    线程本地 mark/since：并发回合各持一个实例、各算各的线程账，互不串账。
+    complete=False 表示本回合至少有一段走了粗口径（计数面不可用/段增量取不到），
+    交给 SessionStore.record_turn_cost 时如实标注"不完整"，不补造数量。
+    """
+
+    def __init__(self) -> None:
+        self.segments: Dict[str, Dict[str, int]] = {
+            name: {"requests": 0, "tokens": 0} for name in _TURN_COST_SEGMENTS}
+        self.complete: bool = True
+
+    def mark(self) -> Optional[Dict[str, int]]:
+        return _usage_mark()
+
+    def record_delta(self, segment: str, delta: Optional[Dict[str, int]],
+                     fallback_requests: int = 0,
+                     fallback_tokens: int = 0) -> Dict[str, int]:
+        """把一段**已算好的**增量记入分段账；delta=None 退粗口径并标记不完整。"""
+        if delta is None:
+            self.complete = False
+            delta = {"requests": int(fallback_requests), "tokens": int(fallback_tokens)}
+        target = self.segments.setdefault(segment, {"requests": 0, "tokens": 0})
+        target["requests"] += int(delta["requests"])
+        target["tokens"] += int(delta["tokens"])
+        return delta
+
+    def record(self, segment: str, mark: Optional[Dict[str, int]],
+               fallback_requests: int = 0,
+               fallback_tokens: int = 0) -> Dict[str, int]:
+        """把从 mark 起到现在的本线程增量记入分段账；计数面不可用退粗口径。"""
+        return self.record_delta(segment, _usage_delta(mark),
+                                 fallback_requests=fallback_requests,
+                                 fallback_tokens=fallback_tokens)
+
+    def snapshot(self) -> Dict[str, Dict[str, int]]:
+        return {name: dict(value) for name, value in self.segments.items()}
+
+
+def _new_turn_id() -> str:
+    """本回合成本行的标识（SessionStore.record_turn_cost 的 turn_id）。
+
+    现成 run_id 要到工具回合才知道（chat-only 回合没有 run），故用时间戳+单调计数
+    生成唯一串；跨线程可能同毫秒，单调纳秒部分兜底。
+    """
+    return f"turn-{int(time.time() * 1000)}-{time.monotonic_ns() % 1_000_000_000}"
+
+
+def _add_usage_delta(cost: Dict[str, int], turn_cost: _TurnCost, segment: str,
+                     base: Optional[Dict[str, int]],
+                     fallback_requests: int = 0) -> Dict[str, int]:
+    """把一段真实用量增量记入回合总成本与分段账；快照不可用退粗口径。"""
+    delta = turn_cost.record(segment, base, fallback_requests=fallback_requests)
+    cost["requests"] = int(cost.get("requests", 0)) + int(delta["requests"])
+    cost["tokens"] = int(cost.get("tokens", 0)) + int(delta["tokens"])
+    return delta
 
 
 #: 卡片 → 角色呈现（v6 多 Profile 分家）：普通用户版隐去的**展示字段**。
@@ -424,19 +500,20 @@ def _prompts_for_role(prompts: Dict[str, Any], role: str) -> Dict[str, Any]:
 
 
 class _CostDossiers:
-    """ctx.dossiers 的成本接线代理（M4）：把真实 delta 注入 record_analysis。
+    """ctx.dossiers 的成本接线代理（M4/N10）：把真实 delta 注入 record_analysis。
 
     tools_verify 的 handler 在执行期内调 ctx.dossiers.record_analysis(
     requests=llm_turns, tokens=0)（M4 前的粗口径占位）。verify/recheck 的全部上游
     调用都发生在 record_analysis 之前，故"调用点即该工具真实成本的收敛点"：本代理
-    把 requests/tokens 参数替换为进程计数器的真实 delta（快照不可用时原样透传、
-    退回粗口径），让档案 analysis_runs 拿到真实成本——tools_verify/service 均为
-    只读文件，接线收敛在 loop 层。其余属性一律透传。
+    把 requests/tokens 参数替换为**本线程** mark 起的真实增量（计数面不可用时原样
+    透传、退回粗口径），让档案 analysis_runs 拿到真实成本——tools_verify/service 均为
+    只读文件，接线收敛在 loop 层。N10：用线程本地 mark/since，并发回合不串账。
+    其余属性一律透传。
     """
 
-    def __init__(self, inner: Any, base: Optional[Dict[str, int]]) -> None:
+    def __init__(self, inner: Any, mark: Optional[Dict[str, int]]) -> None:
         self._inner = inner
-        self._base = base
+        self._base = mark
 
     def record_analysis(self, dossier_id: int, result: Dict[str, Any], **kwargs: Any):
         delta = _usage_delta(self._base)
@@ -464,7 +541,7 @@ def _qualified_profile(store: Any, rules: Dict[str, Any]) -> Optional[Dict[str, 
     画像的**可见面**（insights 卡 / /api/insights/*）已按工作区过滤。
     """
     try:
-        # 惰性 import（先例：_usage_now / _verify 内的引擎 import），测试可 mock 模块属性
+        # 惰性 import（先例：_usage_mark / _verify 内的引擎 import），测试可 mock 模块属性
         from mylocalai.dossier.insights import qualified_source_profile, source_profiles
         cfg = (rules or {}).get("source_profile")
         try:
@@ -1094,7 +1171,15 @@ class AssistantLoop:
                  sessions: Any = None, dossiers: Any = None,
                  services: Optional[Dict[str, Any]] = None,
                  rules: Optional[Dict[str, Any]] = None,
-                 prompts: Optional[Dict[str, Any]] = None) -> None:
+                 prompts: Optional[Dict[str, Any]] = None,
+                 allow_unscoped_profile: bool = False) -> None:
+        """构造编排器。
+
+        allow_unscoped_profile（BUG-14/26 显式兼容开关，**仅测试用**，缺省 False）：
+        打开后，会话归属解析失败/会话不存在时仍按"未注入工作区"放行跨档案工具，
+        与 v6 前的旧测试替身行为逐位一致。生产路径（web/MCP）一律不传，保持
+        fail-closed：解析失败即拒绝跨档案工具，绝不把 profile_id=None 当通行证。
+        """
         self._registry = registry
         self._sessions = sessions
         self._dossiers = dossiers
@@ -1102,6 +1187,7 @@ class AssistantLoop:
         self._service_box: Optional[_ServiceBox] = None
         self._rules = rules
         self._prompts = prompts
+        self._allow_unscoped_profile = bool(allow_unscoped_profile)
 
     # ---- 惰性缺省（构造零开销，web 首请求才装配） ----
 
@@ -1193,14 +1279,27 @@ class AssistantLoop:
         路由 LLM，直接走既有"工具→卡片→叙述→落库"流水线。**非法立即抛给调用方**
         （ValidationError/ToolNotAllowed；web 层转 400）——不走"永不抛"的降级路径：
         本通道的调用方是可信前端，把非法输入折成 error 事件会让前端不知道请求没生效。
+
+        身份 fail-closed（BUG-14/26）与角色预检（N6，2026-12-06）：action 通道的
+        角色白名单与执行侧同源（router._role_allowlist）；会话归属解析失败/会话不存在
+        时**预检即拒绝**（ToolNotAllowed → web 400），不让"预检通过、200+internal
+        执行拒绝"的分叉出现；只有显式 allow_unscoped_profile（仅测试）才放行旧口径。
         """
         if events is None:
             events = EventStream()
         # 校验放在 try 之前：非法 action 必须抛给调用方，不得被外层兜底折成 error 事件
-        # 角色白名单（2026-11-22）：action 通道与路由通道共用同一份按角色裁剪的清单
+        # 角色白名单（2026-11-22）：action 通道与路由通道共用同一份按角色裁剪的清单。
+        # N6：web 预检会显式传 role；role=None 保持旧全局口径（web 生产路径不依赖它）。
         if action is not None:
-            _role = str(self._session_profile(self.sessions, int(session_id)).get("role")
-                        or "full")
+            profile = self._session_profile(self.sessions, int(session_id))
+            if self._identity_unresolved(profile):
+                # BUG-14/26：身份解析失败不是"未注入"，不得 fail-open——预检即拒绝。
+                raise ToolNotAllowed(_PROFILE_UNRESOLVED_REPLY)
+            if self._allow_unscoped_profile and not profile.get("resolved"):
+                # 显式旧替身开关（仅测试）：未注入工作区的旧口径 = full
+                _role = "full"
+            else:
+                _role = str(profile.get("role") or "")
             action_plan = self.resolve_action(action, role=_role)
         else:
             action_plan = None
@@ -1209,10 +1308,14 @@ class AssistantLoop:
                                   "degraded": False, "cost": {"requests": 0, "tokens": 0}}
         budget = self._turn_budget_s()
         at = time.monotonic() + budget if budget is not None else None
+        # N10 分段计量：每回合一个 _TurnCost（线程本地 mark/since），结束后交
+        # SessionStore.record_turn_cost 落库；存储接口未落地/写失败一律静默跳过。
+        turn_cost = _TurnCost()
+        turn_id = _new_turn_id()
         try:
             with llm_cache.deadline_scope_at(at):
                 self._turn(int(session_id), str(user_text or ""), events, cancel_check, result,
-                           action_plan=action_plan)
+                           action_plan=action_plan, turn_cost=turn_cost)
         except Exception as exc:  # noqa: BLE001  最外层防线：会话不崩
             try:
                 events.emit("error", code="internal", recoverable=False,
@@ -1220,6 +1323,8 @@ class AssistantLoop:
             except Exception:  # noqa: BLE001
                 pass
             result["degraded"] = True
+        finally:
+            self._persist_turn_cost(int(session_id), turn_id, turn_cost)
         return result
 
     # ---- 轮预算（§8） ----
@@ -1314,8 +1419,12 @@ class AssistantLoop:
              action 通道不提供绕过（测试锁定这一条）。
         参数最后过 registry.validate 规整（只保留声明过的键，越界抛 ValidationError）。
 
-        role（2026-11-22 角色工作流）：action 通道与路由通道共用同一份按角色裁剪的
-        白名单（缺省 None = 全局清单，行为与旧版逐位一致）；tools 计划带
+        role（2026-11-22 角色工作流；N6 修复 2026-12-06）：Web 预检会把目标会话/
+        激活档案的角色显式传进来，action 通道与路由通道共用**同一份**
+        router._role_allowlist 裁剪的清单（不复制规则表）：被角色 allowlist 拒绝的
+        action 在**预检阶段**就抛 ToolNotAllowed（web 转 400），执行侧不再出现
+        "预检过、200+internal 执行拒"的分叉。role 缺省 None = 全局清单（旧口径，
+        向后兼容；仅 direct caller/旧装配使用）。tools 计划带
         plan_id/capability_id（编排层 §3）。
         """
         name, args = action_payload(action)
@@ -1399,27 +1508,64 @@ class AssistantLoop:
     # ---- 指纹先问再查（M3-1 首要验收项：谣言库沉淀 + 相似说法秒回） ----
 
     def _session_profile(self, sessions: Any, session_id: int) -> Dict[str, Any]:
-        """会话归属的档案工作区：{"profile_id", "role"}（v6 多 Profile 分家）。
+        """会话归属的档案工作区：{"profile_id", "role", "resolved", "error"}。
 
-        role 决定卡片呈现（layperson → 简化结论卡）；profile_id 供工具层做
-        跨工作区防护与建档归属。任何失败（stub 会话库/旧装配/库故障）一律按
-        {"profile_id": None, "role": "full"} 降级——不裁剪、不拦截，与加角色
-        分家前的行为逐位一致。
+        role 决定卡片呈现/提示词 posture；profile_id 供工具层做跨工作区防护与建档
+        归属。BUG-14/26（2026-12-06）起不再 fail-open：
+          - resolved=True → 归属行确实读到（profile_id 可能是 int，也可能是异常的
+            None——后者按 fail-closed 拒绝跨档案工具，见 _identity_unresolved）；
+          - resolved=False → 会话库不提供 session_profile（旧测试替身/旧装配）、
+            读取异常或会话不存在。调用方不得把 profile_id=None 当通行证；只有显式
+            allow_unscoped_profile（仅测试注入）才按旧口径放行。
+        role 在 resolved=False 时为空串（未知角色，不冒充 full）。
         """
         getter = getattr(sessions, "session_profile", None)
         if not callable(getter):
-            return {"profile_id": None, "role": "full"}
+            return {"profile_id": None, "role": "", "resolved": False,
+                    "error": "会话库未提供工作区归属解析"}
         try:
-            row = getter(int(session_id)) or {}
-        except Exception:  # noqa: BLE001  工作区解析失败 = 不裁剪
-            return {"profile_id": None, "role": "full"}
-        pid = row.get("profile_id") if isinstance(row, dict) else None
+            row = getter(int(session_id))
+        except Exception as exc:  # noqa: BLE001  工作区解析失败 = fail-closed
+            return {"profile_id": None, "role": "", "resolved": False,
+                    "error": f"{type(exc).__name__}: {exc}"}
+        if not isinstance(row, dict) or not row:
+            return {"profile_id": None, "role": "", "resolved": False,
+                    "error": "会话不存在或归属行缺失"}
+        pid = row.get("profile_id")
         try:
             pid = int(pid) if pid is not None else None
         except (TypeError, ValueError):
             pid = None
-        role = str(row.get("role") or "").strip() if isinstance(row, dict) else ""
-        return {"profile_id": pid, "role": role or "full"}
+        role = str(row.get("role") or "").strip()
+        return {"profile_id": pid, "role": role, "resolved": True, "error": ""}
+
+    def _identity_unresolved(self, profile: Dict[str, Any]) -> bool:
+        """会话身份是否不可用（BUG-14/26）：解析失败或归属为空，且未打开旧替身开关。
+
+        allow_unscoped_profile=True（仅测试注入）→ 恒返回 False（旧口径放行）。
+        """
+        if self._allow_unscoped_profile:
+            return False
+        if not profile.get("resolved"):
+            return True
+        return profile.get("profile_id") is None
+
+    def _persist_turn_cost(self, session_id: int, turn_id: str,
+                           turn_cost: _TurnCost) -> None:
+        """回合结束把四段成本交 SessionStore.record_turn_cost（契约第 4 节）。
+
+        数据层接口未落地（旧库/替身没有该方法）或写失败 → 静默跳过：成本落库是
+        增益面，绝不因存储故障丢掉回合结果。complete 如实标注计量是否完整。
+        """
+        sessions = self._sessions
+        recorder = getattr(sessions, "record_turn_cost", None) if sessions is not None else None
+        if not callable(recorder):
+            return
+        try:
+            recorder(int(session_id), str(turn_id), turn_cost.snapshot(),
+                     bool(turn_cost.complete))
+        except Exception:  # noqa: BLE001
+            pass
 
     def _fingerprint_hit(self, plan: Dict[str, Any], rules: Dict[str, Any],
                          profile_id: Optional[int] = None) -> Optional[Dict[str, Any]]:
@@ -1562,18 +1708,35 @@ class AssistantLoop:
 
     def _turn(self, session_id: int, user_text: str, events: EventStream,
               cancel_check: Optional[Callable[[], bool]], result: Dict[str, Any],
-              action_plan: Optional[Dict[str, Any]] = None) -> None:
-        """单回合实现。action_plan 非 None 时跳过路由，直接执行调用方指定的工具计划。"""
+              action_plan: Optional[Dict[str, Any]] = None,
+              turn_cost: Optional[_TurnCost] = None) -> None:
+        """单回合实现。action_plan 非 None 时跳过路由，直接执行调用方指定的工具计划。
+
+        turn_cost（N10）：本回合分段计量器（route/tool/narration/summary）；
+        缺省时自建一个（直接调用 _turn 的旧测试路径仍可用，只是不会落库）。
+        """
         rules = self.rules
         sessions, dossiers, services = self.sessions, self.dossiers, self.services
         cost = result["cost"]
+        if turn_cost is None:
+            turn_cost = _TurnCost()
 
         # ② 会话所属档案工作区（v6 多 Profile 分家）：role 决定卡片呈现与
         #    提示词 posture，profile_id 供工具层做跨工作区防护与建档归属。
-        #    解析失败按 full/None 降级（提示词逐位不变）。
+        #    BUG-14/26：解析失败不再伪装成 full/None——role 记空串、identity 标记
+        #    为不可用，跨档案工具一律拒绝（见下方工具循环与 tools_guard）。
         profile = self._session_profile(sessions, session_id)
         profile_id: Optional[int] = profile.get("profile_id")
-        profile_role: str = str(profile.get("role") or "full")
+        identity_unresolved = self._identity_unresolved(profile)
+        if identity_unresolved:
+            profile_id = None
+        if profile.get("resolved"):
+            profile_role = str(profile.get("role") or "")
+        else:
+            # 未注入工作区的旧口径（显式 allow_unscoped_profile，仅测试）按 full；
+            # 生产路径 fail-closed：未知角色 → 路由器按角色白名单空清单裁剪（纯闲聊
+            # 可用，任何工具都进不来），执行侧还有下方跨档案工具短路兜底。
+            profile_role = "full" if self._allow_unscoped_profile else ""
         # 角色提示词合并（full/未知角色返回基座原对象，逐位不变）
         prompts = _prompts_for_role(self.prompts, profile_role)
 
@@ -1636,13 +1799,18 @@ class AssistantLoop:
                 # 预检是纯词表子串匹配（零 LLM 成本）；拒绝不进路由模型
                 plan = {"kind": "refusal", "reply": refusal["reply"], "error": ""}
             elif plan is None:
-                # M4 真实计数：路由段成本 = 计数器 delta；快照不可用退粗口径（+1 次咨询尝试）
-                route_base = _usage_now()
-                history_hint, last_dossier_id = self._route_context(session_id, history)
+                # N10 分段计量：路由段成本 = 本线程 mark/since 增量；计数面不可用退粗口径
+                route_mark = turn_cost.mark()
+                if identity_unresolved:
+                    # BUG-14/26：身份不可用时不给路由喂"活跃档案卡/最近档案 id"背景
+                    # （归档上下文按档案号读跨库标题），背景留空、不猜 id。
+                    history_hint, last_dossier_id = "", None
+                else:
+                    history_hint, last_dossier_id = self._route_context(session_id, history)
                 plan = self._route_plan(user_text, history_hint=history_hint,
                                         id_fallback=last_dossier_id, prompts=prompts,
                                         role=profile_role)
-                _add_usage_delta(cost, route_base, fallback_requests=1)
+                _add_usage_delta(cost, turn_cost, "route", route_mark, fallback_requests=1)
 
             if pending is not None and plan.get("kind") != "tools":
                 # 复核修复（M3 P2-2）：待决只对**紧随的下一轮**生效。本回合没有被消费
@@ -1683,15 +1851,16 @@ class AssistantLoop:
             elif action == "chitchat" and not reply.strip():
                 # chitchat 路由没给 reply → narrate_llm 补一句（§5.1）；再失败用固定话术
                 # （roles 段的 chitchat_fallback 覆盖随局部 prompts 生效）
-                narrate_base = _usage_now()
+                narrate_mark = turn_cost.mark()
                 text, _err = self._narrate(history, "", prompts=prompts)
                 narrated = True
-                _add_usage_delta(cost, narrate_base, fallback_requests=1)
+                _add_usage_delta(cost, turn_cost, "narration", narrate_mark,
+                                 fallback_requests=1)
                 reply = (text or "").strip() or str(prompts.get("chitchat_fallback", ""))
             self._say(events, reply)
             sessions.add_message(session_id, "assistant", reply, kind="text")
             result.update(action=action, reply=reply)
-            self._maybe_summarize(session_id, cost)
+            self._maybe_summarize(session_id, cost, turn_cost=turn_cost)
             events.emit("done", cost=cost)
             return
 
@@ -1754,23 +1923,43 @@ class AssistantLoop:
             events.emit("tool_start", tool=str(step["action"]),
                         args_preview=_preview(step["args"]), est_s=est_s)
 
+            # BUG-14/26：会话身份不可用 → 跨档案工具**不执行**（不做任何档案读写，
+            # 初扫也不做——recheck 的初扫会按档案号读原文），改为安全降级事件 + 回复。
+            blocked = (identity_unresolved
+                       and str(step["action"]) in _PROFILE_SCOPED_ACTIONS)
+
             # ④ 慢查先发本地初扫（零成本 markers，§5.3：仅 verify 类）
-            scan_text = self._scan_text(step, dossiers)
-            if scan_text is not None:
-                chips = self._scan_chips(scan_text)
-                events.emit("scan", markers=chips, text=self._scan_intro(chips, prompts))
+            if not blocked:
+                scan_text = self._scan_text(step, dossiers)
+                if scan_text is not None:
+                    chips = self._scan_chips(scan_text)
+                    events.emit("scan", markers=chips, text=self._scan_intro(chips, prompts))
 
             t0 = time.perf_counter()
-            tool_base = _usage_now()   # 工具段真实成本基线（M4 计数接线）
+            tool_mark = turn_cost.mark()   # N10 工具段真实成本基线（本线程 mark/since）
             tool_error = ""
             out: Dict[str, Any] = {}
             try:
                 ctx = SimpleNamespace(sessions=sessions,
-                                      dossiers=_CostDossiers(dossiers, tool_base),
+                                      dossiers=_CostDossiers(dossiers, tool_mark),
                                       events=events, cancel_check=cancel_check,
                                       services=services, profile_id=profile_id,
+                                      profile_scope_known=bool(profile.get("resolved")),
+                                      legacy_unscoped_profile=self._allow_unscoped_profile,
                                       plan_id=plan.get("plan_id"))
-                if spec is None:
+                if blocked:
+                    # 身份不可用：拒绝执行（tools_guard 是二道闸，这里先短路，保证
+                    # list_dossiers/check_heat 等直连 ctx.profile_id 的工具同样零访问）。
+                    # local_reply 让本回合走零 LLM 收尾：安全降级提示原样成为回复，
+                    # 不再把"已拒绝"交给叙述模型改写（也不发起摘要调用）。
+                    out = {"ok": False, "card": None, "digest": _PROFILE_UNRESOLVED_REPLY,
+                           "local_reply": _PROFILE_UNRESOLVED_REPLY,
+                           "cost": {"requests": 0, "tokens": 0}, "dossier_id": None,
+                           "degraded": True}
+                    events.emit("error", code="profile_unresolved", recoverable=True,
+                                message=_PROFILE_UNRESOLVED_REPLY)
+                    result["degraded"] = True
+                elif spec is None:
                     tool_error = f"工具未注册: {step['action']}"
                 else:
                     out = spec["handler"](ctx, **step["args"])
@@ -1779,8 +1968,8 @@ class AssistantLoop:
             except Exception as exc:  # noqa: BLE001  工具炸了会话不炸（§6 M2-3 验收）
                 out, tool_error = {}, f"{type(exc).__name__}: {exc}"
             duration = time.perf_counter() - t0
-            # M4 真实计数：该工具执行期间进程计数器的 delta = 它真实花掉的上游调用/token
-            tool_delta = _usage_delta(tool_base)
+            # N10 真实计数：该工具执行期间**本线程**计数器的增量 = 它真实花掉的上游调用/token
+            tool_delta = _usage_delta(tool_mark)
 
             # 工具后取消轮询（§5.3 取消链）：慢工具执行期间用户断开 → 协作收工。
             # 不再发卡片/叙述（断开后也送不到前端）；run 记 cancelled（已建档则带上
@@ -1817,14 +2006,14 @@ class AssistantLoop:
                          "task_status": str(out.get("task_status") or "")}
             else:
                 three = shell_to_three_axis(out)
-            # M4 真实计数：tool_run/done.cost 记工具段真实 delta；快照不可用退回
-            # 工具自报的粗口径 out.cost（M4 前口径）
-            if tool_delta is not None:
-                run_cost = dict(tool_delta)
-            else:
-                coarse = out.get("cost") or {}
-                run_cost = {"requests": int(coarse.get("requests", 0)),
-                            "tokens": int(coarse.get("tokens", 0))}
+            # N10 真实计数：tool_run/done.cost 记工具段真实 delta；计数面不可用退回
+            # 工具自报的粗口径 out.cost（M4 前口径）并把本回合标注为计量不完整。
+            coarse = out.get("cost") or {}
+            coarse_requests = int(coarse.get("requests", 0) or 0)
+            coarse_tokens = int(coarse.get("tokens", 0) or 0)
+            run_cost = turn_cost.record_delta("tool", tool_delta,
+                                              fallback_requests=coarse_requests,
+                                              fallback_tokens=coarse_tokens)
             executed.append({"step": step, "run_id": run_id, "out": out,
                              "duration": duration, "status": status, "error": tool_error,
                              "run_cost": run_cost, "three": three})
@@ -1901,6 +2090,12 @@ class AssistantLoop:
         digest = "\n\n".join(str(e["out"].get("digest") or "") for e in executed
                              if e["out"].get("digest"))
         failed = [e for e in executed if e["error"]]
+        # BUG-19 零 LLM 快车道：工具自带 local_reply（确定性结果，如 compute_heat 的
+        # 本地模板）→ 直接用本回合本地回复，不进 _narrate；本回合也不做摘要调用，
+        # 保证整轮 requests=0/tokens=0（回复/卡片/digest 同源，口径不重算）。
+        local_replies = [str(e["out"].get("local_reply") or "").strip() for e in executed
+                         if str(e["out"].get("local_reply") or "").strip()]
+        zero_llm_fastlane = bool(local_replies)
         if deadline_hit:
             # 轮预算耗尽：不再发起叙述调用（预算同尽），用外置诚实降级文案收尾——
             # 已有卡片照发；没有卡片就如实说没有，绝不编一个结论补位（§5.7）。
@@ -1908,14 +2103,16 @@ class AssistantLoop:
                 "deadline_reply",
                 "本轮核查时间预算已用尽，取证未能在预算内完成。已有结论以上方卡片为准。"))
             result["degraded"] = True
+        elif zero_llm_fastlane:
+            reply = "\n\n".join(local_replies)
         elif failed and not digest:
             reply = str(prompts.get("degraded_reply", "深查暂时不可用（{reason}）。")).format(
                 reason=failed[0]["error"])
         else:
-            # M4 真实计数：叙述段成本 = 计数器 delta；快照不可用退粗口径（+1 次尝试）
-            narrate_base = _usage_now()
+            # N10 真实计数：叙述段成本 = 本线程 mark/since 增量；计数面不可用退粗口径
+            narrate_mark = turn_cost.mark()
             text, _err = self._narrate(history, digest, prompts=prompts)
-            _add_usage_delta(cost, narrate_base, fallback_requests=1)
+            _add_usage_delta(cost, turn_cost, "narration", narrate_mark, fallback_requests=1)
             if text and str(text).strip():
                 reply = str(text).strip()
             else:
@@ -1944,9 +2141,9 @@ class AssistantLoop:
                         duration_s=round(e["duration"], 3), degraded=degraded,
                         dossier_id=out.get("dossier_id"))
 
-        if not deadline_hit:
-            # 预算已尽的回合不再发起摘要 LLM 调用（§8：预算耗尽后不开新的上游调用）
-            self._maybe_summarize(session_id, cost)
+        if not deadline_hit and not zero_llm_fastlane:
+            # 预算已尽/零 LLM 快车道都不发起摘要上游调用（§8；BUG-19 整轮零 LLM）
+            self._maybe_summarize(session_id, cost, turn_cost=turn_cost)
         events.emit("done", cost=cost)
 
     # ---- 组装件 ----
@@ -2017,12 +2214,18 @@ class AssistantLoop:
                 return ""
         return ""
 
-    def _maybe_summarize(self, session_id: int, cost: Dict[str, int]) -> None:
+    def _maybe_summarize(self, session_id: int, cost: Dict[str, int],
+                         turn_cost: Optional[_TurnCost] = None) -> None:
         """超长会话摘要（§5.4）：距上一次摘要累计 trigger_messages 条消息才触发一次。
 
         只统计最近一次摘要之后的消息：摘要落库为 system_note 后即"覆盖"此前历史，
         避免每个回合都重复摘要；摘要失败静默退回 context.py 的确定性拼接（不落备注）。
+
+        turn_cost（N10）：摘要段的线程本地 mark/since 成本记入 summary 段；缺省
+        自建一个计量器（直接单测旧路径仍可用，只是不参与回合落库）。
         """
+        if turn_cost is None:
+            turn_cost = _TurnCost()
         cfg = self.rules.get("summary_model") or {}
         try:
             trigger = int(cfg.get("trigger_messages", 60))
@@ -2040,12 +2243,12 @@ class AssistantLoop:
         convo = "\n".join(f"{m.get('role')}: {str(m.get('content') or '')[:200]}"
                           for m in msgs if m.get("role") != "system_note")
         system = str(self.prompts.get("summary_system", ""))
-        sum_base = _usage_now()   # M4 真实计数：摘要段成本基线
+        sum_mark = turn_cost.mark()   # N10 摘要段成本基线（本线程）
         try:
             text, _err = self.services["summarize_llm"](system, convo)
         except Exception:  # noqa: BLE001
             return
-        _add_usage_delta(cost, sum_base, fallback_requests=1)
+        _add_usage_delta(cost, turn_cost, "summary", sum_mark, fallback_requests=1)
         if text and str(text).strip():
             self.sessions.add_message(session_id, "system_note",
                                       f"{_SUMMARY_PREFIX} {str(text).strip()}", kind="text")

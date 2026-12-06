@@ -3,15 +3,20 @@
 
 内置 provider（计划决策 2：监控词 + 搜索引擎 + RSS 都要；信息源管理再加巡检源）：
   - `SearchDiscoveryProvider`：包 retrieval.search.search_all（360/百度聚合），
-    授权门与检索层同口径（external_allowed("public-search")）；
+    授权门与检索层同口径（external_allowed("public-search")，每次现取）；
   - `RssDiscoveryProvider`：平台规则 rss_sources 里配置的 RSS/Atom 源，
-    抓取复用 retrieval.search 的 SSRF 防护（_host_is_public，不重复实现安全层），
+    抓取复用 retrieval.search._safe_fetch 的逐跳 SSRF 防护（不重复实现安全层），
     按关键词过滤条目。热榜（微博热搜等无公开 API 的源）经 RSSHub 之类中转后
     同样走本 provider，无需新代码——扩展点即"再加一条 rss_sources 配置"；
   - `PatrolSourceProvider`：巡检信息源（store.patrol_sources，用户可配/可停用/
     可绑定监控词）。rss 类源复用上面的 feed 解析路径；page 类源走"页面链接
     粗糖提取"（安全取页 → 抽链接 → 锚文本命中监控词），覆盖门户/专题页这类
     没有 feed 的静态列表页。单源试运行入口 test_source 供平台 /test 端点用。
+
+外发授权（BUG-03/04，fail-closed）：所有真正抓取的路径（RSS feed / page 页 /
+单源试运行）在发请求前都调 `_external_gate()` 现取偏好并校验
+`external_allowed("public-search")`——未授权零 HTTP；偏好读取/求值异常按未授权
+处理，不沿用任何构造期快照。
 
 统一契约（runner 只面对这个形状）：
     discover(query, k, query_id=None) -> ProviderResult{candidates, degraded, error}
@@ -51,6 +56,20 @@ _PAGE_MAX_BYTES = 600_000
 _PAGE_TIMEOUT = 10
 
 
+def _external_gate(provider_id: str = SEARCH_PROVIDER_ID) -> Tuple[bool, str]:
+    """外发授权门（与检索层同口径 ``public-search``，每次现取、fail-closed）。
+
+    返回 ``(是否允许, 诊断原因)``。长生命周期 provider 不得沿用构造期快照：
+    用户撤权/授权必须在下一次抓取前生效（BUG-03/04）；偏好读取或求值异常
+    一律按未授权处理，绝不默认放行。
+    """
+    try:
+        from mylocalai.core.privacy import current_preferences
+        return bool(current_preferences().external_allowed(provider_id)), ""
+    except Exception as exc:  # noqa: BLE001  偏好读取失败按未授权（fail-closed）
+        return False, f"privacy_check_failed: {type(exc).__name__}"
+
+
 @dataclass
 class ProviderResult:
     """一次发现的结果：候选列表 + 降级标记 + 原因。"""
@@ -86,12 +105,7 @@ class SearchDiscoveryProvider(DiscoveryProvider):
         self._provider_id = provider_id
 
     def _authorized(self) -> Tuple[bool, str]:
-        try:
-            from mylocalai.core.privacy import load_preferences
-            prefs = load_preferences()
-            return prefs.external_allowed(self._provider_id), ""
-        except Exception as exc:  # noqa: BLE001  偏好读取失败按未授权（fail-closed）
-            return False, f"privacy_check_failed: {type(exc).__name__}"
+        return _external_gate(self._provider_id)
 
     def discover(self, query: str, k: int,
                  query_id: Optional[int] = None) -> ProviderResult:
@@ -137,9 +151,11 @@ class SearchDiscoveryProvider(DiscoveryProvider):
 class RssDiscoveryProvider(DiscoveryProvider):
     """RSS/Atom 发现源：配置的 feed 列表 + 关键词过滤。
 
-    抓取安全：只允许 http/https、解析主机后拒绝私网/环回/链路本地（复用
-    retrieval.search._host_is_public）、大小与超时上限。XML 解析前剥掉
-    DOCTYPE/ENTITY（stdlib ET 不解析外部实体，剥掉是纵深防御）。
+    抓取安全（BUG-03/04/12）：每次抓取先过实时授权门（未授权零 HTTP）；
+    再走检索层 _safe_fetch——只允许 http/https、逐跳（含每个重定向目标）校验
+    解析后主机为公网地址、不自动跟随重定向、跳数上限 3、流式累计硬字节上限
+    立即停止、所有路径关闭响应。XML 解析前剥掉 DOCTYPE/ENTITY（stdlib ET
+    不解析外部实体，剥掉是纵深防御）。
     """
 
     name = "rss"
@@ -180,30 +196,27 @@ class RssDiscoveryProvider(DiscoveryProvider):
     # ---- 内部：抓取与解析 ----
 
     def _fetch_feed(self, url: str) -> Tuple[List[FeedCandidate], str]:
-        """抓一个 feed → (候选, 错误串)。任何失败都返回 ([], reason)，不抛。"""
+        """抓一个 feed → (候选, 错误串)。任何失败都返回 ([], reason)，不抛。
+
+        顺序：授权门（每次现取，未授权零外发）→ 逐跳安全抓取（scheme/公网主机
+        逐跳校验、不自动跟随重定向、跳数上限 3、流式累计硬字节上限、所有路径
+        关闭响应）→ XML 解析。抓取安全层在 retrieval.search._safe_fetch。
+        """
+        allowed, why = _external_gate()
+        if not allowed:
+            return [], "external_processing_not_authorized" + (
+                f"（{why}）" if why else "")
         try:
-            from urllib.parse import urlparse
-            import requests
-            parsed = urlparse(url)
-            if parsed.scheme not in ("http", "https") or not parsed.hostname:
-                return [], "url_invalid"
-            # 复用检索层同一 SSRF 防护（跨包借私有函数有注释约束：不重复实现安全层）
-            from mylocalai.retrieval.search import _host_is_public
-            if not _host_is_public(parsed.hostname):
-                return [], "host_not_public"
-            resp = requests.get(url, timeout=_RSS_TIMEOUT, stream=True,
-                                headers={"User-Agent": "Mozilla/5.0 (compatible; MyLocalAI-Platform/1.0)",
-                                         "Accept": "application/rss+xml,application/xml,text/xml,*/*"})
-            try:
-                if resp.status_code != 200:
-                    return [], f"http_{resp.status_code}"
-                raw = resp.content or b""
-            finally:
-                resp.close()
-            if len(raw) > _RSS_MAX_BYTES:
-                return [], "too_large"
+            from mylocalai.retrieval.search import _safe_fetch
+            outcome = _safe_fetch(
+                url, timeout=_RSS_TIMEOUT, max_bytes=_RSS_MAX_BYTES,
+                headers={"User-Agent": "Mozilla/5.0 (compatible; MyLocalAI-Platform/1.0)",
+                         "Accept": "application/rss+xml,application/xml,text/xml,*/*"})
+            if not outcome.ok:
+                return [], outcome.error or "fetch_failed"
+            raw = outcome.body or b""
             text = _decode_xml(raw)
-            return self._parse_feed(text, url)
+            return self._parse_feed(text, outcome.url or url)
         except Exception as exc:  # noqa: BLE001  单源失败不拖垮整个发现
             return [], f"{type(exc).__name__}"
 
@@ -347,6 +360,13 @@ class PatrolSourceProvider(DiscoveryProvider):
         name = str(src.get("name") or src.get("url") or "未命名源")
         url = str(src.get("url") or "").strip()
         kind = str(src.get("kind") or "").strip().lower()
+        # 试运行也是外发：发请求前先过实时授权门（含 /test 与 alias 两条路由
+        # 共用的本次实现；未授权零外发，如实 degraded 而不是静默成功）。
+        allowed, why = _external_gate()
+        if not allowed:
+            return ProviderResult(degraded=True,
+                                  error=f"{name}: external_processing_not_authorized"
+                                        + (f"（{why}）" if why else ""))
         if not url.startswith(("http://", "https://")):
             return ProviderResult(degraded=True, error=f"{name}: url_invalid")
         terms = _split_terms(query)
@@ -377,38 +397,30 @@ class PatrolSourceProvider(DiscoveryProvider):
                                k: int) -> Tuple[List[FeedCandidate], str]:
         """安全取一个页面 → 抽链接 → 锚文本命中监控词 → (候选, 错误串)。
 
-        口径：复用 browser.extract_links（只收可靠档位域名的链接、相对地址按
-        base_url 绝对化、锚文本去标签），再要求锚文本命中 _split_terms 任一
-        词（大小写不敏感）。任何失败返回 ([], reason)，不抛。
+        口径：授权门（每次现取，未授权零外发）→ 逐跳安全抓取（scheme/公网主机
+        逐跳校验、不自动跟随重定向、跳数上限 3、流式累计硬字节上限、所有路径
+        关闭响应）→ 复用 browser.extract_links（只收可靠档位域名的链接、相对
+        地址按 base_url 绝对化、锚文本去标签），再要求锚文本命中 _split_terms
+        任一 词（大小写不敏感）。任何失败返回 ([], reason)，不抛。
         """
+        allowed, why = _external_gate()
+        if not allowed:
+            return [], "external_processing_not_authorized" + (
+                f"（{why}）" if why else "")
         try:
-            from urllib.parse import urlparse
-            import requests
-            parsed = urlparse(url)
-            if parsed.scheme not in ("http", "https") or not parsed.hostname:
-                return [], "url_invalid"
-            # 复用检索层同一 SSRF 防护（跨包借私有函数有注释约束：不重复实现安全层）
-            from mylocalai.retrieval.search import _host_is_public
-            if not _host_is_public(parsed.hostname):
-                return [], "host_not_public"
-            resp = requests.get(url, timeout=_PAGE_TIMEOUT, stream=True,
-                                headers={"User-Agent": "Mozilla/5.0 (compatible; MyLocalAI-Platform/1.0)",
-                                         "Accept": "text/html,application/xhtml+xml,*/*"})
-            try:
-                if resp.status_code != 200:
-                    return [], f"http_{resp.status_code}"
-                raw = resp.content or b""
-            finally:
-                resp.close()
+            from mylocalai.retrieval.search import _decode_html, _safe_fetch
+            outcome = _safe_fetch(
+                url, timeout=_PAGE_TIMEOUT, max_bytes=_PAGE_MAX_BYTES,
+                headers={"User-Agent": "Mozilla/5.0 (compatible; MyLocalAI-Platform/1.0)",
+                         "Accept": "text/html,application/xhtml+xml,*/*"})
+            if not outcome.ok:
+                return [], outcome.error or "fetch_failed"
+            raw = outcome.body or b""
             if not raw:
                 return [], "empty_page"
-            if len(raw) > _PAGE_MAX_BYTES:
-                return [], "too_large"
-            # 复用检索层 HTML 解码（_decode_html 只读 resp.content，给最小适配器）
-            from mylocalai.retrieval.search import _decode_html
-            html = _decode_html(_RawPage(raw))
+            html = _decode_html(raw)
             from mylocalai.retrieval.browser import extract_links
-            links = extract_links(html, url, self._page_max_links)
+            links = extract_links(html, outcome.url or url, self._page_max_links)
             if not links:
                 return [], "no_links_extracted"
             terms = _split_terms(query)
@@ -439,13 +451,6 @@ class PatrolSourceProvider(DiscoveryProvider):
             return out, ""
         except Exception as exc:  # noqa: BLE001  单源失败不拖垮整个发现
             return [], f"{type(exc).__name__}"
-
-
-class _RawPage:
-    """_decode_html 只读 resp.content；给 HTML 解码复用的最小适配器。"""
-
-    def __init__(self, content: bytes) -> None:
-        self.content = content
 
 
 def build_providers(rules: Dict[str, Any],

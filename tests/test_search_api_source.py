@@ -329,7 +329,16 @@ class SearchApiSourceBitwiseGuardTests(unittest.TestCase):
         path = _write_tmp_sources(self._tmp.name, {"schema_version": 1, "sources": []})
         stubs = [_StubProvider("360", [{"title": "a", "url": "https://example.com/1"}]),
                  _StubProvider("baidu", [{"title": "b", "url": "https://example.com/2"}])]
+        # 形状守卫要有"真的跑了检索"的前提：显式注入已授权偏好，避免依赖本机
+        # data/privacy_preferences.json（干净 checkout / CI 下外部处理默认关闭，
+        # 不授权会返回 blocked 形状，这里的键集合断言就不再是对形状的守卫）。
+        raw = copy.deepcopy(DEFAULT_PREFERENCES)
+        raw.update(external_processing_enabled=True,
+                   external_processing_providers=["public-search"])
+        authorized = PrivacyPreferences(_validated(raw))
         with mock.patch.object(search_mod, "_SEARCH_SOURCES_PATH", path), \
+                mock.patch("mylocalai.core.privacy.load_preferences",
+                           return_value=authorized), \
                 mock.patch.object(search_mod, "default_providers", return_value=stubs):
             out = search_mod.search_all("q")
         # 新契约：基础三键 + 降级四态键（恒定出现）；未配置结构化源 → False

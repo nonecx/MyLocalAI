@@ -20,6 +20,7 @@ index.html 平台视图的 41 个核心元素 id、通栏 Tab（main-tabs / main
 
 from __future__ import annotations
 
+import json
 import re
 import sys
 import unittest
@@ -299,7 +300,30 @@ class _FakeResult:
 class TestPlatformSourcesAndDomains(PlatformApiTestBase):
     """v7 新端点契约：领域表 / 信息源 CRUD / 单源试运行 / 监控词领域手设 /
     信息流领域列自洽。数据层行为（级联/去重/外键）由 test_platform_store 覆盖，
-    这里只锁 HTTP 契约与对外形状；试运行全程打桩，不联网。"""
+    这里只锁 HTTP 契约与对外形状；试运行全程打桩，不联网。
+
+    试运行=外发（BUG-03）：端点先过实时授权门，因此本组用临时偏好文件显式
+    授权 public-search（不依赖本机 data/privacy_preferences.json）。
+    """
+
+    def setUp(self):
+        super().setUp()
+        self._prefs_tmp = TemporaryDirectory()
+        self.addCleanup(self._prefs_tmp.cleanup)
+        prefs_path = Path(self._prefs_tmp.name) / "privacy.json"
+        prefs_path.write_text(json.dumps({
+            "schema_version": 1,
+            "retention_days": {"results": 90, "raw_input": 30, "external_cache": 7},
+            "save_enabled": {"results": False, "raw_input": False,
+                             "external_cache": False},
+            "external_processing_enabled": True,
+            "external_processing_providers": ["public-search"],
+        }), encoding="utf-8")
+        patcher = mock.patch.dict(
+            "os.environ",
+            {"MYLOCALAI_PRIVACY_PREFERENCES_PATH": str(prefs_path)})
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def test_domains_endpoint(self):
         from mylocalai.platform import domains as domain_mod

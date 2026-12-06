@@ -440,6 +440,29 @@
 .settings-privacy { display: flex; flex-direction: column; gap: 12px; }
 .settings-privacy p { font-size: 12.5px; line-height: 1.8; }
 
+/* ---------- 隐私清理（按类别预览 + 二次确认执行；契约第 3 节） ---------- */
+.settings-cleanup { display: flex; flex-direction: column; gap: 8px; margin-top: 8px; }
+.settings-cleanup-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+  line-height: 1.6;
+}
+.settings-cleanup-table th,
+.settings-cleanup-table td {
+  border-bottom: 1px solid var(--border);
+  padding: 5px 8px;
+  text-align: left;
+  word-break: break-all;
+  vertical-align: top;
+}
+.settings-cleanup-table th {
+  color: var(--muted);
+  font-weight: 600;
+  background: var(--bg);
+}
+.settings-cleanup-table tr:last-child td { border-bottom: none; }
+
 /* ---------- 请求进行中：整层降噪 + 禁用误点 ---------- */
 .settings-dialog.settings-busy .settings-body { cursor: progress; }
 .settings-dialog.settings-busy .settings-detail-col,

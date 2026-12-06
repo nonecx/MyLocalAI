@@ -47,7 +47,7 @@
 │   │   ├── attn_rules.json / deep_read_rules.json / society_issues.json / prompts.json
 │   │   └── README.md           关注度、现象判读与深读的完整说明（公式、形态、触发、护栏、隔离）
 │   ├── dossier/                档案库（SQLite 单文件 + WAL）
-│   │   ├── store.py            连接工厂、schema_version 顺序迁移（v4 指纹表+话术标记表、v6 Profile 工作区、v7 材料批次、v8 监测订阅、v9 编排 plan/三轴列、v10 监测平台三表、v11 平台信息源与领域列、v12 巡检报告 scan_reports；双重判定 = 版本账本 + schema 实态核对，重编号/半途中断自愈补跑、UPDATE 回填不重放）、档案域七表 + 会话域三表
+│   │   ├── store.py            连接工厂、schema_version 顺序迁移（v4 指纹表+话术标记表、v6 Profile 工作区、v7 材料批次、v8 监测订阅、v9 编排 plan/三轴列、v10 监测平台三表、v11 平台信息源与领域列、v12 巡检报告 scan_reports、v13 平台观测字段、v14 轮次成本 turn_costs + 批次原文到期列；双重判定 = 版本账本 + schema 实态核对，重编号/半途中断自愈补跑、UPDATE 回填不重放）、档案域七表 + 会话域三表 + 批次两表 + 轮次成本表
 │   │   ├── profiles.py         Profile 工作区（多档案数据分家 + 角色，v6）
 │   │   ├── batches.py          材料批次存储（v7）
 │   │   ├── batch_summary.py    批次汇总纯函数（零 LLM，永不抛）
@@ -144,6 +144,13 @@ cp .env.example .env        # Windows PowerShell: Copy-Item .env.example .env
 #     的提供方视为本地、自动放行；数据保留三项本期不在面板里改（保存时原值回传）
 #     GET  /api/privacy/preferences   查看当前授权
 #     PUT  /api/privacy/preferences   设置（面板保存走这条；也可 curl 直调）
+#     数据保存三类开关（results / raw_input / external_cache）与保留天数在同一个 JSON 里：
+#     raw_input 关闭时批次文本、URL 抓取正文与由材料摘要派生的默认标题都不落库；
+#     external_cache 关闭时证据正文（snippet）不落库（URL/标题/立场等短元数据仍保留）。
+#     偏好变更只影响后续写入、不追溯删除历史；历史数据用清理入口（只清到期行）：
+#     GET  /api/privacy/cleanup/preview   按类别预览逐表到期行数（dry-run，不改数据）
+#     POST /api/privacy/cleanup           仅清理已到期行，返回逐表 removed 计数（幂等）
+#     服务内还有保留策略维护线程（默认每小时一轮、幂等；MYLOCALAI_MAINTENANCE_INTERVAL_S 可调）
 #     技能资源模式：设置 → 技能 → 常规 / 最大功率；或直接读写
 #     GET/PUT /api/skills/preferences。最大功率将技能配额和回合总时限抬到安全上限（3600s），
 #     用户可随时停止；隐私授权、单页安全参数与判定阈值保持不变。
@@ -172,6 +179,11 @@ cp .env.example .env        # Windows PowerShell: Copy-Item .env.example .env
 密钥（保存在本机 `data/model_secrets.json`，接口只回掩码）。该 Tab 顶部有一张**密钥
 体检卡**，显示当前运行时密钥来源——环境变量 / 设置面板保存 / 未配置；未配置时分析
 链路将以降级模式运行、证据发现不可用，卡片会直接提示先选提供方并填密钥。
+
+提供方与模型都带「启用」开关（2026-12-06，N11/N12）：`enabled=false` 的提供方/模型
+**不参与主链与备用链**（在发起任何外发之前拦下、零调用零计费），`set_active` 会拒绝
+停用目标并给中文原因；删除提供方是 models.json + secrets.json 的**可回滚双文件流程**
+（任一步失败还原配置并清理残留密钥，同 ID 重建不会复用旧密钥）。
 
 ## 两条分析路径
 
@@ -478,7 +490,14 @@ scripts\ci.cmd
 .venv/Scripts/python.exe tests/rumor_agent_e2e.py --out .tmp/verify/out
 ```
 
-离线套件共 2781 个用例（unittest discover 全量，2026-11-27 技能最大功率模式、移动端抽屉控件防缩放、调度器多 worker 门控与路径 ID 404 语义收口后实测
+离线套件共 3021 个用例（unittest discover 全量，2026-12-06「网页端与外发功能修复」批次后实测，
+本次新增约 240 例：隐私持久化与清理（`tests/test_privacy_persistence_fix.py` + `test_privacy_freshness_fix.py`）、
+外发授权与逐跳 SSRF（`tests/test_outbound_guard_fix.py`）、身份/角色 fail-closed 与 action 通道
+（`tests/test_web_scope_action_fix.py`）、前端 SSE 与工作区隔离（`tests/test_frontend_sse_fix.py`）、
+前端平台状态与清理 UI（`tests/test_frontend_state_fix.py`）、成本口径与线程计量
+（`tests/test_assistant_identity_cost_fix.py` + `test_model_gate_fix.py`）、权威源 NVIDIA
+（`tests/test_authority_nvidia_fix.py`）与 Lead 集成接线（`tests/test_integration_fix.py`）；
+2026-11-27 技能最大功率模式、移动端抽屉控件防缩放、调度器多 worker 门控与路径 ID 404 语义收口后实测
 （全站视觉层重写 + PWA 主题色同源契约 1 例）；2026-11-26 四条分支合并后实测
 （结论卡挂关注度 E / 现象判读层 / 检索层韧性 / 能力使用率审计）；2026-11-25 能力使用率审计落地后实测，
 本次新增 44 例（`tests/test_capability_audit.py`：只读契约 / 空库 / 坏库 / 聚合 /
@@ -670,9 +689,24 @@ CRUD + run-now 防重入 + lifespan 调度线程、前端监测面板）；
   口径与实测见「能力使用率审计」一节与 `docs/能力使用率审计-2026-11-25.md`。
 - **真实上游冒烟依赖提供方状态**：LongCat 有返回空 content 的前科（2026-10-14 检验报告、
   2026-10-31 M2 末冒烟复现两次），冒烟失败不代表链路回退——离线套件与 mock 闸门全绿为准。
+- **外发安全边界（2026-12-06）**：平台/检索抓取已改为逐跳重校验 + 流式硬读取上限，但
+  "先解析主机再连接"仍有 DNS rebinding 的 TOCTOU 窗口；出口代理、DNS 解析结果固定与网络层
+  防火墙防 rebinding 列为后续改进。调度单飞与配额只保证单机单进程口径，多 worker / 多机
+  部署的跨进程 exactly-once 不做承诺。
+- **成本口径边界（2026-12-06）**：LangChain 工具轮不经 `llm_client` 计数，该轮以
+  `complete=false` 标注计量盲区；旧库没有 `turn_costs` 时退回 `tool_runs` 旧口径并标
+  `legacy=true`，不做历史数据重建（不补造数字）。
+- **模型开关边界**：`enabled=false` 的提供方/模型不参与主链与备用链（零调用、零计费），
+  `set_active` 会拒绝停用目标；但环境变量 `*_MODEL` 显式指向停用模型属部署侧最终裁定，
+  不在开关校验范围内（已在设置面板文档注明）。
 
 ## 文档
 
+- `docs/MyLocalAI-网页端与外发功能修复计划-2026-12-06.md` —— **本轮修复计划**（网页端与
+  外发功能的 23 项报告问题 + 12 项新发现，按阶段 0–3 落地，含验收标准、智能团队分工、
+  测试清单与风险回滚说明）。
+- `docs/MyLocalAI-修复实施契约-2026-12-06.md` —— **本轮实施的跨模块契约**（隐私偏好现取、
+  fail-closed 状态码、清理 API 响应结构、成本/SSE 接口契约、文件所有权与测试归属）。
 - `docs/能力使用率审计-2026-11-25.md` —— **能力使用率审计报告**（本机实测数据、
   能力/动作逐条判断表、三类接线问题、边界声明；配套 `scripts/audit_capability_usage.py`）。
 - `docs/Agent工作流规格-v0.1.md` —— **Agent 工作流实施基线**（用户能力、主张/传播证据双维判定、外发授权、分类保存与验收矩阵；规格不等于所有阶段已实现）。
@@ -744,6 +778,9 @@ CRUD + run-now 防重入 + lifespan 调度线程、前端监测面板）；
 - **结构化 action 通道**：`POST /api/chat` 支持可选 `action={"name","args"}`，供精确输入类入口
   （「算热度」的 x/y/z、「我的画像」的三种 kind）使用——只放行只读白名单工具，未注册/越界参数/
   写工具一律在 SSE 开始前 400 拒绝；合法时跳过路由模型直达工具，事件协议一个都不新增。
+  2026-12-06 修正（N5/N6）：语义校验现在**先于会话创建**完成——非法/受限 action 返回 400
+  且不留下空会话；预检按目标会话（或激活档案）的**角色**校验受限能力，不再出现
+  "HTTP 200 + 流内 internal 错误"的分叉；角色解析失败 → 503。
 - **会话标题与自助改名**（2026-11-24）：新会话标题取首条用户消息前 24 字（web 与 MCP 同源
   派生，`session_store.derive_session_title`），标题里 `?` 占比达一半即判乱码返空串——显示
   「（未命名会话）」而不是把乱码写进列表（2026-11-19 有四条历史会话这样坏过，标题已按当轮
@@ -768,6 +805,12 @@ CRUD + run-now 防重入 + lifespan 调度线程、前端监测面板）；
   据此换**诚实降级话术**（`prompts.json` 的 `route_unavailable_reply`：如实报告"路由模型
   这会不可用（原因）"+ 下一步修复路径，隐私授权/未配密钥/网络超时/其它四类映射），并置
   `degraded=True`——不再把系统故障藏成"请澄清意图"。
+- **零 LLM 热度快车道（2026-12-06，BUG-19）**：结构化热度 action（compute_heat）完成公式与卡片后
+  用**本地模板**组织回复（内嵌同源 digest：公式依据/参数/as_of 与卡片逐字段一致），不进入叙述
+  模型、该轮也不发起摘要调用——整轮 `requests=0, tokens=0`；叙述模型是否可用都不影响收尾
+  （卡片照发、不丢结论）。守护测试：`tests/test_tools_heat.py`、`tests/test_route_degradation.py`。
+- **助手侧身份 fail-closed（2026-12-06，BUG-14/26）**：会话归属解析异常或会话不存在时，
+  跨档案工具**拒绝执行**并发安全降级提示（零档案读写），不再把 `profile_id=None` 当通行证。
 - **卡片三层信息架构**：标签+置信度 → 证据计数/as_of/degraded 徽章 → 证据本前 5 条；
   卡片永远在叙述之前；叙述失败时以卡片+固定模板收尾，永不丢结论。
   折叠细节：结论卡把证据本前 5 条收进 `<details>`，言论土壤卡把完整分析报告收进 `<details>`
@@ -921,19 +964,25 @@ CRUD + run-now 防重入 + lifespan 调度线程、前端监测面板）；
 
 M4 起 `requests/tokens` 是**真实上游用量**，不再是粗口径估算（§8 成本模型的落地）：
 
-- **计数点**：`src/mylocalai/llm/llm_client.py` 进程级计数器（`threading.Lock`，跨线程安全）。
+- **计数点**：`src/mylocalai/llm/llm_client.py` 进程级计数器（`threading.Lock`）+
+  **线程本地累积器**（`usage_mark()/usage_since()/usage_reset()`，2026-12-06 修复 N10）。
   requests 只在**真实发起并返回的上游调用**时 +1——缓存命中、single-flight 等待、预算耗尽
   未发起都不计；tokens 从响应 `usage.total_tokens` 取，取不到**如实记 0，不估算**。备用链的
   每次成功调用各计一次。
-- **接线**：助手回合内按"段前段后快照 delta"分别记入——路由/叙述/摘要段进 `done.cost`
-  （前端"本轮成本"徽章）；每个工具段进 `tool_runs`（会话域）与档案 `analysis_runs`
-  （经 record_analysis 调用点注入）。计数面不可用时逐段退回 M4 前粗口径，绝不挡回合。
+- **接线（2026-12-06，阶段 2.1）**：助手回合按"段"用线程本地累积器计量（route/tool/
+  narration/summary），回合结束经 `SessionStore.record_turn_cost()` 写入 `turn_costs`
+  表（schema v14，同 session+turn 幂等 upsert）；每轮 `done.cost` 徽章仍是实时的。
+  批次分析按**条目**写入 `analysis_runs`（requests/tokens），批次 summary 的成本与条目之和
+  对拍（`cost_source="items"`）。并发两回合的计量不再用进程全局快照相减，互不串账。
 - **可见处**：每轮 done.cost 徽章；左栏会话列表的会话累计成本（`/api/sessions` 每项附
-  `cost`）；`/api/sessions/{sid}/messages` 与 `/api/dossiers/{id}` 附 `cost` 汇总
-  （sum 真实落库值）。
-- **口径边界（如实声明）**：Agent 的 LangChain 工具轮不经 llm_client，不计数；轮内路由/
-  叙述成本只在当轮徽章呈现、不落库（会话/档案汇总只累落库部分）；并发回合同时进行时，
-  进程级计数器的段归属是近似。守护测试：`tests.test_cost_accounting`。
+  `cost`）；`/api/sessions/{sid}/messages` 与 `/api/dossiers/{id}` 附 `cost` 汇总。
+  会话 cost 结构 = `{requests, tokens, complete, turns[], legacy, legacy_tool_runs}`：
+  新数据按轮汇总；旧库没有 `turn_costs` 时如实退回 `tool_runs` 旧口径并标
+  `legacy=true / complete=false`（前端显示"旧口径/不完整"），**不补造数字**。
+- **口径边界（如实声明）**：Agent 的 LangChain 工具轮不经 llm_client，不计数；该轮会以
+  `complete=false` 标注计量盲区。只统计真实落库值——缺哪块就少算哪块。守护测试：
+  `tests.test_cost_accounting`、`tests.test_assistant_identity_cost_fix`、
+  `tests.test_integration_fix`。
 - **CI**：`scripts\ci.cmd` 一键（compileall src → 离线套件 → mock 闸门 28 条），用法见"测试"一节。
 - **真流式评估（M4 结论）**：收益集中在闲聊车道首字（省约 2-4s），慢查车道几乎不动且
   LongCat SSE 支持未实测——**建议 M5 前不做**，拍板留给作者（详见 `docs/评估-真流式-2026-10-31.md`）。
@@ -985,7 +1034,13 @@ DOSSIER_DB_PATH 可覆盖）。测试：`tests.test_mcp_assistant`（同核对�
   材料批次/领域监测面板按新角色重判显隐。角色说明的唯一来源是
   `GET /api/profiles` 的 `roles[].description`（后端
   `dossier/profiles.py` 的 `ROLE_DESCRIPTIONS`），前端不自留一份文案。
-- **删除保护**：最后一个档案、当前激活档案、仍有会话/档案数据的档案一律拒删（409）。
+- **删除保护**：最后一个档案、当前激活档案、仍有会话/档案数据的档案一律拒删（409）；
+  2026-12-06 起按计划 0.6/N7 扩展为**关联订阅、关联批次（含批次原文）也一律 409** 并给出处理
+  指引（不自动级联删历史，避免静默丢数据）。
+- **故障时 fail-closed（2026-12-06，计划 0.7）**：激活档案解析失败 → 相关 Web API 返回
+  **503**（detail 中文可诊断，绝不退化成"不过滤 = 全库读取"）；角色解析失败/未知角色 →
+  受限写操作 **503**（不再默认按 full 放行）；未知角色的能力白名单为空（受限能力全拒）。
+  健康库确实没有激活档案时语义不变（仍按"不过滤"处理）。
 - **口径**：角色只改**呈现、数据范围与可用工具**，不改判定语义；`verdict.assess`
   打分、隐私 fail-closed 授权、路由四层防护链均不随角色放宽。
 - 测试：`tests.test_profiles`（迁移回填 / CRUD / 分家 / 跨区防护 / layperson 卡片 /
@@ -1007,8 +1062,22 @@ DOSSIER_DB_PATH 可覆盖）。测试：`tests.test_mcp_assistant`（同核对�
   `GET /api/batch/{id}/stream`（SSE 进度）、`POST /api/materials/upload`；
 - **汇总卡**（`batch_summary`，零 LLM 纯函数）：状态计数 / 结论分布 / 疑似同源组 /
   逐条结论与档案链接 / 降级清单；
+- **隐私（2026-12-06，BUG-01）**：`raw_input` 关闭时，批次文本材料、URL 抓取正文与由材料
+  摘要派生的默认标题**不落库**——原文只在本次分析的内存里交给 worker 使用，详情/历史不回显；
+  开启时写入 `raw_input_expires_at`，到期由后台维护与清理入口擦除 `batch_items.raw_text`。
+  历史数据不追改，靠显式清理/到期清理回收。
+- **成本（阶段 2.1）**：每条条目分析写入自己的 `analysis_runs`（requests/tokens），批次
+  summary 的成本与条目之和一致（`cost_source="items"`，可对拍）。
+- **前端链路（N8，2026-12-06）**：批次进度复用 `cards.js` 的
+  `ChatCards.readSseStream(resp, handlers)`（与对话流同一份拆帧实现），
+  "创建 → 流式进度 → 卡片 → 完成"链路恢复；上传解析带请求序号与文件名身份，
+  乱序/迟到的上传响应不会覆盖当前所选文件。
+- **并发槽位（N4）**：`POST /api/batch` 的并发名额在"建批次失败/起线程失败"时立即归还，
+  连续失败不会把批次功能整体锁死到进程重启。
 - **schema v7**：`batches` + `batch_items`（group_id 同源分组、status 六态）；
-- 测试：`tests.test_batch`（存储 / 分组 / 汇总 / 编排八场景 / Web API / 上传解析）。
+  v14 增 `batch_items.raw_input_expires_at`（原文到期列，见"数据保留"）。
+- 测试：`tests.test_batch`（存储 / 分组 / 汇总 / 编排八场景 / Web API / 上传解析）、
+  `tests.test_privacy_persistence_fix`（原文策略与到期清理）。
 
 ### 专业用户 B · 领域监测订阅（阶段 3）
 
@@ -1019,15 +1088,23 @@ DOSSIER_DB_PATH 可覆盖）。测试：`tests.test_mcp_assistant`（同核对�
 E 分首末差，不外推）。
 
 - **接口**：`GET/POST /api/subscriptions`、`PUT/DELETE /api/subscriptions/{id}`、
-  `POST /api/subscriptions/{id}/run-now`（202 + 后台，409 防重入）、
-  `GET /api/subscriptions/{id}`（详情 + 运行历史 + 最新变化卡）、`GET .../runs`；
+  `POST /api/subscriptions/{id}/run-now`（202 + 后台；订阅暂停/已取消/授权撤权时
+  **409 且零外发**，不再空跑）、`GET /api/subscriptions/{id}`（详情 + 运行历史 + 最新变化卡）、
+  `GET .../runs`；
+- **首跑时间（2026-12-06，计划 0.6）**：新建订阅的首次运行时间 = 创建时间 + `frequency_s`，
+  不再"创建即到期"；
 - **授权闸**：每轮运行前查 public-search 外发授权，未过 → `blocked`、订阅暂停并
-  写明原因，**零外发**（fail-closed）；
+  写明原因，**零外发**（fail-closed）；撤权/暂停/删除后 worker 收到**协作取消信号**：
+  后续不再发起请求、不再写证据，且陈旧快照不会把用户手动暂停的订阅恢复成启用；
+- **证据正文（BUG-02/05/27）**：证据 `snippet` 服从 `external_cache` 保存开关与保留期——
+  关闭时只保留 URL/标题/立场等短元数据；订阅主题 `claim_excerpt` 作为必要短元数据保留，
+  用于列表与去重，但**不等同于原文正文**；
 - **调度**：web lifespan 起 daemon 线程（tick 60s、串行、单 worker 假设 + 启动
   告警）；关服即停，产品口径如实告知；
 - **schema v8**：`subscriptions` + `subscription_runs`；
 - 测试：`tests.test_monitor`（存储 / due / 变化摘要 / 编排含 blocked 零外发 /
-  失败不卡死 / API / 调度 tick）。
+  失败不卡死 / API / 调度 tick / 暂停与首跑时间）、
+  `tests.test_web_scope_action_fix`（暂停 run-now 409、协作取消、陈旧快照不恢复启用）。
 
 ## 参谋与洞察（2026-10-31，L4）
 
@@ -1057,13 +1134,32 @@ E 分首末差，不外推）。
   测试：`tests.test_insights_api`（端点 + 前后端自洽）、`tests.test_insights`、
   `tests.test_source_profile_lift`。
 
-## 监测平台（2026-11-20 起；schema v10–v13）
+## 监测平台（2026-11-20 起；schema v10–v14）
 
 后台按监控词**自动发现**热门信息 → 本地初筛（零 LLM）→ 对过门槛候选联网深查 →
 **纯函数推导传播风险** → 平台页分级展示与预警；一轮巡检收尾再生成一份结构化
 **巡检报告**。默认关闭（`platform_rules.json` 的 `enabled`，web 不开服务就不巡检；
 CLI + 计划任务是另一通道），隐私 fail-closed（外部检索未授权 → 整轮 skipped，
 不外发、不落库、不静默）。完整契约见 `docs/监测平台规格-2026-11-20.md`。
+
+2026-12-06「网页端与外发功能修复」批次（计划 0.4 / 0.5 / 1.1）在该节之上补了四条硬约束：
+
+- **调度开关边界 + 单飞**：`enabled=false` 后跨一个 interval 不再周期扫描（每轮扫描前
+  重读开关），重新打开后按下次检查恢复；手动巡检在自动开关关闭时仍可用（受实时授权门
+  约束）；手动触发在起线程前原子占位，重复/并发触发只有一个 `started=true`。单机单进程
+  口径——多 worker 跨进程单飞列为后续改进。
+- **试运行授权门**：`POST /api/platform/sources/{id}/test`（含 alias
+  `POST /api/platform/sources/{id}`）在发请求前校验 public-search 外部处理授权，未授权
+  返回 **403** 中文 detail、**HTTP 调用数为 0**；Runner 每轮刷新偏好并在实际外发前再次
+  核验，撤权后停止后续外发（已完成条目保留，状态 `partial`/`skipped` + 原因码）。
+- **逐跳 SSRF 校验 + 硬读取上限**：不再自动跟随重定向——每一跳都重校验 scheme 与解析后
+  主机必须是公网（拒 loopback / private / link-local / reserved / multicast / `0.0.0.0`
+  与 IPv6 等价段），跳数 ≤3；流式分块读取累计到硬上限立即停止（检索/页取 600KB、RSS
+  1MB），`Content-Length` 只做提前拒绝，成功/超限/异常/取消所有路径都关闭响应。
+  DNS rebinding 的 TOCTOU 窗口与出口代理列为后续改进。
+- **偏好现取**：平台与订阅链路的每个外发决策点读 `core.privacy.current_preferences()`
+  （按文件签名缓存、PUT 后立即失效），隐私面板保存后下一请求即生效、无需重启。
+  守护测试：`tests/test_outbound_guard_fix.py`、`tests/test_privacy_freshness_fix.py`。
 
 信息流 `GET /api/platform/feed` 在原 `status`（发现/深查结论状态）之外透出
 `deep_status` 与 `deep_reason`，不改变旧 `status` 的含义。深查状态闭合集合为
@@ -1073,7 +1169,7 @@ CLI + 计划任务是另一通道），隐私 fail-closed（外部检索未授�
 字段为空或状态未知，平台页保留原徽章并标明“历史原因未知”。具体原因码、触发口径见
 `docs/监测平台规格-2026-11-20.md` 的“信息流深查状态字段”章节。
 
-### 巡检报告（2026-11-24，schema v12：scan_reports；当前总 schema v13）
+### 巡检报告（2026-11-24，schema v12：scan_reports；当前总 schema v14）
 
 巡检收尾（status 定稿后、`scan_runs` 落账前）由 `platform/report` 技能生成一份
 结构化报告：代码汇总（计数/分布/环比，零 LLM）+ LLM 一次调用（只做语言组织与

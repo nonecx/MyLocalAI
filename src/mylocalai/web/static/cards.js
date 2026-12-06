@@ -1966,7 +1966,119 @@
     container.innerHTML = renderCard(payload);
   }
 
-  /* 供 chat.js 调用的唯一入口（不污染全局命名空间） */
+  /* ---------- 共用 SSE 读流（N8，修复计划 1.8 / 契约 §5） ----------
+     chat.js（POST /api/chat 的流）与 batch.js（GET /api/batch/{id}/stream）共用
+     这一份实现：全前端只此一处 parseFrame/读流，调用方只留事件分发，不再各写副本
+     （历史教训：chat.js 曾有私有实现而 batch.js 引用的导出不存在，批次面板必然
+     TypeError 落「提交失败」，批次实际已在跑——重复实现就是这种漂移的温床）。
+
+     契约：
+       readSseStream(resp, handlers) -> Promise
+       handlers = { 事件名: fn(data), _frame?: fn({event, data}), _error?: fn(err) }
+     - 事件名取 SSE 帧的 `event:` 行（缺省 "message"），data 为 JSON.parse 后的载荷；
+       半截 JSON / 非 JSON 帧直接丢弃（不让一帧坏掉崩掉整条流）；
+     - `_frame` 在每个解析成功的帧分发前调用（可选，调试/日志用）；
+     - `_error` 在读取/分发异常时调用一次（可选），随后继续向上抛出——调用方
+       （chat/batch）仍按既有 catch 处理 AbortError 与网络错误，语义不变；
+     - 正常结束：读完流（含末尾没有空行的残余帧）后 resolve；异常：reject。
+       两条路径都会先取消底层流、再在 finally 释放 reader 锁，不会悬挂。
+     - 分帧按 SSE 规范的"空行"；兼容服务端 CRLF，跨 chunk 边界（帧/空行/JSON
+       被切开）由"先拼接、再建帧"保证。 */
+  const SSE_FRAME_SEP = "\n\n";
+
+  function parseSseFrame(frame) {
+    let name = "message";
+    const dataLines = [];
+    String(frame).split("\n").forEach((line) => {
+      const trimmed = line.replace(/\r$/, "");
+      if (trimmed.startsWith("event:")) name = trimmed.slice(6).trim();
+      else if (trimmed.startsWith("data:")) dataLines.push(trimmed.slice(5).replace(/^ /, ""));
+    });
+    if (!dataLines.length) return null;
+    try {
+      return { event: name, data: JSON.parse(dataLines.join("\n")) };
+    } catch (e) {
+      return null;   // 半截 JSON / 非 JSON 帧：丢弃，不让整条流崩掉
+    }
+  }
+
+  async function readSseStream(resp, handlers) {
+    const map = (handlers && typeof handlers === "object") ? handlers : {};
+    const onFrame = (typeof map._frame === "function") ? map._frame : null;
+    const onStreamError = (typeof map._error === "function") ? map._error : null;
+    const body = resp && resp.body;
+    if (!body || typeof body.getReader !== "function") {
+      const err = new Error("响应不是可读流：缺少 resp.body.getReader()");
+      if (onStreamError) {
+        try { onStreamError(err); } catch (hookErr) { /* 钩子自身异常不掩盖主错误 */ }
+      }
+      throw err;
+    }
+    const reader = body.getReader();
+    const decoder = new TextDecoder();
+    let buf = "";
+
+    function dispatch(frame) {
+      const evt = parseSseFrame(frame);
+      if (!evt) return;
+      if (onFrame) onFrame(evt);
+      const fn = map[evt.event];
+      if (typeof fn === "function") fn(evt.data);
+    }
+
+    try {
+      while (true) {
+        const step = await reader.read();
+        if (step.done) break;
+        buf += decoder.decode(step.value, { stream: true });
+        /* CRLF 兼容：先归一化再找空行分隔符（\r\n 被 chunk 切开时，等下一块
+           拼上后再归一，因此不会漏帧） */
+        if (buf.indexOf("\r") >= 0) buf = buf.replace(/\r\n/g, "\n");
+        let idx;
+        while ((idx = buf.indexOf(SSE_FRAME_SEP)) >= 0) {
+          dispatch(buf.slice(0, idx));
+          buf = buf.slice(idx + SSE_FRAME_SEP.length);
+        }
+      }
+      buf += decoder.decode();   // 冲刷解码器残余（多字节字符尾部）
+      if (buf.trim()) dispatch(buf);   // 流尾没有空行收尾的最后一帧（兜底）
+    } catch (err) {
+      /* 异常路径：钩子一次 → 取消底层流（让服务端尽早知道客户端不读了）→ 抛给
+         调用方；finally 里释放锁。AbortError 也走这里，调用方按原语义处理。 */
+      if (onStreamError) {
+        try { onStreamError(err); } catch (hookErr) { /* 钩子自身异常不掩盖主错误 */ }
+      }
+      try { await reader.cancel(); } catch (cancelErr) { /* 已关闭/已中止 */ }
+      throw err;
+    } finally {
+      try { reader.releaseLock(); } catch (releaseErr) { /* 已释放 */ }
+    }
+  }
+
+  /* ---------- 等档案快照就绪的共享轮询（U0 收口：batch.js / monitor.js 共用） ----------
+     profiles.js 与这两个面板同在 DOMContentLoaded 初始化，而 loadProfiles 是异步的：
+     首屏快照可能还是空。本函数 250ms 轮询一次（最多 40 tick ≈ 10s），快照出现
+     active 或到点就停，并调用一次 onReady() 让调用方按最新快照重判显隐。返回
+     定时器句柄（调用方存 state 防重入；导出版不另设完成回调）。 */
+  const PROFILES_POLL_INTERVAL_MS = 250;
+  const PROFILES_POLL_MAX_TICKS = 40;
+
+  function startProfilesPoll(onReady, snapshot) {
+    const readSnapshot = (typeof snapshot === "function") ? snapshot : () => null;
+    const ready = (typeof onReady === "function") ? onReady : () => {};
+    let ticks = 0;
+    const handle = setInterval(() => {
+      ticks += 1;
+      const snap = readSnapshot();
+      if ((snap && snap.active) || ticks >= PROFILES_POLL_MAX_TICKS) {
+        clearInterval(handle);
+        try { ready(); } catch (e) { /* 显隐回调异常不打断页面 */ }
+      }
+    }, PROFILES_POLL_INTERVAL_MS);
+    return handle;
+  }
+
+  /* 供 chat.js / batch.js / monitor.js 调用的唯一入口（不污染全局命名空间） */
   window.ChatCards = {
     renderCard, renderClaimAnswer, renderConclusion, renderSpeech, renderHeat,
     renderInsights, renderEvidence, renderResearch, renderAuthority,
@@ -1975,5 +2087,9 @@
     renderBatchSummary, renderMonitorChange, renderPlatform,
     mountCard, escapeHtml,
     apiPath,
+    /* 2026-12-06（N8 / BUG-16/17 / N9 批次面板修复）：SSE 读流与档案轮询是
+       chat.js / batch.js / monitor.js 共用件——导出缺一项，批次面板就哑火 */
+    readSseStream, startProfilesPoll,
+    BATCH_ITEM_STATUS, MONITOR_STATUS,
   };
 })();

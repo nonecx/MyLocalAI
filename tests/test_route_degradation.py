@@ -381,19 +381,28 @@ class TestLoopRouteDegradation(LoopTestBase):
         self.assertIn("[热度评估]", narrate.calls[0]["user"])   # digest 进叙述上下文
 
     def test_xyz_salvage_survives_narrate_failure(self):
-        """x/y/z 直算 + 叙述也失败 → narrative_fallback 收尾但卡仍到（不丢结论）。"""
+        """x/y/z 直算 → compute_heat 走零 LLM 快车道（计划 2.2 / BUG-19）。
+
+        结构化/直算热度回合现在根本不进 `_narrate`：叙述模型是否可用都不影响收尾，
+        回复由本地模板（内嵌同源 digest：公式依据/参数/as_of）组织，卡仍照到、
+        `done.cost` 全零。原来的"叙述失败 → narrative_fallback"分支因此不可达，
+        但"不丢结论"的契约更强了（不再依赖叙述模型）。"""
+        narrate = stub_narrate(None)
         out, events = self.run_turn(
             {"route_llm": failing_route_llm(PRIVACY_ERR),
              "heat_formula": lambda x, y, z: {
                  "x": x, "y": y, "z": z, "score": 51.2, "band": "中热",
                  "profile": "spec", "proxy_flags": [], "degraded": False},
-             "narrate_llm": stub_narrate(None)},
+             "narrate_llm": narrate},
             "算一下关注度 x=1000, y=100000000, z=1000000")
         names = [e["event"] for e in events]
         self.assertEqual(out["action"], "compute_heat")
         self.assertIn("card", names)
-        self.assertIn("核查完成，结论见上方卡片", out["reply"])
-        self.assertIn("[热度评估]", out["reply"])   # fallback 带 digest 要点
+        self.assertEqual(narrate.calls, [])             # 零 LLM：不回退到任何叙述调用
+        self.assertIn("[热度评估]", out["reply"])       # 本地模板内嵌同源 digest
+        self.assertIn("未调用任何大模型", out["reply"])  # 成本口径如实点明
+        done = next(e for e in events if e["event"] == "done")
+        self.assertEqual(done.get("cost"), {"requests": 0, "tokens": 0})
 
     def test_unroutable_message_gets_honest_degraded_reply(self):
         """无热度模式 + 路由隐私失败 → 诚实降级话术（不是澄清追问）、无工具、degraded。"""

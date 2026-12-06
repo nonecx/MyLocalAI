@@ -100,6 +100,21 @@
 
   let feedRiskFilter = "";                // 当前信息流筛选（"" / "high,urgent" / "suspect" / "notice"）
   let scanPollTimer = null;
+  /* BUG-15：等待超时不是终态。scanPollTimedOut=true 只表示「本页不再自动等」，
+     后续任何一次刷新/切换视图拿到真实状态且巡检已不在进行时，必须清掉超时文案
+     （否则用户会永久看到「仍在进行」的假状态）。 */
+  let scanPollTimedOut = false;
+
+  /* BUG-18：请求代号。refreshGeneration = 当前视图/整轮刷新的代号，
+     feedLoadSeq = 筛选请求序号；旧筛选、旧视图的响应一律丢弃（不写 DOM、不写缓存）。 */
+  let currentView = "chat";               // 当前视图："chat" / "platform"
+  let refreshGeneration = 0;
+  let feedLoadSeq = 0;
+  const FEED_STALE = { stale: true };     // 旧筛选/旧视图的信息流响应哨兵（≠ null 失败、≠ [] 空）
+  /* BUG-22：预警请求失败 ≠ 真实 0 条。失败时置真，摘要显示「暂不可用」并给重试 */
+  let warningsLoadFailed = false;
+  let warningsLoadToken = 0;              // 预警请求序号（只认最新一次，旧响应丢弃）
+  let reportLoadToken = 0;                // BUG-18：报告请求序号（空响应/失败只认最新一次）
   let emptyKind = "no-watch";             // 空态类型：no-watch（无监控词）/ no-entries（有词无信息）
   let watchEditId = null;                 // 监控词编辑态：null=新增态，否则为被编辑的 query_id
   let lastDomains = [];                   // 领域表（GET /domains）：徽章中文名与下拉的唯一数据源
@@ -158,6 +173,10 @@
     $("#navPlatform").setAttribute("aria-current", isPlatform ? "page" : "false");
     document.querySelector(".chat-layout").classList.toggle("hidden", isPlatform);
     $("#platformView").classList.toggle("hidden", !isPlatform);
+    currentView = isPlatform ? "platform" : "chat";
+    /* 切视图即作废旧视图的在途刷新（BUG-18）：旧响应回来时代号已变，不再写 DOM/缓存。
+       切回平台必然重新 refreshAll——这也是 BUG-15「切换视图能恢复到真实后端状态」的入口。 */
+    refreshGeneration += 1;
     if (isPlatform) refreshAll();
   }
 
@@ -172,27 +191,42 @@
     } catch (e) { return null; }
   }
 
+  /* 信息流筛选请求（BUG-18）：请求序号 + 筛选快照双校验，只接纳「当前筛选」的
+     「最新一次」响应。旧响应返回 FEED_STALE 哨兵，renderFeed 直接 no-op——
+     既不覆盖当前筛选的 DOM，也不写 lastFeed 缓存。 */
   async function loadFeed() {
+    const seq = ++feedLoadSeq;
+    const filter = feedRiskFilter;
+    const url = filter
+      ? `${PLATFORM_API.feed}?risk=${encodeURIComponent(filter)}&limit=50`
+      : `${PLATFORM_API.feed}?limit=50`;
     try {
-      const url = feedRiskFilter
-        ? `${PLATFORM_API.feed}?risk=${encodeURIComponent(feedRiskFilter)}&limit=50`
-        : `${PLATFORM_API.feed}?limit=50`;
       const resp = await fetch(url);
+      if (seq !== feedLoadSeq || filter !== feedRiskFilter) return FEED_STALE;
       if (!resp.ok) return null;
       const data = await resp.json();
+      if (seq !== feedLoadSeq || filter !== feedRiskFilter) return FEED_STALE;
       return (data && data.entries) || [];
-    } catch (e) { return null; }
+    } catch (e) {
+      return (seq !== feedLoadSeq || filter !== feedRiskFilter) ? FEED_STALE : null;
+    }
   }
 
-  /* 预警只并入摘要计数、无独立区域：失败退 []（计数按 0 显示）是已知取舍，
-     区域级如实报错由状态/信息流/监控词/巡检/信息源五路承担 */
+  /* 预警加载（BUG-22）：失败返回 null（失败态），成功空响应才返回 []。
+     摘要据此区分「暂不可用」与「高风险 0 条」。undefined = 旧请求迟到（代号已过期），
+     renderWarnings 直接丢弃，不覆盖更新的结果。 */
   async function loadWarnings() {
+    const token = ++warningsLoadToken;
     try {
       const resp = await fetch(`${PLATFORM_API.warnings}?limit=${WARN_LIMIT}`);
-      if (!resp.ok) return [];
+      if (token !== warningsLoadToken) return undefined;
+      if (!resp.ok) return null;
       const data = await resp.json();
+      if (token !== warningsLoadToken) return undefined;
       return (data && data.entries) || [];
-    } catch (e) { return []; }
+    } catch (e) {
+      return token !== warningsLoadToken ? undefined : null;
+    }
   }
 
   async function loadWatch() {
@@ -228,15 +262,24 @@
        - 网络失败 / 非 2xx / JSON 解析失败 → null 且置 reportLoadFailed=true
          （renderReport 落失败行 + 重试）；
        - 成功但一份报告都没有 → null 且不置标志（renderReport 隐藏卡区）——
-         「加载失败」与「无报告」是两回事，不把故障演成「从没巡检过」。 */
+         「加载失败」与「无报告」是两回事，不把故障演成「从没巡检过」。
+     BUG-18：报告响应同样只认最新一次（reportLoadToken），旧响应返回 undefined，
+     renderReport 收到 undefined 直接 no-op——不拿旧报告覆盖新报告、也不污染失败标志。 */
   async function loadReport() {
-    reportLoadFailed = false;
+    const token = ++reportLoadToken;
     try {
       const resp = await fetch(`${PLATFORM_API.reports}?limit=1`);
+      if (token !== reportLoadToken) return undefined;
       if (!resp.ok) { reportLoadFailed = true; return null; }
       const data = await resp.json();
+      if (token !== reportLoadToken) return undefined;
+      reportLoadFailed = false;
       return (data && data.reports && data.reports[0]) || null;
-    } catch (e) { reportLoadFailed = true; return null; }
+    } catch (e) {
+      if (token !== reportLoadToken) return undefined;
+      reportLoadFailed = true;
+      return null;
+    }
   }
 
   async function loadDomains() {
@@ -329,13 +372,48 @@
       }
       const statusText = SCAN_STATUS[rawStatus] || String(rawStatus);
       const timePart = hm ? ` ${hm}` : "";
-      text = `监测中 · ${watchN} 个话题 · 最近巡检${timePart}（${statusText}）`
-        + ` · 高风险 ${warnN} 条`;
+      text = `监测中 · ${watchN} 个话题 · 最近巡检${timePart}（${statusText}）`;
     } else {
       text = `尚未巡检 · ${watchN} 个话题`;
     }
+    /* BUG-22：只有「成功且空响应」才说 0 条；请求失败说「暂不可用」并给重试。
+       失败不能演成 0 条——那会把故障说成「没有高风险」，是安全相关的误导。 */
+    text += warningsLoadFailed
+      ? " · 高风险 暂不可用（加载失败，可重试）"
+      : ` · 高风险 ${warnN} 条`;
     if (!lastStatus.external_authorized) text += " · 外部检索未授权";
     el.textContent = text;
+  }
+
+  /* 预警失败态的重试入口：挂在状态条的按钮区（纯 DOM，无插值）。
+     成功/失败都走 renderWarnings 重绘——成功即移除重试钮，失败保持可见可再点。
+     只认最新一次请求：旧响应回来时代号已变则丢弃（BUG-18 同款纪律）。 */
+  function renderWarningsRetry() {
+    const bar = $("#platformStatusBar");
+    if (!bar) return;
+    const actions = bar.querySelector(".platform-statusbar-actions");
+    if (!actions) return;
+    const existing = actions.querySelector('.platform-load-retry[data-retry="warnings"]');
+    if (!warningsLoadFailed) {
+      if (existing) existing.remove();
+      return;
+    }
+    if (existing) return;
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "platform-load-retry";
+    btn.setAttribute("data-retry", "warnings");
+    btn.textContent = "重试预警";
+    btn.addEventListener("click", retryWarnings);
+    actions.appendChild(btn);
+  }
+
+  function retryWarnings() {
+    const gen = refreshGeneration;
+    loadWarnings().then((entries) => {
+      if (gen !== refreshGeneration) return;   // 视图已切换：旧响应不写 DOM/缓存
+      renderWarnings(entries);
+    });
   }
 
   /* 状态加载失败：摘要条如实报错 + 重试按钮，不再死在骨架的初始「加载中…」。
@@ -348,10 +426,11 @@
     const dot = $("#platformStatusDot");
     if (dot) dot.classList.remove("platform-statusdot-run", "platform-statusdot-warn");
     const actions = bar.querySelector(".platform-statusbar-actions");
-    if (actions && !actions.querySelector(".platform-load-retry")) {
+    if (actions && !actions.querySelector('.platform-load-retry[data-retry="status"]')) {
       const btn = document.createElement("button");   // 纯 DOM：无插值，不进 innerHTML
       btn.type = "button";
       btn.className = "platform-load-retry";
+      btn.setAttribute("data-retry", "status");
       btn.textContent = "重试";
       btn.addEventListener("click", () => loadStatus().then(renderStatus));
       actions.appendChild(btn);
@@ -363,8 +442,10 @@
     if (!bar) return;
     if (!status) { renderStatusLoadError(); return; }   // null = 拉取失败（见 loadStatus）
     lastStatus = status;
-    /* 成功即清掉上一次失败留下的重试钮（若有），摘要话术由 renderSummary 重写 */
-    const staleRetry = bar.querySelector(".platform-statusbar-actions .platform-load-retry");
+    /* 成功即清掉上一次失败留下的重试钮（若有）；只清状态自己的那一个，
+       别把预警失败态的重试钮一起抹掉 */
+    const staleRetry = bar.querySelector(
+      '.platform-statusbar-actions .platform-load-retry[data-retry="status"]');
     if (staleRetry) staleRetry.remove();
     const authorized = !!status.external_authorized;
     const running = !!status.running;
@@ -382,15 +463,23 @@
       scanBtn.disabled = busy;
       scanBtn.textContent = busy ? "巡检中…" : "立即巡检";
     }
+    /* BUG-15：超时提示不是终态——只要后端真实状态已不在巡检，立刻清掉超时文案
+       （之后刷新/切换视图走到这里即恢复；按钮 busy 态同一条路径一起归位） */
+    if (!busy) clearScanTimeoutHint();
     /* 抽屉授权引导卡：授权后收起（fail-closed 的反面是不画蛇添足） */
     $("#platformDrawerAuth").classList.toggle("hidden", authorized);
     renderSummary();
   }
 
-  /* ---------- 渲染：预警（只并入摘要计数；新骨架无独立横幅） ---------- */
+  /* ---------- 渲染：预警（只并入摘要计数；新骨架无独立横幅） ----------
+     BUG-22：entries=null 是「请求失败」而不是「0 条」——失败态在摘要里写「暂不可用」
+     并挂重试按钮；成功后（哪怕 [] 空数组）清掉失败态与重试钮。 */
   function renderWarnings(entries) {
+    if (entries === undefined) return;   // 旧预警请求迟到：不覆盖更新结果
+    warningsLoadFailed = entries === null;
     lastWarnings = Array.isArray(entries) ? entries : [];
     renderSummary();
+    renderWarningsRetry();
   }
 
   /* ---------- 加载失败行（信息流/监控词/巡检记录/信息源四区共用） ----------
@@ -653,6 +742,9 @@
   }
 
   function renderFeed(entries) {
+    /* BUG-18：旧筛选/旧视图的响应（哨兵）直接丢弃——不写 lastFeed、不动 DOM、不出空态。
+       必须在任何缓存赋值之前判断，否则迟到的旧筛选仍会覆盖当前筛选。 */
+    if (entries === FEED_STALE) return;
     lastFeed = Array.isArray(entries) ? entries : [];
     const list = $("#platformFeed");
     if (!list) return;
@@ -694,6 +786,17 @@
         ev.preventDefault();
         toggle();
       });
+    });
+  }
+
+  /* 筛选切换（BUG-18）：写入当前筛选后只认这一次请求的结果；视图切走/新刷新时代号
+     已变就丢弃，旧筛选的慢响应不会覆盖当前筛选的 DOM 与缓存。 */
+  function applyFeedFilter(risk) {
+    feedRiskFilter = String(risk || "");
+    const gen = refreshGeneration;
+    loadFeed().then((entries) => {
+      if (gen !== refreshGeneration || currentView !== "platform") return;
+      renderFeed(entries);
     });
   }
 
@@ -947,6 +1050,9 @@
   }
 
   function renderReport(report) {
+    /* undefined = 旧视图/旧刷新的迟到响应（loadReport 代号已过期）：直接丢弃，
+       不覆盖最新报告，也不改动失败标志（BUG-18） */
+    if (report === undefined) return;
     const sec = $("#platformReport");
     if (!sec) return;
     if (report === null) {
@@ -1093,22 +1199,25 @@
   }
 
   async function refreshAll() {
+    /* BUG-18：每次整轮刷新领一个代号。并行响应回来时若代号已变（又刷新了一次 /
+       切走了视图），整轮丢弃——旧响应不得写 DOM 与缓存。 */
+    const gen = ++refreshGeneration;
     try {
       /* 领域表先取：徽章中文名与领域下拉都吃它；失败只退成"显示原始 id + 只有自动推断项" */
-      lastDomains = await loadDomains();
       /* 七路并行：状态 / 预警 / 监控词 / 信息流 / 巡检记录 / 信息源 / 巡检报告；
          单路失败自行降级成对应区域的失败行（render* 收 null 落错误态），不再演成空数据 */
-      const [status, warnings, watch, feed, scans, sources] = await Promise.all(
-        [loadStatus(), loadWarnings(), loadWatch(), loadFeed(), loadScans(), loadSources(),
-         /* 报告路自带渲染（同筛选切信息流模式）；.catch 兜住 renderReport 的意外
-            抛错——单路失败不拖垮其他六路 */
-         loadReport().then(renderReport).catch(() => {})]);
+      const [domains, status, warnings, watch, feed, scans, sources, report] = await Promise.all(
+        [loadDomains(), loadStatus(), loadWarnings(), loadWatch(), loadFeed(), loadScans(),
+         loadSources(), loadReport()]);
+      if (gen !== refreshGeneration || currentView !== "platform") return;
+      lastDomains = domains;
       renderStatus(status);
       renderWarnings(warnings);
       renderWatch(watch);
       renderFeed(feed);
       renderScans(scans);
       renderSources(sources);
+      renderReport(report);
       fillDomainSelects();     // 绑定多选选项来自刚拿到的监控词清单
     } catch (e) { /* 平台数据加载失败不弹窗；切走再切回本视图再试 */
     }
@@ -1177,6 +1286,14 @@
     box.classList.toggle("platform-scan-hint-error", !!isError);
   }
 
+  /* BUG-15：清掉「等待超时」文案。只在后端真实状态已不在巡检时调用（renderStatus），
+     或在重新触发巡检时调用——超时不是终态，不能永久挂在提示行上。 */
+  function clearScanTimeoutHint() {
+    if (!scanPollTimedOut) return;
+    scanPollTimedOut = false;
+    scanHint("", false);
+  }
+
   async function triggerScan() {
     let resp;
     try {
@@ -1194,7 +1311,14 @@
       scanHint("已有巡检在进行中（单飞，不叠加）", false);
       return;
     }
+    /* 新的巡检开始：上一轮的「等待超时」不再是当前事实，先清掉再显示本轮提示 */
+    scanPollTimedOut = false;
     scanHint("巡检已启动…", false);
+    const scanBtn = $("#platformScanBtn");
+    if (scanBtn) {                       // 立即进入 busy 态，避免慢接口前的重复触发
+      scanBtn.disabled = true;
+      scanBtn.textContent = "巡检中…";
+    }
     pollScanDone();
   }
 
@@ -1206,14 +1330,23 @@
       try {
         status = await loadStatus();
       } catch (e) { /* 轮询失败：下次继续 */ }
-      if (status) renderStatus(status);   // 轮询中也刷新状态（按钮 busy 态/摘要）
+      /* 轮询中也刷新状态（按钮 busy 态/摘要）；切走了就不再写隐藏视图的 DOM，
+         完成判据仍照常推进（收尾的 refreshAll 会因代号/视图变化被丢弃） */
+      if (status && currentView === "platform") renderStatus(status);
       const done = status && !status.scan_in_progress;
       const timedOut = Date.now() - startedAt > SCAN_POLL_TIMEOUT_MS;
       if (done || timedOut) {
         scanPollTimer = null;
-        scanHint(timedOut
-          ? "巡检仍在进行（超过等待上限）；切走再切回本视图可查看进展"
-          : "巡检结束", false);
+        if (timedOut && !done) {
+          /* BUG-15：超时只结束「本页自动等待」，不是终态——保留提示等后续刷新/
+             切换视图拿到真实状态后由 renderStatus → clearScanTimeoutHint 清掉 */
+          scanPollTimedOut = true;
+          scanHint("巡检仍在进行（已超过等待上限）；稍后刷新或切换视图会同步真实状态", false);
+        } else {
+          scanHint("巡检结束", false);
+        }
+        /* 完成（或超时）都拉一轮全量：状态 / 扫描记录 / 报告 一起对齐后端，
+           按钮 busy 态由 renderStatus 按真实状态复位 */
         await refreshAll();
         return;
       }
@@ -1315,8 +1448,7 @@
           });
         btn.classList.add("active");
         btn.setAttribute("aria-pressed", "true");
-        feedRiskFilter = btn.dataset.risk || "";
-        loadFeed().then(renderFeed);
+        applyFeedFilter(btn.dataset.risk || "");
       });
     }
     /* 焦点陷阱：抽屉开着时 Tab/Shift+Tab 在抽屉内循环，不漏到背景页 */

@@ -67,13 +67,23 @@ class MonitorTestBase(unittest.TestCase):
 
 class TestSubscriptionStore(MonitorTestBase):
     def test_crud_and_due(self):
-        """建/查/改/列/删 + due 计算（ISO 字符串可比）。"""
+        """建/查/改/列/删 + 首跑时间 = created_at + frequency_s + due 计算。"""
+        from datetime import datetime
         sub_id = self.make_sub()
         row = self.store.get_subscription(sub_id)
         self.assertEqual((row["topic"], row["enabled"], row["frequency_s"]),
                          ("某地自来水", True, 3600))
         self.assertIsNotNone(row["next_run_at"])
-        # next_run_at = created + freq：立即可到期（created 即 now）
+        # BUG-08（计划第五节决策 1 / 契约 §8）：新建订阅首跑时间 =
+        # 创建时间 + frequency_s，不再"创建即到期"。
+        created = datetime.fromisoformat(row["created_at"])
+        first_run = datetime.fromisoformat(row["next_run_at"])
+        self.assertEqual((first_run - created).total_seconds(), 3600)
+        # 创建时刻尚未到期（旧行为是创建即到期）
+        self.assertEqual(self.store.due_subscriptions(row["created_at"]), [])
+        # 到了首跑时间才到期
+        due_at = first_run.isoformat(timespec="seconds")
+        self.assertEqual([s["id"] for s in self.store.due_subscriptions(due_at)], [sub_id])
         self.assertEqual(self.store.due_subscriptions("2999-01-01T00:00:00+08:00"), [row])
         self.assertEqual(self.store.due_subscriptions("2000-01-01T00:00:00+08:00"), [])
         updated = self.store.update_subscription(sub_id, frequency_s=600, enabled=False)
@@ -350,10 +360,15 @@ class TestMonitorApi(unittest.TestCase):
                 monitor_api._running.discard(sid)
 
     def test_scheduler_tick_runs_due_only(self):
-        """调度 tick：只跑到期订阅；不到期不跑。"""
+        """调度 tick：只跑到期订阅；未到期不跑。
+
+        新建订阅首跑 = created + frequency_s（BUG-08），所以这里显式把"到期主题"
+        的 next_run_at 拨到过去来构造到期条件。
+        """
         from mylocalai.web import monitor_api
         mine = self.store.create_subscription("到期主题", [], [], 3600,
                                               profile_id=self.store.active_profile_id())
+        self.store.update_subscription(mine, next_run_at="2000-01-01T00:00:00+08:00")
         future = self.store.create_subscription("未来主题", [], [], 3600,
                                                 profile_id=self.store.active_profile_id())
         self.store.update_subscription(future, next_run_at="2999-01-01T00:00:00+08:00")
