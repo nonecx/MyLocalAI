@@ -81,6 +81,13 @@ class AnalysisState:
         # 协作取消：Agent 超时后调用 cancel()，后续组件不再开算（尤其是不再发起联网/LLM）。
         # 这只是"不再开始新的工作"，不打断已经在跑的那一次调用——Python 线程没有抢占式中断。
         self._cancelled = threading.Event()
+        # N10 计量归集（2026-12-07）：这次分析所属回合的用量累积器（llm_client 的
+        # 可变 dict）。LangGraph 的 ToolNode 会把同一轮的工具调用放进**它自己的
+        # ThreadPoolExecutor** 里执行，工具线程看不到发起回合的线程本地账；工具入口
+        # `attach_usage_totals(state.usage_totals)` 后，组件在工具线程里发起的
+        # llm_client 调用会记回发起回合（否则批次/工具段成本恒 0）。
+        # 默认 None：不设置时工具入口 attach(None) 为 no-op，行为与改动前逐位一致。
+        self.usage_totals: Optional[Dict[str, int]] = None
 
     def cancel(self, reason: str = "分析已取消") -> None:
         """标记取消（幂等）。用于 Agent 超时后阻止后台线程继续消耗 API/网络。"""

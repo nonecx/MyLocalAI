@@ -152,6 +152,68 @@ class ClassicJudgeAttributionTests(unittest.TestCase):
         self.assertEqual(llm_client.usage_since(mark)["requests"] >= 3, True)
 
 
+class ToolNodeThreadAttributionTests(unittest.TestCase):
+    """LangGraph ToolNode 在自己的线程池里执行 rumor 工具：工具入口必须 attach 分析账。
+
+    这是 2026-12-07 真实体验复核定位到的第二层漏账点：ToolNode 用
+    `ContextThreadPoolExecutor`（只继承 contextvars、不继承 threading.local），
+    RumorAgent 的 agent 模式下 claims/emotion/evidence 等组件的 LLM 调用都发生在
+    这些工具线程里，父线程累积器收不到。
+    """
+
+    def setUp(self) -> None:
+        llm_client.usage_reset()
+        self.addCleanup(llm_client.usage_reset)
+
+    def _state(self):
+        from mylocalai.rumor.state import AnalysisState
+
+        def fake_emotion(text):
+            llm_client.record_usage(1, 30)
+            return {"emotion_tendency": "中性", "emotion_score": 50.0, "keywords": []}
+
+        return AnalysisState("一段测试文本", funcs={"emotion": fake_emotion})
+
+    @staticmethod
+    def _tool(state, name):
+        from mylocalai.rumor.tools import build_tools
+        return next(t for t in build_tools(state) if getattr(t, "name", "") == name)
+
+    def test_tool_thread_usage_rolls_into_caller_ledger(self):
+        state = self._state()
+        tool = self._tool(state, "analyze_emotion")
+        totals = llm_client.current_usage_totals()
+        state.usage_totals = totals
+        mark = llm_client.usage_mark()
+        out = {}
+
+        def run_tool() -> None:
+            out["text"] = tool.invoke({})
+
+        thread = threading.Thread(target=run_tool)
+        thread.start()
+        thread.join()
+        self.assertIn("emotion_tendency", str(out.get("text")))
+        self.assertEqual(llm_client.usage_since(mark), {"requests": 1, "tokens": 30})
+
+    def test_without_usage_totals_tool_still_works(self):
+        """未设置 usage_totals（旧调用方）→ attach(None) no-op：工具照常、不抛，
+        子线程里的调用留在该线程自己的账上（不串到父账，行为与改动前一致）。"""
+        state = self._state()
+        tool = self._tool(state, "analyze_emotion")
+        mark = llm_client.usage_mark()
+        out = {}
+
+        def run_tool() -> None:
+            out["text"] = tool.invoke({})
+
+        thread = threading.Thread(target=run_tool)
+        thread.start()
+        thread.join()
+        self.assertIn("emotion_tendency", str(out.get("text")))
+        self.assertEqual(llm_client.usage_since(mark), {"requests": 0, "tokens": 0})
+
+
 class BatchCostAttributionTests(unittest.TestCase):
     """批次逐条成本必须能收到"子线程里发起的"分析调用（真实体验回归点）。"""
 

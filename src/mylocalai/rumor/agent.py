@@ -304,6 +304,10 @@ class RumorAgent:
             # 都是子线程，会 attach 到它上面，保证一次分析里所有 llm_client 调用都
             # 记回发起回合（否则子线程的调用丢账，批次/工具段成本会显示 0）。
             usage_totals = llm_client.current_usage_totals()
+            # LangGraph 的 ToolNode 会把工具调用放进它自己的线程池线程里执行：把这份
+            # 账挂到共享状态上，工具入口会 attach（见 rumor/tools.py），工具线程里
+            # 的组件调用（emotion/claims/evidence…）才不会丢账。
+            state.usage_totals = usage_totals
             if self.llm is None:
                 mode, agent_error = "pipeline", "大模型不可用（未配置密钥或未安装 langchain-openai）"
             else:
