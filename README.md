@@ -490,7 +490,8 @@ scripts\ci.cmd
 .venv/Scripts/python.exe tests/rumor_agent_e2e.py --out .tmp/verify/out
 ```
 
-离线套件共 3052 个用例（unittest discover 全量，2026-12-07 第三轮用户体验修复后实测
+离线套件共 3069 个用例（unittest discover 全量，2026-12-07 第三轮用户体验修复补丁合入后实测
+（+17 例：批次降级聚合、监测 0 结果 quality、started_at、证据 domain 双兜底）；2026-12-07 第三轮体验修复后实测
 （+22 例：`tests/test_ux_round2_health_fix.py` 健康可达性、`test_ux_round2_small_fixes.py`
 隐私中文 400 与模型配置 GET→PUT 回环、`test_ux_round2_data_fixes.py` 批次 as_of/监测 0 结果解释/
 证据 domain、`test_ux_round2_cancel_cost_fix.py` 取消回合工具成本）；2026-12-07 成本跨线程归集回归修复后实测
@@ -673,6 +674,9 @@ CRUD + run-now 防重入 + lifespan 调度线程、前端监测面板）；
 
 ## 已知局限
 
+- **旧数据不追改（2026-12-07）**：本轮修复只影响之后写入的数据——历史证据行的
+  `domain` 仍为空串、历史监测 run 的 `started_at` 仍是旧口径、历史批次 summary 不带
+  降级聚合；不跑回填/迁移（与"设置只影响后续写入"口径一致）。
 - **单一提供方为默认**：默认只配 LongCat；备用链路需要自己填别家的密钥才生效。
   （2026-11-24 提示：`.env` 的 `LLM_PROVIDER` 会**覆盖**「设置 → 模型」面板的当前选择，
   两者不一致时设置面板顶部有错配警示卡、`/api/health` 的 `llm.error_kind` 会指出第一道
@@ -1089,6 +1093,10 @@ DOSSIER_DB_PATH 可覆盖）。测试：`tests.test_mcp_assistant`（同核对�
   乱序/迟到的上传响应不会覆盖当前所选文件。
 - **并发槽位（N4）**：`POST /api/batch` 的并发名额在"建批次失败/起线程失败"时立即归还，
   连续失败不会把批次功能整体锁死到进程重启。
+- **降级聚合（2026-12-07 第三轮 UX）**：汇总卡 `degraded` 同时聚合条目分析降级信号
+  （`degraded_components` / `agent_error` / 未归档原因），与条目 `analysis_runs.degraded`
+  同源一致；已完结批次的 SSE 重放改用库内 summary，刷新页面不丢降级与三要素标注。
+  批次卡 `as_of` 用批次收尾时间（此前为空串）。
 - **schema v7**：`batches` + `batch_items`（group_id 同源分组、status 六态）；
   v14 增 `batch_items.raw_input_expires_at`（原文到期列，见"数据保留"）。
 - 测试：`tests.test_batch`（存储 / 分组 / 汇总 / 编排八场景 / Web API / 上传解析）、
@@ -1116,6 +1124,13 @@ E 分首末差，不外推）。
   用于列表与去重，但**不等同于原文正文**；
 - **调度**：web lifespan 起 daemon 线程（tick 60s、串行、单 worker 假设 + 启动
   告警）；关服即停，产品口径如实告知；
+- **0 结果诊断与触发时刻（2026-12-07 第三轮 UX）**：`run.summary.quality` ∈
+  `empty` / `no_sources` / `all_blocked` / `all_failed`（授权闸/检索异常路径为
+  `blocked` / `error`）+ `quality_reason`（优先检索层真实原因），`/api/subscriptions/{id}`
+  的 runs、变化卡与 monitor.js 运行行显示「本轮 0 条原因」，不再只给 `ok` 与 0；
+  同时修复"真实检索结果被整批丢弃"（`SearchResult` 对象兼容）导致的恒 0 条。
+  `started_at` 记实际触发时刻（run-now 请求到达 / 调度 tick 开始），`created_at` 才是
+  建行时刻，旧 run 不追改；
 - **schema v8**：`subscriptions` + `subscription_runs`；
 - 测试：`tests.test_monitor`（存储 / due / 变化摘要 / 编排含 blocked 零外发 /
   失败不卡死 / API / 调度 tick / 暂停与首跑时间）、
