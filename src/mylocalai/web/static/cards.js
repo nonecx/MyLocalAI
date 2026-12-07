@@ -801,7 +801,9 @@
       由后端 tools_monitor.change_card 产出（monitor_api 详情接口的 card 段）：
       card = {card_type:"monitor_change", subscription_id, topic, run_id, status,
       results_count, new_count, new_urls, removed_urls, e_score, prev_e_score,
-      e_delta, as_of, error}。
+      e_delta, quality, quality_reason, as_of, error}（quality/quality_reason 是
+      P1-8 的 0 结果诊断口径：quality 封闭枚举 empty/no_sources/all_blocked/
+      all_failed/blocked/error，quality_reason 为检索层中文原因）。
       口径诚实铁律同全文件：监测结果 URL 是外部内容，只做纯文本展示（截断 80 字并
       标注），不生成任何可点链接；E 分是确定性公式输出（代理/估计口径，照实注明）；
       没有任何字段的块整块不显示，不编造、不补造。 */
@@ -860,6 +862,14 @@
       ? `<p class="chat-monitor-notice"><b>${errorTitle}：</b>${escapeHtml(errorTxt)}</p>`
       : "";
 
+    /* 0 结果诊断（P1-8）：只在本轮确实 0 条且后端给了原因时显示——"没抓到 /
+       没有源 / 被反爬拦 / 源全失败"要能区分，不把"被拦"说成"没发现"。 */
+    const quality = String(c.quality || "").trim();
+    const qualityReason = String(c.quality_reason || "").trim();
+    const zeroReasonHtml = (results === 0 && qualityReason)
+      ? `<p class="chat-insight-note muted"><b>本轮 0 条原因：</b>${escapeHtml(qualityReason)}</p>`
+      : "";
+
     return `
       <div class="chat-card chat-card-monitor-change">
         <div class="chat-card-title">📡 监测变化<span class="badge gray">订阅跑检</span></div>
@@ -878,6 +888,7 @@
           ${eDelta !== null ? `<div class="dim-row"><span class="k">E 分变化</span><span class="v">${eDelta > 0 ? "+" : ""}${eDelta.toFixed(2)}</span></div>` : ""}
         </div>
         <p class="chat-insight-note muted">关注度 E 为确定性公式输出，代理估计值：只述首末两点之差，不预测趋势。</p>` : ""}
+        ${zeroReasonHtml}
         ${errorHtml}
         ${asOfLine(c.as_of)}
       </div>`;

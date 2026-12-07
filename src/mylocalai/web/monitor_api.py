@@ -390,8 +390,11 @@ def subscriptions_run_now(sub_id: int) -> Dict[str, Any]:
     token = _register_run(int(sub_id))
     if token is None:
         raise HTTPException(status_code=409, detail="该订阅正在运行中，请稍候")
+    # P2-10：started_at 用**本次 run-now 触发时刻**（请求到达即取），不取订阅创建
+    # 时间、也不等后台线程真正开跑的建行时刻。
+    triggered_at = tools_monitor.now_iso()
     try:
-        threading.Thread(target=_run_worker, args=(int(sub_id), sub, token),
+        threading.Thread(target=_run_worker, args=(int(sub_id), sub, token, triggered_at),
                          name=f"monitor-{int(sub_id)}", daemon=True).start()
     except BaseException:
         _finish_run(int(sub_id), token)
@@ -399,8 +402,12 @@ def subscriptions_run_now(sub_id: int) -> Dict[str, Any]:
     return {"started": True, "id": int(sub_id)}
 
 
-def _execute_run(sub_id: int, sub: Dict[str, Any], token: threading.Event) -> None:
+def _execute_run(sub_id: int, sub: Dict[str, Any], token: threading.Event,
+                 started_at: Optional[str] = None) -> None:
     """跑一轮（run-now 线程与调度线程共用）：注入协作取消与证据写入闸。
+
+    started_at（P2-10）：本轮实际触发时刻（run-now 请求到达 / 调度 tick 开始），
+    透传给 run_subscription 写 subscription_runs.started_at；None 时退回建行时刻。
 
     - 取消/撤权后不再写证据（_CancellableDossiers）；
     - 旧快照不得把用户暂停的订阅恢复为 enabled（_WorkerSubscriptionStore）；
@@ -413,7 +420,8 @@ def _execute_run(sub_id: int, sub: Dict[str, Any], token: threading.Event) -> No
         store = _WorkerSubscriptionStore(get_subscription_store(), _cancelled)
         dossiers = _CancellableDossiers(_dossiers(), _cancelled)
         tools_monitor.run_subscription(store, sub, dossiers,
-                                       cancel_check=_cancelled)
+                                       cancel_check=_cancelled,
+                                       started_at=started_at)
     except Exception:  # noqa: BLE001  run_subscription 永不抛，这里是双保险
         try:
             inner = get_subscription_store()
@@ -426,13 +434,17 @@ def _execute_run(sub_id: int, sub: Dict[str, Any], token: threading.Event) -> No
 
 
 def _run_worker(sub_id: int, sub: Dict[str, Any],
-                token: Optional[threading.Event] = None) -> None:
-    """后台线程入口（run-now 用）；令牌缺省时自建（兼容直接调用）。"""
+                token: Optional[threading.Event] = None,
+                started_at: Optional[str] = None) -> None:
+    """后台线程入口（run-now 用）；令牌缺省时自建（兼容直接调用）。
+
+    started_at：run-now 请求到达时刻（P2-10），写进本轮 started_at。
+    """
     if token is None:
         token = _register_run(int(sub_id))
     if token is None:
         return
-    _execute_run(int(sub_id), sub, token)
+    _execute_run(int(sub_id), sub, token, started_at=started_at)
 
 
 @router.get("/api/subscriptions/{sub_id}")
@@ -479,7 +491,9 @@ def scheduler_tick(now: Optional[str] = None) -> int:
             continue
         started += 1
         try:
-            _execute_run(sub_id, sub, token)
+            # P2-10：调度路径的 started_at = 本轮 tick 开始时刻（stamp），
+            # 不用建行时刻/订阅创建时刻。
+            _execute_run(sub_id, sub, token, started_at=stamp)
         except Exception:  # noqa: BLE001  单订阅失败不影响其他订阅与 tick
             _finish_run(sub_id, token)
     return started

@@ -199,13 +199,20 @@ class SubscriptionStore:
 
     # ---- 运行记录 ----
 
-    def start_run(self, sub_id: int) -> int:
+    def start_run(self, sub_id: int, started_at: Optional[str] = None) -> int:
+        """开一轮运行记录；返回 run_id。
+
+        started_at（可选，P2-10）：**实际触发时刻**（run-now 请求到达 / 调度 tick
+        开始）由调用方传入；缺省取当前时刻（直接调用路径与旧行为一致）。
+        created_at 记本轮记录真正落库的时刻——两者语义分开，不再混用同一时间戳。
+        """
         now = _now()
+        started = str(started_at).strip() if started_at else ""
         with self._lock, self._conn:
             cur = self._conn.execute(
                 "INSERT INTO subscription_runs (subscription_id, started_at, status,"
                 " created_at) VALUES (?, ?, 'running', ?)",
-                (int(sub_id), now, now))
+                (int(sub_id), started or now, now))
             return int(cur.lastrowid)
 
     def finish_run(self, run_id: int, status: str, *, results_count: int = 0,

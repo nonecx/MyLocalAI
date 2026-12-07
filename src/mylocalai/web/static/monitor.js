@@ -27,7 +27,9 @@
         started_at,finished_at,status,results_count,new_count,summary{...},
         error}], "card":{...}}（card 为最新一轮变化卡，无已完成轮次时 {}；
         summary 带 domain_scope_applied / scope_degraded 标注——site: 变体全空
-        兜底时 scope_degraded=true，运行行据此显示灰色徽章）
+        兜底时 scope_degraded=true，运行行据此显示灰色徽章；0 结果时还带
+        quality/quality_reason（P1-8，运行行显示"本轮 0 条原因"）；
+        started_at 是实际触发时刻（run-now / 调度 tick 开始），不是订阅创建时刻）
      - GET  /api/subscriptions/{id}/runs → {"runs":[...]}
 
    运行是**后台线程**：run-now 返回 202 后本文件以 2s 间隔轮询详情（最多约 30
@@ -106,6 +108,18 @@
       MONITOR_STATUS（5 键 ok/partial/blocked/error/running 同口径），这里只取
       引用不再留副本；收口层缺席时 statusMeta 的未知值兜底顶上。 */
   const RUN_STATUS = (window.ChatCards && window.ChatCards.MONITOR_STATUS) || {};
+
+  /* 0 结果 quality → 中文兜底（后端 tools_monitor.zero_result_quality 的封闭枚举；
+     优先用后端 summary.quality_reason 原文，缺失时才用本映射，不猜别的）。
+     P1-8：让面板能区分"没抓到 / 没有源 / 被反爬拦 / 源全失败"。 */
+  const RUN_QUALITY = {
+    empty: "检索源正常返回，但没有命中结果（不等于没有相关发现）",
+    no_sources: "没有可用检索源（未配置结构化源或网页源全部失败）",
+    all_blocked: "全部检索源被反爬拦截（不等于没有相关发现）",
+    all_failed: "检索源全部失败（网络/解析错误）",
+    blocked: "外部检索未授权（本轮零外发）",
+    error: "检索过程出错",
+  };
 
   const state = {
     visible: false,        // 面板当前是否可见（role=monitor）
@@ -521,6 +535,16 @@
     if (run.finished_at) span.push(`→ ${when(run.finished_at)}`);
     span.push(`检到 ${Number(run.results_count) || 0} 条 · 新增 ${Number(run.new_count) || 0} 条`);
     li.appendChild(el("span", "chat-monitor-run-meta muted", span.join(" · ")));
+    /* P1-8：0 结果时如实显示后端给的 quality/quality_reason（"没抓到/没有源/
+       被反爬拦/源全失败"），非 0 轮次或字段缺失不显示，不编造原因。 */
+    if ((Number(run.results_count) || 0) === 0) {
+      const quality = String(summary.quality || "");
+      const reason = String(summary.quality_reason || RUN_QUALITY[quality] || "");
+      if (reason) {
+        li.appendChild(el("div", "chat-monitor-run-note muted",
+          `本轮 0 条原因：${reason}`));
+      }
+    }
     if (run.error) {
       li.appendChild(el("div", "chat-monitor-run-error", String(run.error)));
     }
@@ -557,6 +581,9 @@
       e_score: summary.e_score,
       prev_e_score: summary.prev_e_score,
       e_delta: summary.e_delta,
+      /* P1-8：0 结果口径随卡展开展示（后端 change_card 同字段）。 */
+      quality: String(summary.quality || ""),
+      quality_reason: String(summary.quality_reason || ""),
       as_of: String(run.finished_at || ""),
       error: String(run.error || ""),
     };
