@@ -365,6 +365,19 @@ def health() -> Dict[str, Any]:
     在 `llm` 字段里单独给出（2026-10-22 检验报告发现 9）。
     """
     llm_ok, llm_detail = _llm_client.validate_config()
+    # P0-1（2026-12-07 UX 报告）：配置齐不齐不等于上游能不能用。这里补一次
+    # **零付费**可达性结论（最近真实调用结果优先，其次带缓存的 GET /models 探测）：
+    #   - reachable=true  → 正常绿 chip；
+    #   - reachable=false → 不可达：usable 仍表示"配置可用"，但 error_kind 置
+    #     unreachable 并带上可诊断原因，shell.js 据此把 chip 变琥珀/红并给换模型指引；
+    #   - reachable=null  → 配置本身不可用（隐私/密钥），不发任何 HTTP。
+    reach = _llm_client.reachability()
+    reachable = reach.get("reachable")
+    llm_error = "" if llm_ok else llm_detail
+    error_kind = _llm_client.config_error_kind()
+    if llm_ok and reachable is False:
+        error_kind = "unreachable"
+        llm_error = str(reach.get("detail") or "上游模型不可达")
     return {
         "status": "ok",
         "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
@@ -378,12 +391,19 @@ def health() -> Dict[str, Any]:
             "provider": _llm_client.get_provider(),
             "model": _llm_client.get_model(),
             "base_url": _llm_client.get_base_url(),
-            "error": "" if llm_ok else llm_detail,
-            # 失败类别词面（privacy / key / unknown，可用时为空串）：口径与顺序见
-            # llm_client._config_diagnosis()——隐私授权是第一道闸，排在密钥检查之前，
-            # 所以"未授权"不再被报成"未配置密钥"（WS2：诊断与真实失败原因对齐）。
-            # 前端 shell.js 的服务状态 chip 按它分流警示文案。
-            "error_kind": _llm_client.config_error_kind(),
+            "error": llm_error,
+            # 失败类别词面（privacy / key / unknown / unreachable，可用且可达时为空串）：
+            # 口径与顺序见 llm_client._config_diagnosis()——隐私授权是第一道闸，排在密钥
+            # 检查之前。unreachable 是 2026-12-07 新增：配置齐了但最近真实调用失败
+            # （503/504/连接失败/模型不支持）或 /models 探测连不上，前端 chip 据此分流。
+            "error_kind": error_kind,
+            # P0-1 新增字段（均为只读增量，不改变 usable 的既有含义）：
+            # reachable: true/false/null（null=配置不可用、未探测）；
+            # reachable_detail/source/cached 供前端 title 与排障展示。
+            "reachable": reachable,
+            "reachable_detail": str(reach.get("detail") or ""),
+            "reachable_source": str(reach.get("source") or ""),
+            "reachable_cached": bool(reach.get("cached")),
         },
         # 模型注册表的加载期告警数：data/models.json 缺失/损坏/版本不符时 > 0
         # （注册表会 fail-soft 退回内置提供方表，服务照常起）。原文在设置面板里看，

@@ -43,6 +43,9 @@ import json
 import os
 import re
 import threading
+import time
+import urllib.error
+import urllib.request
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from mylocalai.llm import llm_cache
@@ -518,6 +521,176 @@ def config_error_kind() -> str:
     """
     ok, _detail, kind = _config_diagnosis()
     return "" if ok else kind
+
+
+# ---------------------------------------------------------------------------
+# 轻量可达性探测（2026-12-07 真实体验 P0-1）
+# ---------------------------------------------------------------------------
+# 背景：`/api/health` 原来只判断"配置齐不齐"（隐私授权/密钥），上游 503/404 时
+# 仍报 `llm.usable=true`、顶栏 chip 绿色，用户第一条消息就失败却看不到任何警示
+# （第二轮 UX 报告 s0：默认模型 503，health 仍 usable=true）。
+# 这里补两层**零付费**证据：
+#   1) 轻量探测：`GET {base_url}/models`，2.5s 超时；任何 HTTP 响应=可达（4xx/5xx
+#      说明服务端在，只是鉴权/目录不可用），连接错误/超时=不可达。**绝不发 chat
+#      调用**，因此不消耗模型配额；
+#   2) 最近一次真实调用结果记忆：chat 失败（503/504/连接错误/模型不支持）后在
+#      TTL 内直接把该类原因报成不可达——上游"目录可达但对话不可用"（本轮实况：
+#      discover 能取到模型、chat 却 503）必须让 health 变黄，否则探测对用户症状无感。
+# 缓存 45s：前端会轮询 health，探测绝不能每次都发 HTTP，更不能把健康端点拖慢。
+_REACH_LOCK = threading.Lock()
+_REACH_CACHE: Dict[str, Any] = {"ts": 0.0, "result": None}
+_REACH_TTL_S = 45.0
+_REACH_TIMEOUT_S = 2.5
+_LAST_CALL_LOCK = threading.Lock()
+_LAST_CALL: Dict[str, Any] = {"ts": 0.0, "ok": None, "detail": "", "kind": ""}
+_LAST_CALL_TTL_S = 60.0
+#: 这些失败类别视为"上游不可达"（health.error_kind 统一报 unreachable）。
+_UNREACHABLE_KINDS = ("unreachable", "model_unsupported")
+
+
+def reset_reachability_cache() -> None:
+    """清空探测缓存与最近调用记忆（测试夹具 / 切换模型后强制复探时用）。"""
+    with _REACH_LOCK:
+        _REACH_CACHE["ts"] = 0.0
+        _REACH_CACHE["result"] = None
+    with _LAST_CALL_LOCK:
+        _LAST_CALL.update({"ts": 0.0, "ok": None, "detail": "", "kind": ""})
+
+
+def _classify_call_failure(error: str) -> str:
+    """把一次真实调用的失败文案归类成可达性类别（只用于诊断，不改调用行为）。
+
+    unreachable：网关/网络层不可用（5xx、连接失败、超时、"No available channel"）；
+    model_unsupported：上游明确说不支持该模型（404 / Model not supported）——
+    对用户同样是"这个模型现在不能用"，health 统一报不可达，同时供模型可用性标记
+    （P1-7）使用；
+    其他（JSON 解析失败/空正文）不算不可达：服务端在，只是这次输出不合格。
+    """
+    text = str(error or "").lower()
+    if not text:
+        return ""
+    if ("not supported" in text or "model_not_found" in text
+            or "model not found" in text or "unsupported model" in text
+            or ("404" in text and "model" in text)):
+        return "model_unsupported"
+    for token in ("503", "504", "502", "connection", "timed out", "timeout",
+                  "connecterror", "apiconnectionerror", "network", "temporarily",
+                  "service unavailable", "bad gateway", "gateway time-out",
+                  "no available channel", "name resolution", "urlopen error",
+                  "connection reset", "connection refused", "unreachable"):
+        if token in text:
+            return "unreachable"
+    return ""
+
+
+def record_call_result(ok: bool, detail: str = "", error_kind: str = "") -> None:
+    """记下最近一次真实 chat 调用的结果（供 `/api/health` 的 llm.reachable 消费）。
+
+    只在 llm_client 的唯一汇合层（`_chat_raw_providers`）调用；不做任何外发，
+    不写盘（进程内记忆，服务重启即清）。成功也记——成功后的 TTL 内不再做探测，
+    把"用户正在正常使用"当作可达性的最强证据。
+    """
+    with _LAST_CALL_LOCK:
+        _LAST_CALL.update({"ts": time.monotonic(), "ok": bool(ok),
+                           "detail": str(detail or ""),
+                           "kind": str(error_kind or "")})
+
+
+def _recent_call_result() -> Optional[Dict[str, Any]]:
+    with _LAST_CALL_LOCK:
+        entry = dict(_LAST_CALL)
+    if not entry.get("ts") or entry.get("ok") is None:
+        return None
+    if time.monotonic() - float(entry["ts"]) > _LAST_CALL_TTL_S:
+        return None
+    return entry
+
+
+def _probe_http(base_url: str, api_key: str,
+                timeout: float = _REACH_TIMEOUT_S) -> Dict[str, Any]:
+    """发一次零付费的 `GET {base_url}/models`，返回 {reachable, detail, error_kind}。
+
+    判定口径（与 UX 报告建议一致）：**任何 HTTP 响应都算可达**（包括 401/403/5xx——
+    服务端在，不可用的是鉴权或目录）；连接失败/超时才算不可达。
+    单独抽成函数作为测试的 mock 点：测试只 patch 本函数即可，绝不真的联网。
+    """
+    url = str(base_url or "").rstrip("/") + "/models"
+    headers = {"Accept": "application/json", "User-Agent": "MyLocalAI-health-probe"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    request = urllib.request.Request(url, headers=headers, method="GET")
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:  # noqa: S310 配置的地址
+            code = int(getattr(response, "status", 200) or 200)
+        return {"reachable": True, "detail": f"GET {url} 返回 HTTP {code}", "error_kind": ""}
+    except urllib.error.HTTPError as exc:
+        return {"reachable": True,
+                "detail": f"GET {url} 返回 HTTP {exc.code}（服务端可达；401/403 请检查密钥/授权）",
+                "error_kind": ""}
+    except Exception as exc:  # noqa: BLE001 超时/连接重置/证书等一律按不可达，不抛
+        return {"reachable": False,
+                "detail": (f"无法连接上游 {url}（{type(exc).__name__}: {exc}）；"
+                           f"请检查网络、代理或网关地址"),
+                "error_kind": "unreachable"}
+
+
+def probe_reachability(force: bool = False) -> Dict[str, Any]:
+    """带缓存的轻量可达性探测（默认 45s 内不重复发 HTTP）。
+
+    返回 {"reachable": bool|None, "detail": str, "error_kind": str,
+    "source": "probe"|"config", "cached": bool}。
+    配置本身不可用（隐私未授权/没密钥）时 reachable=None：不发任何 HTTP，
+    error_kind 保留配置诊断类别（privacy/key/unknown）。
+    """
+    now = time.monotonic()
+    with _REACH_LOCK:
+        cached = _REACH_CACHE.get("result")
+        age = now - float(_REACH_CACHE.get("ts") or 0.0)
+        if not force and isinstance(cached, dict) and age < _REACH_TTL_S:
+            out = dict(cached)
+            out["cached"] = True
+            return out
+    ok, detail, kind = _config_diagnosis()
+    if not ok:
+        result: Dict[str, Any] = {"reachable": None, "detail": detail,
+                                  "error_kind": kind, "source": "config"}
+    else:
+        try:
+            info = _resolve()
+            probed = _probe_http(info.get("base_url") or "", info.get("api_key") or "")
+            result = {**probed, "source": "probe"}
+        except Exception as exc:  # noqa: BLE001 探测自身失败不能拖垮 health
+            result = {"reachable": None,
+                      "detail": f"可达性探测失败：{type(exc).__name__}: {exc}",
+                      "error_kind": "", "source": "probe"}
+    result["cached"] = False
+    with _REACH_LOCK:
+        _REACH_CACHE["ts"] = time.monotonic()
+        _REACH_CACHE["result"] = dict(result)
+    return dict(result)
+
+
+def reachability(force: bool = False) -> Dict[str, Any]:
+    """当前上游可达性口径（health 消费）：最近真实调用 → 轻量探测。
+
+    优先级：配置不可用（None）→ 最近一次真实调用结果（60s 内）→ 轻量 HTTP 探测。
+    "最近调用成功"直接判可达且省掉一次探测；"最近调用 5xx/404"直接判不可达——
+    这正是用户感知到的症状，比 `/models` 目录探测更贴近"能不能聊天"。
+    """
+    ok, detail, kind = _config_diagnosis()
+    if not ok:
+        return {"reachable": None, "detail": detail, "error_kind": kind,
+                "source": "config", "cached": False}
+    last = _recent_call_result()
+    if not force and last is not None:
+        if last.get("ok") is True:
+            return {"reachable": True, "detail": "最近一次模型调用成功",
+                    "error_kind": "", "source": "last_call", "cached": True}
+        if last.get("ok") is False and last.get("kind") in _UNREACHABLE_KINDS:
+            return {"reachable": False,
+                    "detail": str(last.get("detail") or "最近一次模型调用失败"),
+                    "error_kind": "unreachable", "source": "last_call", "cached": True}
+    return probe_reachability(force=force)
 
 
 def get_provider() -> str:
@@ -1255,11 +1428,20 @@ def _chat_raw_providers(
             make_fallback_client=make_fb, extra_params=extra_params,
         )
         if not err:
+            # P0-1：把"最近一次真实调用成功"记下来（health 可达性最贴近症状的证据），
+            # 后续 60s 内 health 不必再发可达性探测。
+            record_call_result(True, "模型调用成功")
             return content, ""
         errors.append(f"{name}: {err}")
     if not errors:
         return "", "API 客户端不可用（未配置密钥或未安装 openai 库）"
-    return "", "；".join(errors)
+    detail = "；".join(errors)
+    # P0-1：整条链失败时按失败文案归类（503/504/连接失败/模型不支持），供
+    # /api/health 的 llm.reachable/error_kind 立刻反映"上游确实用不了"。
+    kind = _classify_call_failure(detail)
+    if kind:
+        record_call_result(False, detail, kind)
+    return "", detail
 
 
 def chat_json(
