@@ -590,16 +590,19 @@ def _normalize_model(value: Any, where: str) -> Dict[str, Any]:
     if not isinstance(value, dict):
         raise ModelRegistryError(
             f"{where} 必须是对象（模型对象，含 id 等字段），实际是 {type(value).__name__}（收到 {value!r}）。")
+    # GET→PUT 原样回环（2026-12-07 UX P2）：调用方把 `/api/models` 的 view 回传时
+    # 会带上 is_active 等**服务端派生**字段。这些字段不参与写入，直接忽略即可——
+    # 原来点名 400 会让"读出再保存"这条最自然的用法失败；真正未知的拼错字段仍拒绝
+    # （见下面的 unknown 检查），避免"保存一次就把只读值写进文件"。
+    if _MODEL_VIEW_ONLY_KEYS:
+        value = {key: item for key, item in value.items()
+                 if key not in _MODEL_VIEW_ONLY_KEYS}
     unknown = sorted(set(value) - _MODEL_PAYLOAD_KEYS)
     if unknown:
         raise ModelRegistryError(
             f"不接受的字段 {_field(where, unknown[0])}：模型只允许 "
             f"{'、'.join(sorted(_MODEL_PAYLOAD_KEYS))}。请检查字段名拼写。")
-    read_only = sorted(set(value) & _MODEL_VIEW_ONLY_KEYS)
-    if read_only:
-        raise ModelRegistryError(
-            f"字段 {_field(where, read_only[0])} 是只读派生值（服务端算出来的），不能作为写入参数；"
-            f"请提交模型本身的字段。")
+
 
     model_id = value.get("id")
     if not isinstance(model_id, str):
@@ -665,15 +668,16 @@ def _normalize_provider(pid: str, value: Any, where: str = "provider") -> Dict[s
     if not isinstance(value, dict):
         raise ModelRegistryError(
             f"{where} 必须是对象（提供方对象），实际是 {type(value).__name__}（收到 {value!r}）。")
+    # GET→PUT 原样回环（2026-12-07 UX P2）：忽略 view 派生字段（builtin/is_active/
+    # api_key_* 等），真正未知的字段仍然拒绝。
+    if _PROVIDER_VIEW_ONLY_KEYS:
+        value = {key: item for key, item in value.items()
+                 if key not in _PROVIDER_VIEW_ONLY_KEYS}
     unknown = sorted(set(value) - _PROVIDER_PAYLOAD_KEYS)
     if unknown:
         raise ModelRegistryError(
             f"不接受的字段 {_field(where, unknown[0])}：提供方只允许 "
             f"{'、'.join(sorted(_PROVIDER_PAYLOAD_KEYS))}。请检查字段名拼写。")
-    read_only = sorted(set(value) & _PROVIDER_VIEW_ONLY_KEYS)
-    if read_only:
-        raise ModelRegistryError(
-            f"字段 {_field(where, read_only[0])} 是只读派生值（服务端算出来的），不能作为写入参数。")
     # `id` 出现在 POST /api/models/providers 的请求体里（规格 §3.2），允许带但必须与路径一致，
     # 否则用户会遇到"改了 ID 却写到了另一家"的静默错配。
     if "id" in value and value["id"] != pid:
