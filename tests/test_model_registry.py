@@ -1,16 +1,16 @@
-﻿# -*- coding: utf-8 -*-
-"""`mylocalai.llm.model_registry` 绂荤嚎鍗曟祴锛氬绾︺€佹牎楠屻€乫ail-soft銆佸瘑閽ヤ笉钀芥晱銆佸鍙戞巿鏉冦€?
+# -*- coding: utf-8 -*-
+"""`mylocalai.llm.model_registry` 离线单测：契约、校验、fail-soft、密钥不落敏、外发授权。
 
-涓轰粈涔堣繖鏍锋祴锛?
-  - 涓€鍒囪鍐欓兘閲嶅畾鍚戝埌 `tempfile.TemporaryDirectory()`锛坄MYLOCALAI_MODELS_PATH` /
-    `MYLOCALAI_MODEL_SECRETS_PATH` / `MYLOCALAI_PRIVACY_PREFERENCES_PATH`锛夛紝
-    **缁濅笉纰扮湡瀹?data/**锛岃窇瀹屽嵆娓呯悊锛?
-  - 鐜鍙橀噺鏄寜鎻愪緵鏂规垚缁勮瀵嗛挜鐨勶紝鐪熷疄 .env 鍙兘宸茬粡甯﹁繘鏉ワ紝鎵€浠ユ瘡涓敤渚嬪厛鎽樺共鍑€锛?
-    鐢?`mock.patch.dict(os.environ)` 璐熻矗杩樺師锛岄伩鍏?鏈満纰板阀閰嶄簡瀵嗛挜"璁╂柇瑷€鏃剁孩鏃剁豢锛?
-  - 鍞竴浼氬鍙戠殑鍏ュ彛 `available_models()` 涓€寰?monkeypatch `urllib.request.urlopen`锛?
-    鏈巿鏉冪殑鐢ㄤ緥椤哄甫鏂█"涓€涓瓧鑺傞兘娌″彂鍑哄幓"銆?
+为什么这样测：
+  - 一切读写都重定向到 `tempfile.TemporaryDirectory()`（`MYLOCALAI_MODELS_PATH` /
+    `MYLOCALAI_MODEL_SECRETS_PATH` / `MYLOCALAI_PRIVACY_PREFERENCES_PATH`），
+    **绝不碰真实 data/**，跑完即清理；
+  - 环境变量是按提供方成组读密钥的，真实 .env 可能已经带进来，所以每个用例先摘干净，
+    由 `mock.patch.dict(os.environ)` 负责还原，避免"本机碰巧配了密钥"让断言时红时绿；
+  - 唯一会外发的入口 `available_models()` 一律 monkeypatch `urllib.request.urlopen`：
+    未授权的用例顺带断言"一个字节都没发出去"。
 
-杩愯锛堥」鐩牴鐩綍涓嬶級锛?
+运行（项目根目录下）：
     .venv/Scripts/python.exe -X utf8 -m unittest tests.test_model_registry -v
 """
 
@@ -35,7 +35,7 @@ from mylocalai.core.privacy import (  # noqa: E402
 )
 from mylocalai.llm import model_registry as registry  # noqa: E402
 
-# 鐪熷疄 .env 閲岀殑鎻愪緵鏂圭浉鍏冲彉閲忥細閫愪釜鎽樻帀锛屼繚璇?鏉ユ簮 = env/stored/none"鐨勬柇瑷€鍙敱鏈敤渚嬪喅瀹?
+# 真实 .env 里的提供方相关变量：逐个摘掉，保证"来源 = env/stored/none"的断言只由本用例决定
 _ENV_KEYS = (
     "LLM_PROVIDER", "LLM_FALLBACKS",
     "LONGCAT_API_KEY", "LONGCAT_MODEL", "LONGCAT_BASE_URL",
@@ -43,12 +43,12 @@ _ENV_KEYS = (
     "OPENAI_API_KEY", "OPENAI_MODEL", "OPENAI_BASE_URL",
 )
 
-_SECRET = "sk-example-4be5ra91"          # 鎺╃爜搴斾负 sk-鈥a91
-_BAD_JSON = "{ 杩欎笉鏄?JSON"
+_SECRET = "sk-example-4be5ra91"          # 掩码应为 sk-…ra91
+_BAD_JSON = "{ 这不是 JSON"
 
 
 class _FakeResponse:
-    """urlopen() 鐨勫亣鍝嶅簲锛氬彧瑕?read() 涓庝笂涓嬫枃绠＄悊鍣ㄥ崗璁€?""
+    """urlopen() 的假响应：只要 read() 与上下文管理器协议。"""
 
     def __init__(self, payload: bytes) -> None:
         self.payload = payload
@@ -64,7 +64,7 @@ class _FakeResponse:
 
 
 class RegistryTestCase(unittest.TestCase):
-    """鍏叡澶瑰叿锛氫复鏃剁洰褰?+ 涓変釜璺緞鐜鍙橀噺 + 娓呯紦瀛樸€?""
+    """公共夹具：临时目录 + 三个路径环境变量 + 清缓存。"""
 
     def setUp(self) -> None:
         self.tmp = TemporaryDirectory(prefix="model_registry_test_")
@@ -79,13 +79,13 @@ class RegistryTestCase(unittest.TestCase):
             "MYLOCALAI_PRIVACY_PREFERENCES_PATH": str(self.prefs_path),
         })
         env_patch.start()
-        self.addCleanup(env_patch.stop)          # stop 鏃舵暣浠界幆澧冨揩鐓ц繕鍘燂紙鍚鎽樻帀鐨勯敭锛?
+        self.addCleanup(env_patch.stop)          # stop 时整份环境快照还原（含被摘掉的键）
         for name in _ENV_KEYS:
             os.environ.pop(name, None)
         registry.reset_cache()
         self.addCleanup(registry.reset_cache)
 
-    # ---- 澶瑰叿宸ュ叿 ----
+    # ---- 夹具工具 ----
     def write_models(self, data) -> None:
         self.models_path.write_text(
             data if isinstance(data, str) else json.dumps(data, ensure_ascii=False),
@@ -97,7 +97,7 @@ class RegistryTestCase(unittest.TestCase):
             encoding="utf-8")
 
     def authorize(self, *pids: str) -> None:
-        """鍐欏叆"鍏佽杩欎簺鎻愪緵鏂瑰鍙?鐨勯殣绉佸亸濂斤紙榛樿鏄叧鐨?鈫?403 鐨勬垚鍥狅級銆?""
+        """写入"允许这些提供方外发"的隐私偏好（默认是关的 → 403 的成因）。"""
         raw = copy.deepcopy(DEFAULT_PREFERENCES)
         raw["external_processing_enabled"] = True
         raw["external_processing_providers"] = list(pids)
@@ -105,7 +105,7 @@ class RegistryTestCase(unittest.TestCase):
 
     def create_provider(self, pid: str = "acme", **overrides) -> dict:
         payload = {
-            "display_name": "绀轰緥缃戝叧",
+            "display_name": "示例网关",
             "base_url": "https://api.example.com/v1",
             "protocol": "openai",
             "key_env": "EXAMPLE_API_KEY",
@@ -115,7 +115,7 @@ class RegistryTestCase(unittest.TestCase):
         return registry.upsert_provider(pid, payload)
 
     def assert_raises_field(self, field: str, func, *args, **kwargs):
-        """鏂█鎶?ModelRegistryError锛屼笖閿欒淇℃伅閲岀偣鍚嶄簡鍑洪棶棰樼殑瀛楁銆?""
+        """断言抛 ModelRegistryError，且错误信息里点名了出问题的字段。"""
         with self.assertRaises(registry.ModelRegistryError) as ctx:
             func(*args, **kwargs)
         self.assertIn(field, str(ctx.exception))
@@ -123,7 +123,7 @@ class RegistryTestCase(unittest.TestCase):
 
 
 class BuiltinAndFailSoftTests(RegistryTestCase):
-    """娌℃湁/鍧忔帀 data/models.json 鏃剁殑琛屼负锛氶€€鍥炲唴缃彁渚涙柟琛?+ 鍛婅 + 涓嶈鐩栧潖鏂囦欢銆?""
+    """没有/坏掉 data/models.json 时的行为：退回内置提供方表 + 告警 + 不覆盖坏文件。"""
 
     def test_missing_file_falls_back_to_builtin_providers(self):
         view = registry.view()
@@ -132,8 +132,8 @@ class BuiltinAndFailSoftTests(RegistryTestCase):
             self.assertTrue(provider["builtin"])
         self.assertEqual(view["active"]["provider"], "longcat")
         self.assertEqual(view["active"]["model"], "LongCat-2.5-Preview")
-        self.assertFalse(self.models_path.exists(), "璇婚厤缃笉璇ラ『鎵嬪垱寤烘枃浠?)
-        self.assertTrue(view["warnings"], "缂烘枃浠惰鐣欎竴鏉″憡璀︿緵椤甸潰灞曠ず")
+        self.assertFalse(self.models_path.exists(), "读配置不该顺手创建文件")
+        self.assertTrue(view["warnings"], "缺文件要留一条告警供页面展示")
 
     def test_builtin_default_catalog_is_providers_json_model(self):
         catalog = registry.default_model_views("deepseek")
@@ -141,13 +141,13 @@ class BuiltinAndFailSoftTests(RegistryTestCase):
         self.assertIsNone(catalog[0]["context_window"])
         self.assertIsNone(catalog[0]["max_output_tokens"])
         self.assertEqual(catalog[0]["input_types"], ["text"])
-        self.assertEqual(registry.default_model_views("acme"), [], "鑷畾涔夋彁渚涙柟娌℃湁鍑哄巶鐩綍")
+        self.assertEqual(registry.default_model_views("acme"), [], "自定义提供方没有出厂目录")
 
     def test_bad_json_fails_soft_and_never_overwrites(self):
         self.write_models(_BAD_JSON)
         view = registry.view()
         self.assertEqual([p["id"] for p in view["providers"]], ["longcat", "deepseek", "openai"])
-        self.assertTrue(any("璇诲彇澶辫触" in w for w in view["warnings"]))
+        self.assertTrue(any("读取失败" in w for w in view["warnings"]))
         self.assertEqual(self.models_path.read_text(encoding="utf-8"), _BAD_JSON)
 
     def test_empty_file_fails_soft_and_never_overwrites(self):
@@ -161,7 +161,7 @@ class BuiltinAndFailSoftTests(RegistryTestCase):
         payload = {
             "schema_version": 2,
             "active": {"provider": "acme", "model": "acme-x"},
-            "providers": {"acme": {"display_name": "绀轰緥", "base_url": "https://api.example.com/v1",
+            "providers": {"acme": {"display_name": "示例", "base_url": "https://api.example.com/v1",
                                    "protocol": "openai", "key_env": "", "enabled": True,
                                    "models": []}},
         }
@@ -172,15 +172,15 @@ class BuiltinAndFailSoftTests(RegistryTestCase):
         self.assertEqual(json.loads(self.models_path.read_text(encoding="utf-8")), payload)
 
     def test_one_broken_provider_is_ignored_but_the_rest_survive(self):
-        """鍗曟潯鍐欏潖涓嶈鎶婃暣浠介厤缃涪鎺夛細鐐瑰悕鍛婅 + 鍏朵綑鎻愪緵鏂圭収甯稿彲鐢ㄣ€?""
+        """单条写坏不该把整份配置丢掉：点名告警 + 其余提供方照常可用。"""
         payload = {
             "schema_version": 1,
             "active": {"provider": "good", "model": "good-x"},
             "providers": {
-                "good": {"display_name": "濂界殑", "base_url": "https://api.good.test/v1",
+                "good": {"display_name": "好的", "base_url": "https://api.good.test/v1",
                          "protocol": "openai", "key_env": "", "enabled": True,
                          "models": [{"id": "good-x", "input_types": ["text"]}]},
-                "broken": {"display_name": "鍧忕殑", "base_url": "ftp://no-host",
+                "broken": {"display_name": "坏的", "base_url": "ftp://no-host",
                            "protocol": "openai", "key_env": "", "enabled": True, "models": []},
             },
         }
@@ -204,7 +204,7 @@ class BuiltinAndFailSoftTests(RegistryTestCase):
 
 
 class ViewContractTests(RegistryTestCase):
-    """GET 杞借嵎鐨勫舰鐘讹紙瑙勬牸 搂3.1锛夛細鍓嶇涓庢帴鍙ｅ眰閮芥寜瀹冨彇瀛楁銆?""
+    """GET 载荷的形状（规格 §3.1）：前端与接口层都按它取字段。"""
 
     def test_view_exposes_frozen_contract(self):
         view = registry.view()
@@ -222,22 +222,22 @@ class ViewContractTests(RegistryTestCase):
         self.assertEqual([t["id"] for t in view["reasoning_tiers"]],
                          list(registry.REASONING_TIERS))
         self.assertEqual([t["id"] for t in view["input_types"]], list(registry.INPUT_TYPES))
-        self.assertNotIn("api_key", view["runtime"], "runtime 瀛愰泦涓嶅緱甯︽槑鏂囧瘑閽?)
+        self.assertNotIn("api_key", view["runtime"], "runtime 子集不得带明文密钥")
 
     def test_view_retry_policies_and_paths_shape(self):
-        """瑙勬牸 搂8.2锛氶噸璇曟。浣嶆竻鍗曚笌涓や唤閰嶇疆鏂囦欢鐨勭粷瀵硅矾寰勶紙绾瓧绗︿覆锛屼笉璇讳笉鍐欙級銆?""
+        """规格 §8.2：重试档位清单与两份配置文件的绝对路径（纯字符串，不读不写）。"""
         view = registry.view()
         self.assertEqual(registry.RETRY_POLICIES, ("default", "off", "aggressive"))
         self.assertEqual(view["retry_policies"], [
-            {"id": "default", "label": "榛樿锛堜粎涓存椂閿欒锛?},
-            {"id": "off", "label": "涓嶉噸璇?},
-            {"id": "aggressive", "label": "鏇寸Н鏋侊紙鏈€澶?3 娆★級"},
+            {"id": "default", "label": "默认（仅临时错误）"},
+            {"id": "off", "label": "不重试"},
+            {"id": "aggressive", "label": "更积极（最多 3 次）"},
         ])
         self.assertEqual(view["paths"], {"models": str(self.models_path),
                                          "secrets": str(self.secrets_path)})
         self.assertEqual(registry.registry_paths(), view["paths"])
         self.assertEqual(sorted(view["paths"]), ["models", "secrets"])
-        self.assertFalse(self.models_path.exists(), "registry_paths() 鍙嫾瀛楃涓诧紝涓嶈鍒涘缓鏂囦欢")
+        self.assertFalse(self.models_path.exists(), "registry_paths() 只拼字符串，不该创建文件")
         self.assertFalse(self.secrets_path.exists())
 
     def test_provider_view_fields_and_unknown_pid(self):
@@ -263,17 +263,17 @@ class ViewContractTests(RegistryTestCase):
 
 
 class SecretTests(RegistryTestCase):
-    """瀵嗛挜锛氬彧杩?model_secrets.json锛孏ET 瑙嗗浘鍙湁鎺╃爜銆?""
+    """密钥：只进 model_secrets.json，GET 视图只有掩码。"""
 
     def test_secret_round_trip_masks_and_never_leaks_plaintext(self):
         self.create_provider()
         registry.set_secret("acme", _SECRET)
         status = registry.key_status("acme")
-        self.assertEqual(status, {"set": True, "source": "stored", "masked": "sk-鈥a91"})
+        self.assertEqual(status, {"set": True, "source": "stored", "masked": "sk-…ra91"})
         self.assertTrue(self.secrets_path.exists())
         self.assertEqual(json.loads(self.secrets_path.read_text(encoding="utf-8"))["secrets"],
                          {"acme": _SECRET})
-        # 鏄庢枃涓嶅緱鍑虹幇鍦ㄤ换浣曡鍥炬垨 models.json 閲?
+        # 明文不得出现在任何视图或 models.json 里
         self.assertNotIn(_SECRET, json.dumps(registry.view(), ensure_ascii=False))
         self.assertNotIn(_SECRET, self.models_path.read_text(encoding="utf-8"))
 
@@ -283,13 +283,13 @@ class SecretTests(RegistryTestCase):
         with mock.patch.dict(os.environ, {"EXAMPLE_API_KEY": "env-key-1111"}):
             status = registry.key_status("acme")
         self.assertEqual(status["source"], "env")
-        self.assertEqual(status["masked"], "env鈥?111")
+        self.assertEqual(status["masked"], "env…1111")
         self.assertNotIn("stored", json.dumps(status))
 
     def test_short_key_uses_tail_only_mask(self):
         self.create_provider()
-        registry.set_secret("acme", "abc123")     # 涓嶈冻 8 瀛楃 鈫?"鈥?灏鹃儴"
-        self.assertEqual(registry.key_status("acme")["masked"], "鈥123")
+        registry.set_secret("acme", "abc123")     # 不足 8 字符 → "…+尾部"
+        self.assertEqual(registry.key_status("acme")["masked"], "…c123")
 
     def test_empty_key_clears_stored_secret(self):
         self.create_provider()
@@ -299,20 +299,20 @@ class SecretTests(RegistryTestCase):
         self.assertNotIn("acme", json.loads(self.secrets_path.read_text(encoding="utf-8"))["secrets"])
 
     def test_upsert_provider_empty_api_key_does_not_clear_existing_secret(self):
-        """鍙敼鏄剧ず鍚嶄笉璇ユ妸宸叉湁瀵嗛挜鎶规帀锛堟竻闄よ璧?PUT /secret 浼犵┖涓诧級銆?""
+        """只改显示名不该把已有密钥抹掉（清除请走 PUT /secret 传空串）。"""
         self.create_provider()
         registry.set_secret("acme", _SECRET)
-        self.create_provider(display_name="鏀瑰悕鍚?, api_key="")
+        self.create_provider(display_name="改名后", api_key="")
         self.assertEqual(registry.key_status("acme")["source"], "stored")
 
     def test_upsert_provider_with_api_key_writes_secret(self):
         provider = self.create_provider(api_key="inline-key-2222")
         self.assertTrue(provider["api_key_set"])
         self.assertEqual(provider["api_key_source"], "stored")
-        self.assertEqual(provider["api_key_masked"], "inl鈥?222")
+        self.assertEqual(provider["api_key_masked"], "inl…2222")
 
     def test_set_secret_unknown_provider_rejected(self):
-        self.assert_raises_field("鏈煡鎻愪緵鏂?, registry.set_secret, "nope", _SECRET)
+        self.assert_raises_field("未知提供方", registry.set_secret, "nope", _SECRET)
 
     def test_corrupt_secrets_file_fails_soft_without_key_in_warning(self):
         self.create_provider()
@@ -320,7 +320,7 @@ class SecretTests(RegistryTestCase):
         status = registry.key_status("acme")
         self.assertEqual(status["source"], "none")
         warns = registry.warnings()
-        self.assertTrue(any("瀵嗛挜鏂囦欢" in w for w in warns))
+        self.assertTrue(any("密钥文件" in w for w in warns))
         self.assertNotIn(_BAD_JSON, "".join(warns))
         self.assertEqual(self.secrets_path.read_text(encoding="utf-8"), _BAD_JSON)
 
@@ -329,18 +329,18 @@ class SecretTests(RegistryTestCase):
         registry.set_secret("acme", _SECRET)
         registry.upsert_model("acme", {"id": "acme-x"})
         leftovers = [p.name for p in self.dir.iterdir() if p.name.endswith(".tmp")]
-        self.assertEqual(leftovers, [], "鍘熷瓙鍐欎笉搴旂暀涓嬩复鏃舵枃浠?)
+        self.assertEqual(leftovers, [], "原子写不应留下临时文件")
 
     def test_key_status_of_unknown_provider_is_none_source(self):
         self.assertEqual(registry.key_status("nope"), {"set": False, "source": "none", "masked": ""})
 
 
 class ProviderValidationTests(RegistryTestCase):
-    """瑙勬牸 搂2.2 鐨勬彁渚涙柟鏍￠獙锛岄€愭潯瀵瑰簲鐢ㄤ緥銆?""
+    """规格 §2.2 的提供方校验，逐条对应用例。"""
 
     def test_provider_id_must_match_pattern(self):
         for bad in ("DeepSeek", "1abc", "ab-cd!", "a" * 33, ""):
-            self.assert_raises_field("鎻愪緵鏂?ID", registry.upsert_provider, bad,
+            self.assert_raises_field("提供方 ID", registry.upsert_provider, bad,
                                      {"base_url": "https://api.example.com/v1"})
 
     def test_provider_id_in_body_must_match_path(self):
@@ -356,7 +356,7 @@ class ProviderValidationTests(RegistryTestCase):
                                  {"base_url": "https://api.example.com/" + "a" * 600})
         self.assert_raises_field("provider.base_url", registry.upsert_provider, "acme",
                                  {"base_url": ""})
-        self.create_provider(base_url="http://127.0.0.1:11434/v1")   # 鍚堟硶锛氭湰鍦板湴鍧€
+        self.create_provider(base_url="http://127.0.0.1:11434/v1")   # 合法：本地地址
         self.assertEqual(registry.provider_view("acme")["base_url"], "http://127.0.0.1:11434/v1")
 
     def test_protocol_must_be_known(self):
@@ -368,7 +368,7 @@ class ProviderValidationTests(RegistryTestCase):
     def test_key_env_rules(self):
         self.assert_raises_field("provider.key_env", registry.upsert_provider, "acme",
                                  {"base_url": "https://api.example.com/v1", "key_env": "example_key"})
-        self.create_provider(key_env="")     # 鍏佽鐣欑┖锛堣〃绀轰笉璇荤幆澧冨彉閲忥級
+        self.create_provider(key_env="")     # 允许留空（表示不读环境变量）
         self.assertEqual(registry.provider_view("acme")["key_env"], "")
 
     def test_enabled_must_be_boolean(self):
@@ -378,42 +378,41 @@ class ProviderValidationTests(RegistryTestCase):
     def test_unknown_and_read_only_fields_are_rejected_by_name(self):
         self.assert_raises_field("provider.display_nam", registry.upsert_provider, "acme",
                                  {"base_url": "https://api.example.com/v1",
-                                  "display_nam": "鎷奸敊鐨勫瓧娈靛悕"})
-        # 2026-12-07 UX P2-12锛欸ET view 娲剧敓瀛楁锛坅pi_key_set 绛夛級鐜板湪**蹇界暐**
-        # 鑰屼笉鏄?400鈥斺€?璇诲嚭鍐嶄繚瀛?鏄缃潰鏉跨殑鑷劧鐢ㄦ硶锛涙嫾閿欏瓧娈典粛鐒舵嫆缁濄€?
+                                  "display_nam": "拼错的字段名"})
+        # 2026-12-07 UX P2-12: view 派生字段忽略（读出再保存不算错误），拼错字段仍拒绝。
         result = registry.upsert_provider("acme",
                                           {"base_url": "https://api.example.com/v1",
                                            "api_key_set": True})
         self.assertEqual(result["id"], "acme")
 
     def test_provider_limit_enforced(self):
-        # 鍐呯疆鐨勪笁瀹朵篃鍗犲悕棰濓細鍏堟寜"涓婇檺 - 宸叉湁鏁伴噺"琛ユ弧锛屽啀鍔犵 51 涓氨璇ヨ鎷?
+        # 内置的三家也占名额：先按"上限 - 已有数量"补满，再加第 51 个就该被拒
         remaining = registry.LIMITS["max_providers"] - len(registry.view()["providers"])
         for index in range(remaining):
             self.create_provider(f"p{index:02d}")
-        message = self.assert_raises_field("涓婇檺", registry.upsert_provider, "overflow",
+        message = self.assert_raises_field("上限", registry.upsert_provider, "overflow",
                                            {"base_url": "https://api.example.com/v1"})
         self.assertIn("50", message)
 
 
 class RetryPolicyTests(RegistryTestCase):
-    """鎻愪緵鏂圭骇 `retry` 瀛楁锛堣鏍?搂8.1锛夛細缂虹渷涓嶅彉銆佸線杩斻€侀潪娉曠偣鍚嶆嫆缁濄€?""
+    """提供方级 `retry` 字段（规格 §8.1）：缺省不变、往返、非法点名拒绝。"""
 
     def test_missing_field_defaults_to_default_policy(self):
-        """鏂板缓鐨勬彁渚涙柟锛堟病浼?retry锛夎惤鍦?default锛岀瓑浠蜂簬"娌跨敤 LLM_MAX_RETRIES"銆?""
+        """新建的提供方（没传 retry）落在 default，等价于"沿用 LLM_MAX_RETRIES"。"""
         provider = self.create_provider()
         self.assertEqual(provider["retry"], {"policy": "default"})
         state = json.loads(self.models_path.read_text(encoding="utf-8"))
-        self.assertEqual(state["schema_version"], 1, "鏂板瓧娈典笉璁?bump schema_version")
+        self.assertEqual(state["schema_version"], 1, "新字段不许 bump schema_version")
         self.assertEqual(state["providers"]["acme"]["retry"], {"policy": "default"})
 
     def test_old_file_without_retry_key_falls_back_to_default(self):
-        """鑰佹枃浠讹紙娌℃湁 retry 閿級蹇呴』钀藉埌 default锛氬惁鍒欏崌绾у悗閲嶈瘯琛屼负浼氬彉銆?""
+        """老文件（没有 retry 键）必须落到 default：否则升级后重试行为会变。"""
         self.write_models({
             "schema_version": 1,
             "active": {"provider": "legacy", "model": "legacy-x"},
             "providers": {"legacy": {
-                "display_name": "鑰侀厤缃?, "base_url": "https://api.legacy.test/v1",
+                "display_name": "老配置", "base_url": "https://api.legacy.test/v1",
                 "protocol": "openai", "key_env": "", "enabled": True,
                 "models": [{"id": "legacy-x"}],
             }},
@@ -421,8 +420,8 @@ class RetryPolicyTests(RegistryTestCase):
         view = registry.view()
         legacy = [p for p in view["providers"] if p["id"] == "legacy"][0]
         self.assertEqual(legacy["retry"], {"policy": "default"})
-        self.assertEqual(view["warnings"], [], "缂?retry 閿笉鏄棶棰橈紝涓嶈浜х敓鍛婅")
-        # 鍐呯疆鎻愪緵鏂癸紙鏃犳枃浠舵椂锛夊悓鏍疯惤鍦?default
+        self.assertEqual(view["warnings"], [], "缺 retry 键不是问题，不该产生告警")
+        # 内置提供方（无文件时）同样落在 default
         self.assertEqual(registry.provider_view("deepseek")["retry"], {"policy": "default"})
 
     def test_retry_round_trip_through_file(self):
@@ -450,16 +449,16 @@ class RetryPolicyTests(RegistryTestCase):
                                  {"base_url": "https://api.example.com/v1", "retry": "off"})
 
     def test_retry_max_retries_is_the_single_mapping(self):
-        self.assertIsNone(registry.retry_max_retries("default"), "default 娌跨敤 get_max_retries()")
+        self.assertIsNone(registry.retry_max_retries("default"), "default 沿用 get_max_retries()")
         self.assertEqual(registry.retry_max_retries("off"), 0)
         self.assertEqual(registry.retry_max_retries("aggressive"), 3)
-        # 鏈煡/缂虹渷涓€寰嬫寜 default锛坒ail-soft锛氫笉璁よ瘑鐨勭瓥鐣ュ悕涓嶈璁╄皟鐢ㄩ摼鐐革級
+        # 未知/缺省一律按 default（fail-soft：不认识的策略名不该让调用链炸）
         for odd in (None, "", "turbo", 3, True):
-            self.assertIsNone(registry.retry_max_retries(odd), f"{odd!r} 搴斿洖钀藉埌 default")
+            self.assertIsNone(registry.retry_max_retries(odd), f"{odd!r} 应回落到 default")
 
 
 class ModelValidationTests(RegistryTestCase):
-    """瑙勬牸 搂2.2 鐨勬ā鍨嬫牎楠屻€?""
+    """规格 §2.2 的模型校验。"""
 
     def setUp(self) -> None:
         super().setUp()
@@ -488,7 +487,7 @@ class ModelValidationTests(RegistryTestCase):
         self.assertIn("context_window", message)
         model = registry.upsert_model("acme", {"id": "m", "context_window": 8192,
                                                "max_output_tokens": 8192})["models"][0]
-        self.assertEqual(model["max_output_tokens"], 8192)   # 鐩哥瓑鏄厑璁哥殑
+        self.assertEqual(model["max_output_tokens"], 8192)   # 相等是允许的
         self.assert_raises_field("model.max_output_tokens", registry.upsert_model, "acme",
                                  {"id": "m2", "max_output_tokens": 1_000_001})
 
@@ -501,12 +500,12 @@ class ModelValidationTests(RegistryTestCase):
                                  {"id": "m", "input_types": "text"})
         model = registry.upsert_model("acme", {"id": "m",
                                                "input_types": ["text", "text", "image"]})["models"][0]
-        self.assertEqual(model["input_types"], ["text", "image"], "閲嶅鍕鹃€夎鍘婚噸")
+        self.assertEqual(model["input_types"], ["text", "image"], "重复勾选要去重")
 
     def test_reasoning_tiers_rules(self):
         self.assert_raises_field("reasoning.tiers[0].tier", registry.upsert_model, "acme",
                                  {"id": "m", "reasoning": {"tiers": [{"tier": "turbo"}]}})
-        self.assert_raises_field("tier 閲嶅", registry.upsert_model, "acme",
+        self.assert_raises_field("tier 重复", registry.upsert_model, "acme",
                                  {"id": "m", "reasoning": {"tiers": [{"tier": "low"},
                                                                      {"tier": "low"}]}})
         self.assert_raises_field("reasoning.active_tier", registry.upsert_model, "acme",
@@ -543,16 +542,16 @@ class ModelValidationTests(RegistryTestCase):
         self.assertIn("m", [m["id"] for m in registry.provider_view("acme")["models"]])
 
     def test_duplicate_model_id_in_payload_list_rejected(self):
-        self.assert_raises_field("閲嶅", registry.upsert_provider, "acme",
+        self.assert_raises_field("重复", registry.upsert_provider, "acme",
                                  {"base_url": "https://api.example.com/v1",
                                   "models": [{"id": "dup"}, {"id": "dup"}]})
 
     def test_upsert_model_unknown_provider_rejected(self):
-        self.assert_raises_field("鏈煡鎻愪緵鏂?, registry.upsert_model, "nope", {"id": "m"})
+        self.assert_raises_field("未知提供方", registry.upsert_model, "nope", {"id": "m"})
 
 
 class MutationTests(RegistryTestCase):
-    """鍐欑洏寰€杩斻€佸唴缃笉鍙垹銆佹仮澶嶉粯璁ゃ€佺洰褰曞彉鏇村悗鐨?active 鑷唇銆?""
+    """写盘往返、内置不可删、恢复默认、目录变更后的 active 自洽。"""
 
     def test_provider_and_model_round_trip_after_cache_reset(self):
         self.create_provider()
@@ -566,22 +565,22 @@ class MutationTests(RegistryTestCase):
         self.assertEqual(state["schema_version"], registry.SCHEMA_VERSION)
         self.assertEqual(state["active"], {"provider": "acme", "model": "acme-x"})
         provider = registry.provider_view("acme")
-        self.assertEqual(provider["display_name"], "绀轰緥缃戝叧")
+        self.assertEqual(provider["display_name"], "示例网关")
         self.assertEqual(provider["key_env"], "EXAMPLE_API_KEY")
         self.assertEqual(provider["models"][0]["context_window"], 65536)
         self.assertEqual(provider["models"][0]["input_types"], ["text", "image"])
         self.assertEqual(registry.active(), {"provider": "acme", "model": "acme-x"})
         self.assertEqual(registry.key_status("acme")["source"], "stored")
-        self.assertEqual(registry.warnings(), [], "淇濆瓨鎴愬姛鍚庝笉璇ョ户缁姤閰嶇疆鍛婅")
+        self.assertEqual(registry.warnings(), [], "保存成功后不该继续报配置告警")
 
     def test_builtin_provider_cannot_be_deleted(self):
-        self.assert_raises_field("涓嶈兘鍒犻櫎", registry.delete_provider, "deepseek")
+        self.assert_raises_field("不能删除", registry.delete_provider, "deepseek")
         self.assertIsNotNone(registry.provider_view("deepseek"))
 
     def test_builtin_provider_can_be_edited(self):
-        provider = registry.upsert_provider("deepseek", {"display_name": "DeepSeek 瀹樻柟",
+        provider = registry.upsert_provider("deepseek", {"display_name": "DeepSeek 官方",
                                                          "base_url": "https://api.deepseek.com/v1"})
-        self.assertEqual(provider["display_name"], "DeepSeek 瀹樻柟")
+        self.assertEqual(provider["display_name"], "DeepSeek 官方")
         self.assertTrue(provider["builtin"])
 
     def test_delete_unknown_provider_returns_false(self):
@@ -607,11 +606,11 @@ class MutationTests(RegistryTestCase):
         self.assertEqual([m["id"] for m in registry.provider_view("deepseek")["models"]],
                          ["deepseek-chat"])
         self.assertEqual(registry.restore_default_models("acme"), [],
-                         "鑷畾涔夋彁渚涙柟娌℃湁鍑哄巶鐩綍锛屾仮澶嶅嵆娓呯┖")
+                         "自定义提供方没有出厂目录，恢复即清空")
         self.assertEqual(registry.provider_view("acme")["models"], [])
 
     def test_restore_default_models_unknown_provider_rejected(self):
-        self.assert_raises_field("鏈煡鎻愪緵鏂?, registry.restore_default_models, "nope")
+        self.assert_raises_field("未知提供方", registry.restore_default_models, "nope")
 
     def test_delete_active_model_reconciles_active_model(self):
         self.create_provider()
@@ -626,7 +625,7 @@ class MutationTests(RegistryTestCase):
 
 
 class ReorderModelsTests(RegistryTestCase):
-    """`reorder_models()`锛歰rder 蹇呴』涓庣幇鏈夌洰褰曞畬鍏ㄧ浉绛夛紙瑙勬牸 搂8.2锛夈€?""
+    """`reorder_models()`：order 必须与现有目录完全相等（规格 §8.2）。"""
 
     def setUp(self) -> None:
         super().setUp()
@@ -640,26 +639,26 @@ class ReorderModelsTests(RegistryTestCase):
     def test_reorder_round_trip_persists_order(self):
         view = registry.reorder_models("acme", ["m-c", "m-a", "m-b"])
         self.assertEqual([m["id"] for m in view["models"]], ["m-c", "m-a", "m-b"])
-        self.assertEqual(view["id"], "acme", "杩斿洖鐨勬槸 provider view锛屼笉鏄８鐩綍")
+        self.assertEqual(view["id"], "acme", "返回的是 provider view，不是裸目录")
         self.assertIn("retry", view)
-        registry.reset_cache()          # 缁曡繃缂撳瓨锛岀‘璁ょ湡鐨勫啓杩涗簡鏂囦欢
+        registry.reset_cache()          # 绕过缓存，确认真的写进了文件
         self.assertEqual(self.catalog(), ["m-c", "m-a", "m-b"])
 
     def test_missing_id_is_rejected_by_name(self):
         message = self.assert_raises_field("m-b", registry.reorder_models, "acme",
                                            ["m-a", "m-c"])
-        self.assertIn("缂哄皯", message)
-        self.assertEqual(self.catalog(), ["m-a", "m-b", "m-c"], "鎷掔粷鏃朵笉寰楁敼鍔ㄧ洰褰?)
+        self.assertIn("缺少", message)
+        self.assertEqual(self.catalog(), ["m-a", "m-b", "m-c"], "拒绝时不得改动目录")
 
     def test_unknown_id_is_rejected_by_name(self):
         message = self.assert_raises_field("ghost", registry.reorder_models, "acme",
                                            ["m-a", "m-b", "m-c", "ghost"])
-        self.assertIn("澶氬嚭", message)
-        self.assertIn("涓嶄竴鑷?, message)
+        self.assertIn("多出", message)
+        self.assertIn("不一致", message)
         self.assertEqual(self.catalog(), ["m-a", "m-b", "m-c"])
 
     def test_duplicate_id_is_rejected_by_name(self):
-        message = self.assert_raises_field("閲嶅", registry.reorder_models, "acme",
+        message = self.assert_raises_field("重复", registry.reorder_models, "acme",
                                            ["m-a", "m-a", "m-b"])
         self.assertIn("m-a", message)
         self.assertEqual(self.catalog(), ["m-a", "m-b", "m-c"])
@@ -671,7 +670,7 @@ class ReorderModelsTests(RegistryTestCase):
         self.assertEqual(self.catalog(), ["m-a", "m-b", "m-c"])
 
     def test_unknown_provider_is_rejected_by_name(self):
-        self.assert_raises_field("鏈煡鎻愪緵鏂?, registry.reorder_models, "nope", [])
+        self.assert_raises_field("未知提供方", registry.reorder_models, "nope", [])
 
     def test_empty_catalog_accepts_empty_order(self):
         registry.delete_model("acme", "m-a")
@@ -682,7 +681,7 @@ class ReorderModelsTests(RegistryTestCase):
 
 
 class ActiveAndRuntimeTests(RegistryTestCase):
-    """褰撳墠閫夋嫨涓庤繍琛屾湡瑙ｆ瀽锛氱幆澧冨彉閲忎紭鍏堬紝妯″瀷鍙傛暟鍙栬嚜妯″瀷鐩綍銆?""
+    """当前选择与运行期解析：环境变量优先，模型参数取自模型目录。"""
 
     def setUp(self) -> None:
         super().setUp()
@@ -714,8 +713,8 @@ class ActiveAndRuntimeTests(RegistryTestCase):
         self.assertEqual(resolved["provider"], "deepseek")
         self.assertEqual(resolved["model"], "deepseek-reasoner")
         self.assertEqual(resolved["base_url"], "https://api.deepseek.com/v1")
-        self.assertIsNone(resolved["params"]["reasoning"], "鍐呯疆妯″瀷鏈０鏄庢暟缁?鈫?涓嶅甫鎺ㄧ悊鍙傛暟")
-        # 鐜鍙橀噺鍙奖鍝嶈繍琛屾湡瑙ｆ瀽锛屼笉璇ユ倓鎮勬敼鍐欐枃浠堕噷鐨勫綋鍓嶉€夋嫨
+        self.assertIsNone(resolved["params"]["reasoning"], "内置模型未声明数组 → 不带推理参数")
+        # 环境变量只影响运行期解析，不该悄悄改写文件里的当前选择
         self.assertEqual(registry.active(), {"provider": "acme", "model": "acme-x"})
 
     def test_runtime_env_overrides_base_url_and_key(self):
@@ -733,11 +732,11 @@ class ActiveAndRuntimeTests(RegistryTestCase):
         self.assertIsNone(registry.runtime_resolution()["params"]["reasoning"])
 
     def test_set_active_rejects_unknown_provider(self):
-        self.assert_raises_field("鏈煡鎻愪緵鏂?, registry.set_active, "nope")
+        self.assert_raises_field("未知提供方", registry.set_active, "nope")
 
     def test_set_active_rejects_non_openai_protocol(self):
         self.create_provider("anthropic-gw", protocol="anthropic")
-        message = self.assert_raises_field("杩愯鏈?, registry.set_active, "anthropic-gw")
+        message = self.assert_raises_field("运行期", registry.set_active, "anthropic-gw")
         self.assertIn("anthropic", message)
 
     def test_set_active_without_model_leaves_model_unset_then_resolves(self):
@@ -747,7 +746,7 @@ class ActiveAndRuntimeTests(RegistryTestCase):
 
 
 class DiscoverTests(RegistryTestCase):
-    """`available_models()`锛氬厛鎺堟潈鍚庡鍙戯紝澶辫触涓€寰?error 闈炵┖涓嶆姏銆?""
+    """`available_models()`：先授权后外发，失败一律 error 非空不抛。"""
 
     def test_unauthorized_provider_raises_and_sends_nothing(self):
         self.create_provider()
@@ -765,7 +764,7 @@ class DiscoverTests(RegistryTestCase):
         urlopen.assert_not_called()
         self.assertEqual(result["models"], [])
         self.assertEqual(result["count"], 0)
-        self.assertIn("瀵嗛挜", result["error"])
+        self.assertIn("密钥", result["error"])
 
     def test_discover_parses_catalog_and_sends_bearer_header(self):
         self.create_provider()
@@ -781,7 +780,7 @@ class DiscoverTests(RegistryTestCase):
                 "object": "list",
                 "data": [{"id": "acme-x", "owned_by": "acme"},
                          {"id": "acme-y", "owned_by": "acme"},
-                         {"id": "acme-x", "owned_by": "acme"}],   # 閲嶅 ID 鍙暀涓€鏉?
+                         {"id": "acme-x", "owned_by": "acme"}],   # 重复 ID 只留一条
             }).encode("utf-8"))
 
         with mock.patch("urllib.request.urlopen", fake_urlopen):
@@ -794,7 +793,7 @@ class DiscoverTests(RegistryTestCase):
                          [{"id": "acme-x", "owned_by": "acme"}, {"id": "acme-y", "owned_by": "acme"}])
         self.assertEqual(result["count"], 2)
         self.assertNotIn(_SECRET, json.dumps(result, ensure_ascii=False),
-                         "鍙戠幇缁撴灉閲屼笉寰楀嚭鐜板瘑閽?)
+                         "发现结果里不得出现密钥")
 
     def test_discover_reports_upstream_500_without_raising(self):
         self.create_provider()
@@ -839,7 +838,7 @@ class DiscoverTests(RegistryTestCase):
         self.assertEqual(result["count"], 0)
 
     def test_loopback_provider_needs_no_consent_and_no_key(self):
-        """鏈湴鏈嶅姟锛坥llama 涔嬬被锛夋棦涓嶈鎺堟潈涔熶笉瑕佸瘑閽ワ細娌跨敤 core/privacy 鐨勬湰鍦板彛寰勩€?""
+        """本地服务（ollama 之类）既不要授权也不要密钥：沿用 core/privacy 的本地口径。"""
         self.create_provider(base_url="http://127.0.0.1:11434/v1")
         captured: dict = {}
 
@@ -856,15 +855,15 @@ class DiscoverTests(RegistryTestCase):
         with mock.patch("urllib.request.urlopen") as urlopen:
             result = registry.available_models("nope")
         urlopen.assert_not_called()
-        self.assertIn("鏈煡鎻愪緵鏂?, result["error"])
+        self.assertIn("未知提供方", result["error"])
         self.assertEqual(result["count"], 0)
 
 
 class AdhocDiscoverTests(RegistryTestCase):
-    """`available_models_adhoc()`锛氭湭淇濆瓨鎻愪緵鏂逛篃鑳藉彇妯″瀷锛屼絾绾緥涓庡凡淇濆瓨閭ｆ潯瀹屽叏涓€鑷淬€?""
+    """`available_models_adhoc()`：未保存提供方也能取模型，但纪律与已保存那条完全一致。"""
 
     def test_unauthorized_provider_raises_and_sends_nothing(self):
-        """闅愮鍋忓ソ榛樿鍏?鈫?403 鐨勬垚鍥狅紱鏂█涓€涓瓧鑺傞兘娌″彂鍑哄幓銆?""
+        """隐私偏好默认关 → 403 的成因；断言一个字节都没发出去。"""
         with mock.patch("urllib.request.urlopen") as urlopen:
             with self.assertRaises(PrivacyAuthorizationError):
                 registry.available_models_adhoc("draft", "https://api.example.com/v1",
@@ -890,7 +889,7 @@ class AdhocDiscoverTests(RegistryTestCase):
         self.assertEqual(result["base_url"], "https://api.example.com/v1")
         self.assertEqual(result["models"], [])
         self.assertEqual(result["count"], 0)
-        self.assertIn("瀵嗛挜", result["error"])
+        self.assertIn("密钥", result["error"])
         self.assertIn("draft", result["error"])
 
     def test_parses_catalog_and_never_writes(self):
@@ -904,7 +903,7 @@ class AdhocDiscoverTests(RegistryTestCase):
             return _FakeResponse(json.dumps({
                 "object": "list",
                 "data": [{"id": "m-one", "owned_by": "acme"},
-                         {"id": "m-one", "owned_by": "acme"},   # 閲嶅 ID 鍙暀涓€鏉?
+                         {"id": "m-one", "owned_by": "acme"},   # 重复 ID 只留一条
                          {"id": "m-two"}],
             }).encode("utf-8"))
 
@@ -912,7 +911,7 @@ class AdhocDiscoverTests(RegistryTestCase):
             result = registry.available_models_adhoc("draft", "https://api.example.com/v1/",
                                                      api_key=_SECRET, timeout_s=5)
         self.assertEqual(captured["url"], "https://api.example.com/v1/models",
-                         "灏鹃儴鏂滄潬瑕佸綊涓€鍖栵紝鍚﹀垯鎷煎嚭 //models")
+                         "尾部斜杠要归一化，否则拼出 //models")
         self.assertEqual(captured["auth"], f"Bearer {_SECRET}")
         self.assertEqual(captured["timeout"], 5.0)
         self.assertEqual(result["error"], "")
@@ -921,9 +920,9 @@ class AdhocDiscoverTests(RegistryTestCase):
         self.assertEqual(result["count"], 2)
         self.assertNotIn(_SECRET, json.dumps(result, ensure_ascii=False))
         self.assertNotIn(_SECRET, json.dumps(registry.view(), ensure_ascii=False),
-                         "鑽夌瀵嗛挜鍙繘 Authorization 澶达紝涓嶈惤鐩樹篃涓嶈繘瑙嗗浘")
-        self.assertFalse(self.models_path.exists(), "鑾峰彇鍙敤妯″瀷涓嶅啓鐩?)
-        self.assertFalse(self.secrets_path.exists(), "鑽夌瀵嗛挜涓嶈惤鐩?)
+                         "草稿密钥只进 Authorization 头，不落盘也不进视图")
+        self.assertFalse(self.models_path.exists(), "获取可用模型不写盘")
+        self.assertFalse(self.secrets_path.exists(), "草稿密钥不落盘")
 
     def test_reports_upstream_failure_without_raising(self):
         self.authorize("draft")
@@ -943,7 +942,7 @@ class AdhocDiscoverTests(RegistryTestCase):
                         side_effect=registry.urllib.error.URLError("connection refused")):
             result = registry.available_models_adhoc("draft", "https://api.example.com/v1",
                                                      api_key=_SECRET)
-        self.assertIn("缃戠粶璇锋眰澶辫触", result["error"])
+        self.assertIn("网络请求失败", result["error"])
         self.assertEqual(result["count"], 0)
         with mock.patch("urllib.request.urlopen",
                         lambda request, timeout=None: _FakeResponse(b"<html>404</html>")):
@@ -975,8 +974,8 @@ class AdhocDiscoverTests(RegistryTestCase):
         self.assertEqual(result["error"], "")
 
     def test_authorization_key_is_the_caller_supplied_provider_name(self):
-        """鏈巿鏉冪殑鍚嶅瓧涓嶈鍊?宸蹭繚瀛樼殑鍒殑鎻愪緵鏂?鐨勬巿鏉冭繃鍏炽€?""
-        self.create_provider()                      # acme 宸蹭繚瀛?
+        """未授权的名字不许借"已保存的别的提供方"的授权过关。"""
+        self.create_provider()                      # acme 已保存
         self.authorize("acme")
         with mock.patch("urllib.request.urlopen") as urlopen:
             with self.assertRaises(PrivacyAuthorizationError):
