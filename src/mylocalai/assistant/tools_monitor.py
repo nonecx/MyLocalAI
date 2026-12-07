@@ -294,6 +294,7 @@ def run_subscription(store: Any, sub: Dict[str, Any], dossiers: Any,
     # run.summary，如实呈现"这一轮没限定住"，不谎报已限定。
     summary["scope_degraded"] = bool(payload.get("scope_degraded"))
     summary["quality"] = str(snapshot.get("quality") or "") if snapshot else ""
+    summary["results_note"] = _results_note(len(rows))
 
     new_count = len(summary["new_urls"])
     status = "ok" if not cancelled() else "partial"
@@ -313,6 +314,16 @@ def run_subscription(store: Any, sub: Dict[str, Any], dossiers: Any,
     return out
 
 
+def _results_note(results_count: int) -> str:
+    """0 结果的可诊断原因（UX 第一/二/三轮反复报告：run status=ok 但 0 条、
+    quality=missing，用户看不出"没抓到/被拦/关键词太窄"）。只解释事实，不猜真假。
+    """
+    if int(results_count or 0) > 0:
+        return ""
+    return ("本轮 0 结果：可能是检索源限流/不可用、关键词或域名范围过窄、"
+            "或该话题暂无新内容；可稍后重试或放宽关键词/域名范围后再看。")
+
+
 def _narrative(card: Dict[str, Any]) -> str:
     """一轮监测的一句话收尾（模板拼接，零 LLM）。"""
     parts = [f"「{card.get('topic') or ''}」本轮检到 {card.get('results_count', 0)} 条，"
@@ -321,4 +332,8 @@ def _narrative(card: Dict[str, Any]) -> str:
         parts.append(f"关注度 E={card['e_score']}")
     if card.get("new_urls"):
         parts.append("最新一条：" + str(card["new_urls"][0])[:80])
+    summary = card.get("summary") if isinstance(card.get("summary"), dict) else {}
+    note = str(summary.get("results_note") or "")
+    if note and not card.get("results_count"):
+        parts.append(note)
     return "；".join(parts) + "。只述检索结果，不判定真假。"
