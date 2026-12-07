@@ -124,6 +124,19 @@ class TestSubscriptionStore(MonitorTestBase):
                          ("ok", 3, 1))
         self.assertEqual(runs[0]["summary"]["new_urls"], ["https://a.com/1"])
 
+    def test_start_run_accepts_trigger_time(self):
+        """P2-10：started_at 用调用方传入的实际触发时刻；created_at 才是建行时刻。"""
+        sub_id = self.make_sub()
+        triggered = "2026-01-01T00:00:00+08:00"
+        run_id = self.store.start_run(sub_id, started_at=triggered)
+        row = self.store.runs(sub_id)[0]
+        self.assertEqual(row["id"], run_id)
+        self.assertEqual(row["started_at"], triggered)
+        self.assertNotEqual(row["created_at"], triggered)   # 建行时刻是真实 now
+        # 不传时退回 now（旧行为不变）
+        self.store.start_run(sub_id)
+        self.assertNotEqual(self.store.runs(sub_id)[0]["started_at"], "")
+
 
 # ---------------------------------------------------------------------------
 # B. 变化摘要（纯函数）
@@ -234,6 +247,127 @@ class TestRunSubscription(MonitorTestBase):
         self.assertIn("网络炸了", out["summary"]["reason"])
         row = self.store.get_subscription(sub_id)
         self.assertIsNotNone(row["last_run_at"])
+
+    def test_searchresult_objects_are_processed(self):
+        """真实 search_all 返回 SearchResult 对象：不再被整批丢弃（P1-8 根因回归）。"""
+        from mylocalai.retrieval.search import SearchResult
+        from mylocalai.assistant.tools_monitor import run_subscription
+        sub_id = self.make_sub()
+        objs = [SearchResult("360", 1, "官方通报", "https://gov.cn/a", "摘要",
+                             "2026-12-01", "官方权威"),
+                SearchResult("360", 2, "媒体转述", "https://news.example/b", "摘要2")]
+        with mock.patch("mylocalai.core.privacy.load_preferences",
+                        return_value=_prefs()), \
+             mock.patch("mylocalai.retrieval.search.search_all",
+                        return_value={"query": "q", "results": objs,
+                                      "engines": {"360": {"ok": True, "count": 2}},
+                                      "status": "ok"}):
+            out = run_subscription(self.store, self.store.get_subscription(sub_id),
+                                   self.dossiers)
+        self.assertEqual(out["status"], "ok")
+        self.assertEqual(out["results_count"], 2)
+        self.assertEqual(len(out["summary"]["urls"]), 2)
+        b = out["summary"]["batch"]
+        self.assertIsNotNone(b)
+        # P2-11：监测证据行 domain 由 URL 现算（SearchResult.to_dict 不带 domain）
+        dossier_id = self.store.get_subscription(sub_id)["dossier_id"]
+        domains = [e["domain"] for e in self.dossiers.store.evidence(int(dossier_id))]
+        self.assertEqual(domains, ["gov.cn", "news.example"])
+
+    def test_zero_results_quality_empty(self):
+        """0 结果且检索源正常返回：quality=empty + 中文说明（不是"没发现"）。"""
+        from mylocalai.assistant.tools_monitor import run_subscription, change_card
+        sub_id = self.make_sub()
+        payload = {"query": "q", "results": [], "status": "empty", "degraded_reason": "",
+                   "engines": {"fake": {"ok": True, "count": 0, "error": "",
+                                        "blocked": False, "reason": ""}}}
+        with mock.patch("mylocalai.core.privacy.load_preferences",
+                        return_value=_prefs()), \
+             mock.patch("mylocalai.retrieval.search.search_all", return_value=payload):
+            out = run_subscription(self.store, self.store.get_subscription(sub_id),
+                                   self.dossiers)
+        self.assertEqual(out["status"], "ok")            # 运行本身没失败
+        self.assertEqual(out["results_count"], 0)
+        self.assertEqual(out["summary"]["quality"], "empty")
+        self.assertIn("没有命中", out["summary"]["quality_reason"])
+        # 运行历史（/runs 数据源）保存同一口径，刷新后还能诊断
+        run = self.store.runs(sub_id)[0]
+        self.assertEqual(run["summary"]["quality"], "empty")
+        self.assertTrue(run["summary"]["quality_reason"])
+        # 变化卡（GET /api/subscriptions/{id} 的 card 段）带同样的原因
+        card = change_card(self.store.get_subscription(sub_id), run)
+        self.assertEqual(card["quality"], "empty")
+        self.assertIn("没有命中", card["quality_reason"])
+
+    def test_zero_results_quality_takes_search_status(self):
+        """no_sources / all_blocked 等按检索层真实状态给 quality，不笼统写"没抓到"。"""
+        from mylocalai.assistant.tools_monitor import run_subscription
+        cases = [
+            ("no_sources", "没有可用检索源（本次未装配任何后端）"),
+            ("all_blocked", "全部检索源被反爬拦截（fake），没有拿到任何结果——这不等于'没有相关发现'"),
+            ("all_failed", "所有检索源均失败：fake"),
+        ]
+        for index, (status, reason) in enumerate(cases):
+            sub_id = self.make_sub(topic=f"主题{index}")
+            payload = {"query": "q", "results": [], "status": status,
+                       "degraded_reason": reason,
+                       "engines": {"fake": {"ok": False, "count": 0,
+                                            "error": "x" if status == "all_failed" else "",
+                                            "blocked": status == "all_blocked",
+                                            "reason": reason}}}
+            with mock.patch("mylocalai.core.privacy.load_preferences",
+                            return_value=_prefs()), \
+                 mock.patch("mylocalai.retrieval.search.search_all",
+                            return_value=payload):
+                out = run_subscription(self.store,
+                                       self.store.get_subscription(sub_id),
+                                       self.dossiers)
+            self.assertEqual(out["summary"]["quality"], status, status)
+            self.assertEqual(out["summary"]["quality_reason"], reason, status)
+
+    def test_zero_results_without_search_status_is_honest(self):
+        """检索层没给细分状态：只说"确实 0 条 + 未提供细分原因"，不猜。"""
+        from mylocalai.assistant.tools_monitor import run_subscription
+        sub_id = self.make_sub()
+        with mock.patch("mylocalai.core.privacy.load_preferences",
+                        return_value=_prefs()), \
+             mock.patch("mylocalai.retrieval.search.search_all",
+                        return_value={"results": [], "engines": {}}):
+            out = run_subscription(self.store, self.store.get_subscription(sub_id),
+                                   self.dossiers)
+        self.assertEqual(out["summary"]["quality"], "empty")
+        self.assertIn("未提供细分原因", out["summary"]["quality_reason"])
+
+    def test_nonzero_results_quality_path_unchanged(self):
+        """非 0 结果：quality 仍取检索快照口径，不新增 quality_reason（旧行为不变）。"""
+        from mylocalai.assistant.tools_monitor import run_subscription
+        sub_id = self.make_sub()
+        with mock.patch("mylocalai.core.privacy.load_preferences",
+                        return_value=_prefs()), \
+             mock.patch("mylocalai.retrieval.search.search_all",
+                        return_value=_search_payload(["https://gov.cn/a"])):
+            out = run_subscription(self.store, self.store.get_subscription(sub_id),
+                                   self.dossiers)
+        self.assertEqual(out["results_count"], 1)
+        self.assertNotIn("quality_reason", out["summary"])
+        self.assertNotEqual(out["summary"]["quality"], "")   # 快照质量照旧
+
+    def test_started_at_uses_trigger_time(self):
+        """P2-10：run_subscription 传入的触发时刻落进 started_at，不是建行时刻。"""
+        from mylocalai.assistant.tools_monitor import run_subscription
+        sub_id = self.make_sub()
+        triggered = "2026-01-01T00:00:00+08:00"
+        payload = {"query": "q", "results": [], "status": "empty",
+                   "degraded_reason": "", "engines": {"fake": {"ok": True, "count": 0}}}
+        with mock.patch("mylocalai.core.privacy.load_preferences",
+                        return_value=_prefs()), \
+             mock.patch("mylocalai.retrieval.search.search_all", return_value=payload):
+            run_subscription(self.store, self.store.get_subscription(sub_id),
+                             self.dossiers, started_at=triggered)
+        run = self.store.runs(sub_id)[0]
+        self.assertEqual(run["started_at"], triggered)
+        self.assertNotEqual(run["created_at"], triggered)
+        self.assertTrue(run["finished_at"])
 
     def test_change_card_shape(self):
         """变化卡字段齐全（前端消费契约）。"""
@@ -386,6 +520,52 @@ class TestMonitorApi(unittest.TestCase):
              mock.patch("mylocalai.retrieval.search.search_all",
                         return_value=_search_payload(["https://gov.cn/x"])):
             self.assertEqual(monitor_api.scheduler_tick(), 0)
+
+    def test_scheduler_tick_passes_tick_start_as_started_at(self):
+        """P2-10：调度路径 started_at = 本轮 tick 开始时刻。"""
+        from mylocalai.web import monitor_api
+        sid = self.store.create_subscription("到期主题", [], [], 3600,
+                                             profile_id=self.store.active_profile_id())
+        self.store.update_subscription(sid, next_run_at="2000-01-01T00:00:00+08:00")
+        stamp = "2026-01-01T00:00:00+08:00"
+        seen = {}
+
+        def fake_execute(sub_id, sub, token, started_at=None):
+            seen["started_at"] = started_at
+            monitor_api._finish_run(int(sub_id), token)   # 释放占位，别污染后续用例
+
+        with mock.patch.object(monitor_api, "_execute_run", side_effect=fake_execute):
+            started = monitor_api.scheduler_tick(now=stamp)
+        self.assertEqual(started, 1)
+        self.assertEqual(seen["started_at"], stamp)
+
+    def test_run_now_passes_request_time_as_started_at(self):
+        """P2-10：run-now 的 started_at = 请求到达时刻（不是订阅创建时刻）。"""
+        from datetime import datetime
+        from mylocalai.web import monitor_api
+        created = self.client.post("/api/subscriptions", json={
+            "topic": "某地自来水", "frequency_s": 1800}).json()["subscription"]
+        sid = created["id"]
+        self.assertNotEqual(created["created_at"], "")   # 订阅已创建（参照点）
+        seen = {}
+        done = threading.Event()
+
+        def fake_worker(sub_id, sub, token=None, started_at=None):
+            seen["started_at"] = started_at
+            seen["token"] = token
+            done.set()
+
+        with mock.patch.object(monitor_api, "_run_worker", side_effect=fake_worker):
+            resp = self.client.post(f"/api/subscriptions/{sid}/run-now")
+        self.assertEqual(resp.status_code, 202)
+        self.assertTrue(done.wait(2.0))
+        started_at = seen.get("started_at")
+        self.assertTrue(started_at)
+        delta = abs((datetime.now().astimezone()
+                     - datetime.fromisoformat(started_at)).total_seconds())
+        self.assertLess(delta, 30)      # 是刚才这次触发，不是创建时间/旧时刻
+        # 占位在 fake worker 里没释放：手动清掉，避免污染其他用例
+        monitor_api._finish_run(sid, seen.get("token"))
 
 
 if __name__ == "__main__":

@@ -158,8 +158,37 @@ def _evidence_overlap_top(rows: List[Dict[str, Any]],
     return pairs[:_TOP_N]
 
 
+def _degraded_list(rows: List[Dict[str, Any]],
+                   degraded_by_position: Optional[Dict[int, List[str]]] = None
+                   ) -> List[str]:
+    """降级 / 异常清单（去重，按条目顺序）。
+
+    两路来源，都是"如实转述、不补造原因"：
+      1. 条目自身 status=error/blocked 时的 error（既有口径逐位不变）；
+      2. degraded_by_position（可选）——编排层从该条核查结果收集的降级信号
+         （degraded_components / agent_error / 落库未归档等），形如
+         {position: [原因文案]}；每条统一加"第N条："前缀。
+    两个来源都为空时返回 []。同一文案只保留一次（dict.fromkeys 稳定去重）。
+    """
+    out: List[str] = []
+    for it in rows:
+        if str(it.get("status") or "") in ("error", "blocked"):
+            error = str(it.get("error") or "").strip()
+            if error:
+                out.append(f"第{_int_id(it.get('position')) + 1}条：{error}")
+    extra = degraded_by_position if isinstance(degraded_by_position, dict) else {}
+    for it in rows:
+        position = _int_id(it.get("position"))
+        for reason in extra.get(position) or []:
+            text = str(reason or "").strip()
+            if text:
+                out.append(f"第{position + 1}条：{text}")
+    return list(dict.fromkeys(out))
+
+
 def summarize(items: List[Dict[str, Any]],
-              evidence_by_dossier: Optional[Dict[int, List[Any]]] = None
+              evidence_by_dossier: Optional[Dict[int, List[Any]]] = None,
+              degraded_by_position: Optional[Dict[int, List[str]]] = None
               ) -> Dict[str, Any]:
     """批次条目 → 汇总 dict（零 LLM、永不抛）。
 
@@ -168,6 +197,10 @@ def summarize(items: List[Dict[str, Any]],
     evidence_by_dossier（可选）是 {dossier_id: [证据行 dict]}——规格 §5 三要素
     （stance_matrix / evidence_overlap_top / sources_top）的原料，由调用方经
     BatchStore 只读取；不给就三项空结构，绝不编造。
+    degraded_by_position（可选）是 {position: [原因]}——该条**分析成功但降级**
+    （结论已出，但组件缺失 / agent_error / 落库未归档等）的如实信号，由编排层
+    收集后并入 summary["degraded"]（P1-6：分析 run degraded=true 必须能在批次
+    汇总卡上看见）。不给时 degraded 口径与旧版逐位一致。
     """
     rows = [it for it in (items or []) if isinstance(it, dict)]
     by_status: Dict[str, int] = {}
@@ -211,10 +244,7 @@ def summarize(items: List[Dict[str, Any]],
             "labels": labels,
         })
 
-    degraded = [f"第{int(it.get('position', 0)) + 1}条：{str(it.get('error') or '')}"
-                for it in rows
-                if str(it.get("status") or "") in ("error", "blocked")
-                and str(it.get("error") or "").strip()]
+    degraded = _degraded_list(rows, degraded_by_position)
     # 规格 §5 三要素（零 LLM 纯函数；证据原料缺省时三项如实为空结构）
     stance = _stance_matrix(rows, evidence_by_dossier)
     overlap = _evidence_overlap_top(rows, evidence_by_dossier)

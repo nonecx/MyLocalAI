@@ -64,17 +64,36 @@ def change_summary(prev_urls: Optional[List[str]], new_urls: Optional[List[str]]
 
 
 def _entry_rows(results: List[Any]) -> List[Dict[str, Any]]:
-    """检索结果 → 证据行（与 evidence 收集同一字段口径）。"""
+    """检索结果 → 证据行（与 evidence 收集同一字段口径）。
+
+    兼容两种形状：search_all 返回的 SearchResult 对象（有 to_dict）与测试桩的
+    dict。此前只收 dict，真实检索结果因此被整批丢掉——监测面板长期
+    "results_count=0 / quality=missing" 的根因之一（P1-8）。
+    """
     rows: List[Dict[str, Any]] = []
     for r in results or []:
+        if hasattr(r, "to_dict"):
+            try:
+                r = r.to_dict()
+            except Exception:  # noqa: BLE001  转换失败按坏结果跳过，不挡整轮
+                continue
         if not isinstance(r, dict):
             continue
         url = str(r.get("url") or "").strip()
         if not url:
             continue
+        # P2-11：检索结果常常不带 domain（SearchResult.to_dict 无该键），按 URL
+        # 现算，与全库 domain 归一化同口径；取不到主机就空串，不猜。
+        domain = str(r.get("domain") or "").strip()
+        if not domain:
+            try:
+                from mylocalai.retrieval.sources import normalize_host
+                domain = normalize_host(url)
+            except Exception:  # noqa: BLE001  归一化不可用按空口径降级
+                domain = ""
         rows.append({
             "url": url,
-            "domain": str(r.get("domain") or ""),
+            "domain": domain,
             "domain_tier": str(r.get("domain_tier") or ""),
             "source_kind": str(r.get("source_kind") or ""),
             "stance": str(r.get("stance") or ""),
@@ -107,6 +126,33 @@ def _query_of(sub: Dict[str, Any]) -> str:
     topic = str(sub.get("topic") or "").strip()
     keywords = [str(k).strip() for k in (sub.get("keywords") or []) if str(k).strip()]
     return " ".join([topic] + keywords[:MAX_QUERY_KEYWORDS]).strip()
+
+
+#: 0 结果时 quality 的固定口径（取自检索层 status 的真实取值，不另造原因）。
+#: 值同时是 summary["quality"] 的取值：empty/no_sources/all_blocked/all_failed；
+#: 授权闸与检索异常路径用 blocked / error。
+_QUALITY_TEXT = {
+    "empty": "检索源正常返回，但没有命中结果（不等于没有相关发现）",
+    "no_sources": "没有可用检索源（未配置结构化源，或网页解析源全部失败）",
+    "all_blocked": "全部检索源被反爬拦截，本轮没拿到结果（不等于没有相关发现）",
+    "all_failed": "检索源全部失败（网络/解析错误），本轮没拿到结果",
+    "blocked": "外部检索未授权，本轮零外发",
+    "error": "检索过程出错，本轮没拿到结果",
+}
+
+
+def zero_result_quality(payload: Dict[str, Any]) -> tuple:
+    """0 条结果 → (quality, 中文原因)，两者都来自本轮真实状态（P1-8）。
+
+    优先用检索层返回的 status 与 degraded_reason；检索层没给细分状态
+    （旧装配/测试桩）时只能说"确实 0 条"，
+    如实标注"未提供细分原因"，不猜"被拦/源不可用"。
+    """
+    status = str((payload or {}).get("status") or "").strip()
+    reason = str((payload or {}).get("degraded_reason") or "").strip()
+    if status in _QUALITY_TEXT:
+        return status, reason or _QUALITY_TEXT[status]
+    return "empty", reason or "检索返回 0 条结果（检索层未提供细分原因）"
 
 
 def _advance(store: Any, sub_id: int, sub: Dict[str, Any], status: str) -> None:
@@ -148,6 +194,10 @@ def change_card(sub: Dict[str, Any], run: Dict[str, Any]) -> Dict[str, Any]:
         "e_score": summary.get("e_score"),
         "prev_e_score": summary.get("prev_e_score"),
         "e_delta": summary.get("e_delta"),
+        # P1-8：0 结果时的可诊断口径（quality 是封闭枚举，quality_reason 是中文
+        # 原因）；非 0 轮次里 quality 是检索快照质量，quality_reason 通常为空。
+        "quality": str(summary.get("quality") or ""),
+        "quality_reason": str(summary.get("quality_reason") or ""),
         "as_of": str(run.get("finished_at") or ""),
         "error": str(run.get("error") or ""),
     }
@@ -156,14 +206,18 @@ def change_card(sub: Dict[str, Any], run: Dict[str, Any]) -> Dict[str, Any]:
 def run_subscription(store: Any, sub: Dict[str, Any], dossiers: Any,
                      events: Any = None,
                      cancel_check: Optional[Callable[[], bool]] = None,
-                     run_id: Optional[int] = None) -> Dict[str, Any]:
+                     run_id: Optional[int] = None,
+                     started_at: Optional[str] = None) -> Dict[str, Any]:
     """跑一轮监测：授权闸 → 检索 → 落库 → 变化摘要 → 运行记录。永不抛。
 
     run_id（可选）：调用方预建的 subscription_runs 行 id——run-now 需要响应体
     立即带 run_id，先建行再交给本函数执行；缺省自建一行（调度线程路径）。
+    started_at（可选，P2-10）：本轮**实际触发时刻**（run-now 请求到达 / 调度
+    tick 开始）的 ISO 时间串，写进 subscription_runs.started_at；缺省取建行
+    时刻（直接调用路径与旧行为一致）。
     """
     if run_id is None:
-        run_id = store.start_run(int(sub["id"]))
+        run_id = store.start_run(int(sub["id"]), started_at=started_at)
     else:
         run_id = int(run_id)
     try:
@@ -199,16 +253,20 @@ def run_subscription(store: Any, sub: Dict[str, Any], dossiers: Any,
         store.update_subscription(int(sub["id"]), last_status="blocked",
                                   paused_reason=reason, enabled=0)
         out["status"] = "blocked"
-        out["summary"] = {"reason": reason}
+        out["summary"] = {"reason": reason, "quality": "blocked",
+                          "quality_reason": reason}
         emit("error", code="blocked", recoverable=True, message=reason)
         return out
 
     query = _query_of(sub)
     if not query:
-        store.finish_run(run_id, "error", error="订阅主题为空")
+        reason = "订阅主题为空"
+        store.finish_run(run_id, "error", error=reason)
         store.update_subscription(int(sub["id"]), last_status="error",
-                                  paused_reason="订阅主题为空")
+                                  paused_reason=reason)
         out["status"] = "error"
+        out["summary"] = {"reason": reason, "quality": "error",
+                          "quality_reason": reason}
         return out
 
     # ② 检索（site: 变体由检索层构造；失败按 error 收尾但推进 next_run_at）
@@ -221,15 +279,21 @@ def run_subscription(store: Any, sub: Dict[str, Any], dossiers: Any,
         store.finish_run(run_id, "error", error=error)
         _advance(store, int(sub["id"]), sub, "error")
         out["status"] = "error"
-        out["summary"] = {"reason": error}
+        out["summary"] = {"reason": error, "quality": "error",
+                          "quality_reason": error}
         return out
-    results = [r for r in (payload.get("results") or []) if isinstance(r, dict)]
+    # 真实 search_all 的 results 是 SearchResult 对象（带 to_dict），测试桩给 dict；
+    # 两种都收，别把真实检索结果整批过滤掉（P1-8 的 0 结果根因之一）。
+    results = [r for r in (payload.get("results") or [])
+               if isinstance(r, dict) or hasattr(r, "to_dict")]
     if payload.get("blocked"):
         reason = "检索层未授权（external_processing_not_authorized）"
         store.finish_run(run_id, "blocked", error=reason)
         store.update_subscription(int(sub["id"]), last_status="blocked",
                                   paused_reason=reason, enabled=0)
         out["status"] = "blocked"
+        out["summary"] = {"reason": reason, "quality": "blocked",
+                          "quality_reason": reason}
         return out
 
     # ③ 落库：监测档案 + 证据批次 + 关注度快照（best-effort）
@@ -294,7 +358,14 @@ def run_subscription(store: Any, sub: Dict[str, Any], dossiers: Any,
     # run.summary，如实呈现"这一轮没限定住"，不谎报已限定。
     summary["scope_degraded"] = bool(payload.get("scope_degraded"))
     summary["quality"] = str(snapshot.get("quality") or "") if snapshot else ""
-    summary["results_note"] = _results_note(len(rows))
+    # P1-8（fix-b 分支）与 UX R3-10（主线）合并：0 结果时用检索层真实状态给出
+    # quality/quality_reason（empty/no_sources/all_blocked/all_failed），同时保留
+    # results_note 供既有叙述展示；非 0 路径口径不变。
+    if not rows:
+        summary["quality"], summary["quality_reason"] = zero_result_quality(payload)
+        summary["results_note"] = str(summary["quality_reason"] or _results_note(0))
+    else:
+        summary["results_note"] = ""
 
     new_count = len(summary["new_urls"])
     status = "ok" if not cancelled() else "partial"

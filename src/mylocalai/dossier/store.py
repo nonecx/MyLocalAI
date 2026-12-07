@@ -492,6 +492,22 @@ def _now() -> str:
     return datetime.now().astimezone().isoformat(timespec="seconds")
 
 
+def _domain_of_url(url: str) -> str:
+    """证据行 domain 归一：与 retrieval.sources.normalize_host 同口径（小写、去 www.）。
+
+    落库兜底（P2-11）：调用方没给 domain 时由 URL 现算，旧入口不必逐个改；
+    空 URL/坏 URL 解析不出主机时如实返回空串（不猜、不填占位）。
+    """
+    url = str(url or "").strip()
+    if not url:
+        return ""
+    try:
+        from mylocalai.retrieval.sources import normalize_host
+        return normalize_host(url)
+    except Exception:  # noqa: BLE001  归一化不可用就按"没给"处理，不挡落库
+        return ""
+
+
 def _expiry(days: Optional[int], *, from_time: Optional[str] = None) -> Optional[str]:
     if days is None:
         return None
@@ -1147,8 +1163,12 @@ class DossierStore:
             snippet = str(entry.get("snippet", "")) if save_external_cache else ""
             expiry = (_expiry(cache_retention_days, from_time=fetched_at)
                       if save_external_cache and cache_retention_days is not None else None)
-            rows.append((dossier_id, int(batch), str(entry.get("url", "")),
-                         str(entry.get("domain", "")), str(entry.get("domain_tier", "")),
+            url = str(entry.get("url", ""))
+            # P2-11：domain 缺省时由 URL 现算（与 normalize_host 同口径）；已给
+            # domain 的调用方原样保留，空 URL/坏 URL 安全留空。
+            domain = str(entry.get("domain", "")).strip() or _domain_of_url(url)
+            rows.append((dossier_id, int(batch), url,
+                         domain, str(entry.get("domain_tier", "")),
                          str(entry.get("source_kind", "")), str(entry.get("stance", "")),
                          str(entry.get("title", "")), snippet, fetched_at, expiry))
         with self._lock, self._conn:
