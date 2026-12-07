@@ -431,7 +431,10 @@ def run_batch(batch_id: int, *, store: Any, dossiers: Any, services: Dict[str, A
                            not_run_count=counts["not_run"],
                            summary=summary)
     batch = store.get_batch(int(batch_id)) or batch
-    card = batch_summary.summary_card(batch, items, summary=summary)
+    # 汇总卡 as_of：用批次收尾时间（updated_at），原来恒为空串（UX R3-06）。
+    card = batch_summary.summary_card(
+        batch, items, summary=summary,
+        as_of=str(batch.get("updated_at") or ""))
     out["items"] = items
     out["summary"] = summary
     emit("card", **card)

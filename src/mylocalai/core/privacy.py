@@ -119,12 +119,14 @@ def default_path() -> Path:
 
 
 def _validated(raw: Any) -> Dict[str, Any]:
+    # 错误文案一律中文（2026-12-07 UX P2：隐私 PUT 曾直接回英文 400，与全站中文
+    # detail 口径不一致）。语义不变，仍 fail-closed。
     if not isinstance(raw, dict) or raw.get("schema_version") != 1:
-        raise ValueError("unsupported privacy preference schema")
+        raise ValueError("隐私偏好 schema 不受支持：需要 schema_version=1 的对象。")
     enabled = raw.get("save_enabled")
     retention = raw.get("retention_days")
     if not isinstance(enabled, dict) or not isinstance(retention, dict):
-        raise ValueError("save_enabled and retention_days must be objects")
+        raise ValueError("save_enabled 与 retention_days 必须是对象（类别 → 值）。")
     normalized = {
         "schema_version": 1,
         "save_enabled": {},
@@ -134,24 +136,26 @@ def _validated(raw: Any) -> Dict[str, Any]:
     }
     for category in DATA_CATEGORIES:
         if not isinstance(enabled.get(category), bool):
-            raise ValueError(f"save_enabled.{category} must be boolean")
+            raise ValueError(f"save_enabled.{category} 必须是布尔值（true/false）。")
         days = retention.get(category)
         if isinstance(days, bool) or not isinstance(days, int) or days < 1:
-            raise ValueError(f"retention_days.{category} must be a positive integer")
+            raise ValueError(f"retention_days.{category} 必须是正整数（保留天数 ≥ 1）。")
         max_days = 7 if category == "external_cache" else 3650
         if days > max_days:
-            raise ValueError(f"retention_days.{category} exceeds {max_days}")
+            raise ValueError(f"retention_days.{category} 超过上限：最多 {max_days} 天。")
         normalized["save_enabled"][category] = enabled[category]
         normalized["retention_days"][category] = days
     if not isinstance(normalized["external_processing_enabled"], bool):
-        raise ValueError("external_processing_enabled must be boolean")
+        raise ValueError("external_processing_enabled 必须是布尔值（true/false）。")
     providers = normalized["external_processing_providers"]
     if not isinstance(providers, list) or any(not isinstance(p, str) or not p.strip() for p in providers):
-        raise ValueError("external_processing_providers must be a list of provider IDs")
+        raise ValueError("external_processing_providers 必须是提供方 ID 的字符串列表。")
     if len(providers) != len(set(providers)):
-        raise ValueError("external_processing_providers must be unique")
+        raise ValueError("external_processing_providers 不能有重复的提供方 ID。")
     if not normalized["external_processing_enabled"] and providers:
-        raise ValueError("providers cannot be authorized while external processing is disabled")
+        raise ValueError(
+            "外部处理总开关关闭时不能保留授权提供方：请先打开「允许外部处理」，"
+            "或把外部处理提供方列表清空（开关与列表必须一致）。")
     normalized["external_processing_providers"] = list(providers)
     return normalized
 

@@ -398,12 +398,26 @@ def judge_stances_llm(claim: str, entries: List[Dict[str, Any]]) -> Tuple[Option
 # 证据本主流程
 # ---------------------------------------------------------------------------
 
+def _entry_domain(url: Any) -> str:
+    """证据条目的来源域名（UX 三轮报告：domain 字段恒为空，前端展示来源会空白）。
+
+    与 classify_domain 同一 `normalize_host` 口径（小写、去 www.）；空/坏 URL 如实
+    返回空串，不猜域名。
+    """
+    try:
+        return normalize_host(str(url or "")) or ""
+    except Exception:  # noqa: BLE001  坏 URL 不影响取证
+        return ""
+
+
 def _entry_from_result(r: Dict[str, Any], query: str) -> Dict[str, Any]:
+    url = str(r.get("url") or "")
     return {
         "query": query, "engine": r.get("engine"), "title": r.get("title", ""),
-        "url": r.get("url", ""), "snippet": r.get("snippet", ""),
+        "url": url, "snippet": r.get("snippet", ""),
         "date": r.get("date"), "domain_tier": r.get("domain_tier", TIER_UNKNOWN),
-        "source_kind": source_kind(r.get("url", "")),
+        "domain": _entry_domain(url),
+        "source_kind": source_kind(url),
         "full_text": r.get("full_text"), "stance": "", "stance_source": "",
     }
 

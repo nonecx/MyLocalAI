@@ -1975,6 +1975,14 @@ class AssistantLoop:
             # 不再发卡片/叙述（断开后也送不到前端）；run 记 cancelled（已建档则带上
             # dossier_id，结论已在档案库不丢）。
             if self._cancelled(cancel_check):
+                # 取消回合也要把工具段已发生的真实用量记进本回合分段账
+                # （UX R3-03/N8：会话 turn_costs 只记到 route，工具 3req/1925tok
+                # 只留在 tool_runs，成本面板对不上）。complete 保持如实标注。
+                turn_cost.record_delta("tool", tool_delta,
+                                       fallback_requests=int(
+                                           (out.get("cost") or {}).get("requests", 0) or 0),
+                                       fallback_tokens=int(
+                                           (out.get("cost") or {}).get("tokens", 0) or 0))
                 sessions.finish_run(run_id, status="cancelled", degraded=True,
                                     duration_s=round(duration, 3),
                                     requests=int((tool_delta or {}).get("requests", 0)),

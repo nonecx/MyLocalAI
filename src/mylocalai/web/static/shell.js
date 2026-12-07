@@ -65,6 +65,18 @@
         chip.title = "分析将以降级模式运行：证据发现不可用";
         return;
       }
+      /* P0-1（2026-12-07 UX）：配置齐了不等于上游能用。后端 llm.reachable=false 时
+         说明最近一次真实调用失败（503/504/连接失败/模型不支持）或 /models 探测连不上；
+         此时绝不能继续显示绿色"服务运行中"。琥珀警示 + 原因 + 可操作指引（换模型/
+         查网关），沿用 .status-chip.warn 样式，不新增 CSS 约定。 */
+      if (llm && llm.reachable === false) {
+        const why = llm.reachable_detail ? String(llm.reachable_detail) : "上游模型不可达";
+        chip.textContent = "● 服务运行中 · 上游模型不可达";
+        chip.className = "status-chip warn";
+        chip.title = "上游不可达：" + why
+          + "。当前消息很可能失败；请到「设置 → 模型管理」换一个可用模型，或检查网络/网关后重试（该检查只做零付费可达性探测）。";
+        return;
+      }
       chip.textContent = "● 服务运行中" + (llm && llm.usable && llm.provider ? " · " + llm.provider : "");
       chip.className = "status-chip ok";
       chip.removeAttribute("title");

@@ -490,7 +490,10 @@ scripts\ci.cmd
 .venv/Scripts/python.exe tests/rumor_agent_e2e.py --out .tmp/verify/out
 ```
 
-离线套件共 3030 个用例（unittest discover 全量，2026-12-07 成本跨线程归集回归修复后实测
+离线套件共 3052 个用例（unittest discover 全量，2026-12-07 第三轮用户体验修复后实测
+（+22 例：`tests/test_ux_round2_health_fix.py` 健康可达性、`test_ux_round2_small_fixes.py`
+隐私中文 400 与模型配置 GET→PUT 回环、`test_ux_round2_data_fixes.py` 批次 as_of/监测 0 结果解释/
+证据 domain、`test_ux_round2_cancel_cost_fix.py` 取消回合工具成本）；2026-12-07 成本跨线程归集回归修复后实测
 （+9 例，`tests/test_cost_attribution_fix.py`）；2026-12-06「网页端与外发功能修复」批次后实测，
 本次新增约 240 例：隐私持久化与清理（`tests/test_privacy_persistence_fix.py` + `test_privacy_freshness_fix.py`）、
 外发授权与逐跳 SSRF（`tests/test_outbound_guard_fix.py`）、身份/角色 fail-closed 与 action 通道
