@@ -82,9 +82,18 @@ def _entry_rows(results: List[Any]) -> List[Dict[str, Any]]:
         url = str(r.get("url") or "").strip()
         if not url:
             continue
+        # P2-11：检索结果常常不带 domain（SearchResult.to_dict 无该键），按 URL
+        # 现算，与全库 domain 归一化同口径；取不到主机就空串，不猜。
+        domain = str(r.get("domain") or "").strip()
+        if not domain:
+            try:
+                from mylocalai.retrieval.sources import normalize_host
+                domain = normalize_host(url)
+            except Exception:  # noqa: BLE001  归一化不可用按空口径降级
+                domain = ""
         rows.append({
             "url": url,
-            "domain": str(r.get("domain") or ""),
+            "domain": domain,
             "domain_tier": str(r.get("domain_tier") or ""),
             "source_kind": str(r.get("source_kind") or ""),
             "stance": str(r.get("stance") or ""),

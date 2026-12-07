@@ -148,6 +148,20 @@ class TestJsonRoundtrip(unittest.TestCase):
         self.assertEqual(rows[0]["fetched_at"], "2026-10-30T22:00:00+08:00")
         self.assertEqual(self.store.evidence(did, batch=2), [])
 
+    def test_evidence_domain_filled_from_url(self):
+        """P2-11：落库时 domain 缺省由 URL 现算；已给的原样保留；坏 URL 留空。"""
+        did = self.store.create_dossier("t", "x")
+        self.store.add_evidence(did, 1, [
+            {"url": "https://www.gov.cn/a", "title": "t"},
+            {"url": "", "title": "无链接"},
+            {"url": "https://news.example.com/b", "domain": "explicit.example",
+             "title": "t2"},
+            {"url": "not a url", "title": "坏链接"},
+        ])
+        rows = self.store.evidence(did)
+        self.assertEqual([r["domain"] for r in rows],
+                         ["gov.cn", "", "explicit.example", ""])
+
     def test_snapshot_and_opinions_and_deepread(self):
         did = self.store.create_dossier("t", "x")
         self.store.add_snapshot(did, 10.0, 100.0, 10.0, 55.1, profile="spec",

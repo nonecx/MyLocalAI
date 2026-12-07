@@ -269,6 +269,10 @@ class TestRunSubscription(MonitorTestBase):
         self.assertEqual(len(out["summary"]["urls"]), 2)
         b = out["summary"]["batch"]
         self.assertIsNotNone(b)
+        # P2-11：监测证据行 domain 由 URL 现算（SearchResult.to_dict 不带 domain）
+        dossier_id = self.store.get_subscription(sub_id)["dossier_id"]
+        domains = [e["domain"] for e in self.dossiers.store.evidence(int(dossier_id))]
+        self.assertEqual(domains, ["gov.cn", "news.example"])
 
     def test_zero_results_quality_empty(self):
         """0 结果且检索源正常返回：quality=empty + 中文说明（不是"没发现"）。"""

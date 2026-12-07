@@ -630,6 +630,25 @@ class TestEvidence(unittest.TestCase):
         self.assertEqual(book["error"], "搜索无结果")
         self.assertEqual(book["entries"], [])
 
+    def test_entry_domain_computed_from_url(self):
+        """P2-11：证据条目 domain 由 URL 现算（normalize_host 口径），不依赖上游给。"""
+        e = E._entry_from_result({"url": "https://www.gov.cn/a", "title": "t"}, "q")
+        self.assertEqual(e["domain"], "gov.cn")
+        # 上游已给 domain 时原样保留（归一化口径不变）
+        e2 = E._entry_from_result({"url": "https://a.com/x", "domain": "keep.example"},
+                                  "q")
+        self.assertEqual(e2["domain"], "keep.example")
+        # 无 URL / 坏 URL 安全降级空串，不猜、不填占位
+        self.assertEqual(E._entry_from_result({}, "q")["domain"], "")
+        self.assertEqual(E._entry_from_result({"url": "not a url"}, "q")["domain"], "")
+        # 端到端：检索结果（不带 domain）→ 证据本条目带正确域名
+        fn = self._search({"": [self._result("https://www.xinhuanet.com/a.htm",
+                                             "官方辟谣：隔夜茶致癌不实", "权威回应",
+                                             SRC.TIER_OFFICIAL)]})
+        book = E.collect_evidence("喝隔夜茶会致癌", claims=self._claims(),
+                                  search_fn=fn, llm_judge=False)
+        self.assertEqual(book["entries"][0]["domain"], "xinhuanet.com")
+
     def test_collect_evidence_accepts_searchresult_objects(self):
         # 回归：search_all 的 results 是 SearchResult 对象，曾经 .get() 崩溃导致证据组件整体降级
         sr = S.SearchResult("360", 1, "辟谣：隔夜茶致癌说法不实", "https://www.gov.cn/a",

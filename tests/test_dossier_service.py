@@ -99,6 +99,20 @@ class TestRecordAnalysis(DossierServiceTestBase):
         with self.assertRaises(AssertionError):
             self.svc.start_dossier("x", input_kind="audio")
 
+    def test_record_analysis_fills_evidence_domain_from_url(self):
+        """P2-11：核查链路把证据写进档案时，domain 由 URL 现算（旧库不追改）。"""
+        did = self.svc.start_dossier("自来水谣言", "听说自来水被下毒了")
+        entries = [
+            {"url": "https://www.gov.cn/x/a", "domain_tier": "官方权威",
+             "source_kind": "官方", "stance": "反驳", "title": "辟谣",
+             "snippet": "不实", "fetched_at": "2026-12-07T10:00:00+08:00"},
+            {"url": "", "title": "无链接"},
+        ]
+        self.svc.record_analysis(did, agent_result(entries=entries))
+        rows = self.store.evidence(did)
+        self.assertEqual(rows[0]["domain"], "gov.cn")
+        self.assertEqual(rows[1]["domain"], "")
+
     def test_first_record_writes_conclusion_evidence_and_run(self):
         """首次 record_analysis：conclusions v1、证据 batch=1、analysis_runs ok；
         卡片口径（confidence/充分度/复审条件）与证据分布一致，raw_verdict 原样留存。"""

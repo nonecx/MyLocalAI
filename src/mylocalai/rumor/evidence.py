@@ -399,11 +399,19 @@ def judge_stances_llm(claim: str, entries: List[Dict[str, Any]]) -> Tuple[Option
 # ---------------------------------------------------------------------------
 
 def _entry_from_result(r: Dict[str, Any], query: str) -> Dict[str, Any]:
+    """一条检索结果 → 证据本条目。
+
+    domain（P2-11）：检索结果本身不带 domain 字段时按 URL 现算（与全库 domain
+    归一化同口径 retrieval.sources.normalize_host：小写、去 www.）。取不到主机
+    （空 URL/坏 URL）如实为空串，不猜、不填占位。结果已带 domain 时原样保留。
+    """
+    url = str(r.get("url") or "")
+    domain = str(r.get("domain") or "").strip() or normalize_host(url)
     return {
         "query": query, "engine": r.get("engine"), "title": r.get("title", ""),
-        "url": r.get("url", ""), "snippet": r.get("snippet", ""),
+        "url": url, "snippet": r.get("snippet", ""), "domain": domain,
         "date": r.get("date"), "domain_tier": r.get("domain_tier", TIER_UNKNOWN),
-        "source_kind": source_kind(r.get("url", "")),
+        "source_kind": source_kind(url),
         "full_text": r.get("full_text"), "stance": "", "stance_source": "",
     }
 
