@@ -72,6 +72,26 @@ def _evidence_view(r: Dict[str, Any]) -> Dict[str, Any]:
     return view
 
 
+def _attach_analysis_usage(state: AnalysisState) -> None:
+    """工具入口把"本次分析"的用量账挂到当前线程（N10 计量归集，2026-12-07）。
+
+    LangGraph 的 ToolNode 会把同一轮的工具调用放进它自己的线程池执行
+    （`get_executor_for_config` → ContextThreadPoolExecutor）——那里只继承
+    contextvars，**看不到发起回合的 threading.local 累积器**，于是 claims/emotion/
+    evidence 等组件的 llm_client 调用全部丢账（真实体验：批次 cost={0,0}、
+    聊天工具段只算到 1 次）。`AnalysisState.usage_totals` 由 RumorAgent.analyze()
+    写入（=发起回合的累积器），工具入口 attach 后，工具线程里的调用就记回发起回合。
+
+    attach(None) 为 no-op：没设置 usage_totals 的调用方行为与改动前逐位一致。
+    计量是增益面，这里任何异常都不能挡住工具本身。
+    """
+    try:
+        from mylocalai.llm import llm_client
+        llm_client.attach_usage_totals(getattr(state, "usage_totals", None))
+    except Exception:  # noqa: BLE001
+        return
+
+
 def build_tools(state: AnalysisState) -> List[BaseTool]:
     """为一次分析构建工具列表（每次分析独立一套，线程安全）。"""
 
@@ -80,6 +100,7 @@ def build_tools(state: AnalysisState) -> List[BaseTool]:
         """离线扫描文本中的谣言话术特征：来源模糊（听说/网传）、诱导传播（速转）、恐吓性断言、
         阴谋叙事、绝对化措辞、制造紧迫感，以及可信度线索（引用来源/官方渠道/具体数据）。
         不耗费网络请求，速度很快。"""
+        _attach_analysis_usage(state)
         r = state.ensure("markers")
         return _dump({
             "risk_hits": {k: v["hits"] for k, v in r.get("risk_hits", {}).items()},
@@ -91,18 +112,21 @@ def build_tools(state: AnalysisState) -> List[BaseTool]:
     @tool("analyze_emotion")
     def analyze_emotion() -> str:
         """分析文本的情感倾向与情绪化强度（0-10，与情感正负无关，越高越激烈煽动）以及情绪关键词。"""
+        _attach_analysis_usage(state)
         r = state.ensure("emotion")
         return _dump({k: r.get(k) for k in ("emotion_tendency", "emotion_score", "keywords", "error") if k in r})
 
     @tool("analyze_aggression")
     def analyze_aggression() -> str:
         """分析文本的攻击性：攻击对象（个人/群体/事件/无）、攻击等级（高/中/低）、攻击类型。"""
+        _attach_analysis_usage(state)
         r = state.ensure("aggression")
         return _dump({k: r.get(k) for k in ("attack_target", "aggression_level", "attack_type", "error") if k in r})
 
     @tool("analyze_logic")
     def analyze_logic() -> str:
         """分析文本的论证结构：论据、结论、论据对结论的逻辑关联性（强/中/弱）、逻辑谬误类型。"""
+        _attach_analysis_usage(state)
         r = state.ensure("logic")
         return _dump({k: r.get(k) for k in ("argument", "conclusion", "logic_relevance", "logic_fallacy", "error") if k in r})
 
@@ -110,6 +134,7 @@ def build_tools(state: AnalysisState) -> List[BaseTool]:
     def extract_claims() -> str:
         """提取文本中可被核实的事实性声明，并判断每条声明是否给出可追溯来源、是否能被核实。
         没有事实性声明（纯观点/情绪/辱骂）的文本不构成谣言，这一步是谣言判定的前提。"""
+        _attach_analysis_usage(state)
         r = state.ensure("claims")
         return _dump({k: r.get(k) for k in ("has_factual_claim", "claims", "unsourced_unverifiable", "error") if k in r})
 
@@ -118,6 +143,7 @@ def build_tools(state: AnalysisState) -> List[BaseTool]:
         """联网搜索与文本主张相关的事件，整理成证据本：每条证据的来源等级、立场
         （反驳/支持/无关）以及整体证据倾向（如"已有可靠来源反驳"）。
         需要联网，耗时数秒到数十秒；文本无可核实声明时会跳过并说明原因。"""
+        _attach_analysis_usage(state)
         r = state.ensure("evidence")
         return _dump(_evidence_view(r))
 
@@ -130,6 +156,7 @@ def build_tools(state: AnalysisState) -> List[BaseTool]:
         # 取消后不再发真实 HTTP 抓取：这条路径绕过了 state.ensure()（那是给组件用的），
         # 所以必须自己检查，否则 Agent 超时返回后残留的 read_source 仍会真的去抓网页
         # （2026-10-22 检验报告发现 6：实测 cancel 后仍抓取 1 次）。
+        _attach_analysis_usage(state)
         if state.cancelled:
             return _dump({"error": getattr(state, "cancel_reason", "分析已取消") or "分析已取消"})
         state.ensure("evidence")            # 浏览会话的种子来自证据本
@@ -148,6 +175,7 @@ def build_tools(state: AnalysisState) -> List[BaseTool]:
         置信度 + 风险信号 + 核实建议）。若已有可靠来源辟谣，风险分会相应上调。
         结论由确定性规则计算得出，是最终权威结果，撰写解释时必须以它为准。
         若其它分析尚未完成，本工具会自动补算。"""
+        _attach_analysis_usage(state)
         v = compute_verdict(state)
         return _dump({k: v[k] for k in (
             "label", "risk_score", "confidence", "speech_tier", "has_factual_claim",
