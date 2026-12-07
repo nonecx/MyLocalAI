@@ -490,7 +490,8 @@ scripts\ci.cmd
 .venv/Scripts/python.exe tests/rumor_agent_e2e.py --out .tmp/verify/out
 ```
 
-离线套件共 3021 个用例（unittest discover 全量，2026-12-06「网页端与外发功能修复」批次后实测，
+离线套件共 3028 个用例（unittest discover 全量，2026-12-07 成本跨线程归集回归修复后实测
+（+7 例，`tests/test_cost_attribution_fix.py`）；2026-12-06「网页端与外发功能修复」批次后实测，
 本次新增约 240 例：隐私持久化与清理（`tests/test_privacy_persistence_fix.py` + `test_privacy_freshness_fix.py`）、
 外发授权与逐跳 SSRF（`tests/test_outbound_guard_fix.py`）、身份/角色 fail-closed 与 action 通道
 （`tests/test_web_scope_action_fix.py`）、前端 SSE 与工作区隔离（`tests/test_frontend_sse_fix.py`）、
@@ -974,6 +975,12 @@ M4 起 `requests/tokens` 是**真实上游用量**，不再是粗口径估算（
   表（schema v14，同 session+turn 幂等 upsert）；每轮 `done.cost` 徽章仍是实时的。
   批次分析按**条目**写入 `analysis_runs`（requests/tokens），批次 summary 的成本与条目之和
   对拍（`cost_source="items"`）。并发两回合的计量不再用进程全局快照相减，互不串账。
+- **跨线程归集（2026-12-07 回归修复）**：RumorAgent 的 Agent 主线程/组件补算线程与 classic judge
+  的三路并行组件都在**子线程**里调 llm_client，线程本地账收不到这些调用（真实体验复现：批次
+  汇总 `cost={0,0}`、聊天核查只算到叙述那一次）。现在父线程把 `current_usage_totals()` 交给
+  子线程 `attach_usage_totals()`，子线程的调用直接记回**发起回合**的累积器——批次逐条成本与
+  工具段成本恢复真实值，并发回合之间仍各记各账（不串账）。守护测试：
+  `tests.test_cost_attribution_fix`。
 - **可见处**：每轮 done.cost 徽章；左栏会话列表的会话累计成本（`/api/sessions` 每项附
   `cost`）；`/api/sessions/{sid}/messages` 与 `/api/dossiers/{id}` 附 `cost` 汇总。
   会话 cost 结构 = `{requests, tokens, complete, turns[], legacy, legacy_tool_runs}`：

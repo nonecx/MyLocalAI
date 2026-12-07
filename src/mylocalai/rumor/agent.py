@@ -22,7 +22,7 @@ import threading
 import time
 from typing import Any, Callable, Dict, List, Optional
 
-from mylocalai.llm import llm_cache
+from mylocalai.llm import llm_cache, llm_client
 from mylocalai.util.text_safety import sanitize_text
 
 from .state import COMPONENTS, AnalysisState
@@ -165,11 +165,15 @@ class RumorAgent:
         return out["messages"]
 
     @staticmethod
-    def _fill_missing(state: AnalysisState) -> None:
+    def _fill_missing(state: AnalysisState,
+                      usage_totals: Optional[Dict[str, int]] = None) -> None:
         """并行补算尚未完成的组件；每个补算线程都是 daemon，并继承主线程的时限预算。
 
         用 daemon=True 的理由与超时线程一致：这些线程会发起联网/LLM 调用，若为非 daemon，
         短命 CLI 进程必须等它们全部结束才能退出（原实现实测 0.31s 返回却要 2.46s 才退出）。
+
+        usage_totals（N10 计量归集）：发起方线程的用量累积器；子线程 attach 后其
+        llm_client 调用记到发起回合账上，避免"组件在子线程跑 → 成本恒 0"。
         """
         missing = [n for n in COMPONENTS if state.peek(n) is None]
         if not missing:
@@ -177,6 +181,7 @@ class RumorAgent:
         inherited_at = llm_cache.deadline_at()
 
         def run_one(name: str) -> None:
+            llm_client.attach_usage_totals(usage_totals)
             with llm_cache.deadline_scope_at(inherited_at):
                 state.ensure(name)
 
@@ -206,7 +211,8 @@ class RumorAgent:
 
     # ------------------------------------------------------------------ #
     def _run_with_deadline(self, state: AnalysisState,
-                           cancel_check: Optional[Callable[[], bool]] = None):
+                           cancel_check: Optional[Callable[[], bool]] = None,
+                           usage_totals: Optional[Dict[str, int]] = None):
         """在后台线程里跑 Agent，主线程最多等 deadline_s 秒。
 
         超时时：
@@ -219,6 +225,8 @@ class RumorAgent:
         命中即 state.cancel() 并提前收尾，返回 (None, "cancelled", 原因)——与超时
         同一形态，由 analyze() 沿超时路径用已完成组件出降级结论。不传时仍是单次
         done.wait(deadline_s)，行为逐位不变。
+        usage_totals（N10 计量归集）：发起线程的用量累积器；worker 线程 attach 后，
+        Agent 工具链里的 llm_client 调用记回发起回合，而不是丢在线程本地账上。
         返回 (trace, mode, error)。
         """
         box: Dict[str, Any] = {}
@@ -227,6 +235,7 @@ class RumorAgent:
         inherited_at = llm_cache.deadline_at()
 
         def worker() -> None:
+            llm_client.attach_usage_totals(usage_totals)
             with llm_cache.deadline_scope_at(inherited_at):
                 try:
                     box["trace"] = self._trace(self._run_agent(state))
@@ -291,17 +300,22 @@ class RumorAgent:
         # 整个分析（含 Agent 调度与补算）共用一个总预算：下游每次 LLM 调用都遵守它，
         # 上游挂掉时不会一轮轮等满超时（原实现单次 /api/analyze 最差 515.8s）。
         with llm_cache.deadline_scope(self.deadline_s):
+            # N10：本线程的用量累积器就是"这次分析"的账。Agent 主线程与组件补算线程
+            # 都是子线程，会 attach 到它上面，保证一次分析里所有 llm_client 调用都
+            # 记回发起回合（否则子线程的调用丢账，批次/工具段成本会显示 0）。
+            usage_totals = llm_client.current_usage_totals()
             if self.llm is None:
                 mode, agent_error = "pipeline", "大模型不可用（未配置密钥或未安装 langchain-openai）"
             else:
-                result, mode, agent_error = self._run_with_deadline(state, cancel_check)
+                result, mode, agent_error = self._run_with_deadline(
+                    state, cancel_check, usage_totals)
                 if result is not None:
                     trace = result
 
             if mode not in ("timeout", "cancelled"):
                 # 超时/取消：不再补算（state 已 cancel，ensure 也拒绝开新组件）——
                 # 只用已完成的组件出降级结论。
-                self._fill_missing(state)
+                self._fill_missing(state, usage_totals)
             verdict = compute_verdict(state, allow_compute=False)
 
         explanation, source = _template_explanation(verdict), "template"
