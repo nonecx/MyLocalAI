@@ -16,7 +16,7 @@
 边界（与全项目文化一致）：
   - 任何失败都抛**带中文说明的 ValueError/PermissionError**，由 web 层映射
     400/409，绝不静默；
-  - 删除保护：最后一个档案、当前激活的档案、仍有会话/档案/订阅的档案一律拒删
+  - 删除保护：最后一个档案、当前激活的档案、仍有会话/档案/订阅/批次的档案一律拒删
     （删除不是本产品的常规操作，见"删除档案永远不是助手工具"同一取向）；
   - 读路径永不抛：list/get 失败由调用方按"空列表/None"降级。
 """
@@ -31,7 +31,7 @@ from typing import Any, Dict, List, Optional
 from mylocalai.dossier.store import _now, connect, default_db_path, migrate
 
 __all__ = ["ROLES", "ROLE_LABELS", "DEFAULT_ROLE", "ProfileError", "ProfileStore",
-           "active_profile_id"]
+           "active_profile_id", "resolve_active_profile_id"]
 
 #: 角色封闭枚举（store.py v6 迁移的 CHECK 约束与此一致，改必须两处同步）。
 ROLES = ("layperson", "analyst", "monitor", "full")
@@ -78,6 +78,31 @@ def active_profile_id(conn: sqlite3.Connection) -> int:
     return int(oldest["id"]) if oldest is not None else 0
 
 
+def resolve_active_profile_id(store: Any) -> Optional[int]:
+    """严格解析 store 对应库的激活档案（web 层 fail-closed 用，计划 0.7 / 契约 §6）。
+
+    store 自带的 ``active_profile_id()`` 是 fail-soft（库异常返回 0），无法区分
+    "库坏了" 与 "库里确实没有激活档案"；web 层必须区分：前者 503（绝不退化成
+    全库读取），后者照旧返回 None（不过滤）。因此这里用 store 自己的连接
+    （同库——测试注入的临时库也一致）调用**不吞异常**的 ``active_profile_id()``；
+    读失败向上抛，由 web 层转 503。
+
+    只接受带连接（``_conn``）的本地 store；没有连接的测试替身退回它自己的
+    读法（异常照样向上抛），不把"读不到"当成"没有激活档案"。
+    """
+    conn = getattr(store, "_conn", None)
+    if conn is None:
+        pid = int(store.active_profile_id() or 0)
+        return pid if pid > 0 else None
+    lock = getattr(store, "_lock", None)
+    if lock is not None:
+        with lock:
+            pid = int(active_profile_id(conn) or 0)
+    else:
+        pid = int(active_profile_id(conn) or 0)
+    return pid if pid > 0 else None
+
+
 class ProfileStore:
     """Profile 工作区 CRUD + 激活态（与档案/会话域同库，v6）。
 
@@ -116,7 +141,7 @@ class ProfileStore:
                     "id": pid,
                     "key": str(r["key"] or ""),
                     "display_name": str(r["display_name"] or ""),
-                    "role": str(r["role"] or DEFAULT_ROLE),
+                    "role": str(r["role"] or ""),
                     "role_label": ROLE_LABELS.get(str(r["role"] or ""), str(r["role"] or "")),
                     "role_description": ROLE_DESCRIPTIONS.get(str(r["role"] or ""), ""),
                     "created_at": str(r["created_at"] or ""),
@@ -136,7 +161,7 @@ class ProfileStore:
             return None
         return {"id": int(row["id"]), "key": str(row["key"] or ""),
                 "display_name": str(row["display_name"] or ""),
-                "role": str(row["role"] or DEFAULT_ROLE),
+                "role": str(row["role"] or ""),
                 "role_label": ROLE_LABELS.get(str(row["role"] or ""), ""),
                 "created_at": str(row["created_at"] or ""),
                 "updated_at": str(row["updated_at"] or "")}
@@ -229,7 +254,12 @@ class ProfileStore:
         return row
 
     def delete_profile(self, profile_id: int) -> None:
-        """删除空档案；拒删：不存在 / 是最后一个 / 是激活态 / 仍有数据（409 语义）。"""
+        """删除空档案；拒删：不存在 / 是最后一个 / 是激活态 / 仍有数据（409 语义）。
+
+        BUG-13/25 + N7（计划 0.6）：除会话/档案外，关联的**领域监测订阅**与
+        **材料批次**（含已保存的材料原文）同样阻止删除——不自动级联删历史，
+        避免批次原文变成不可见孤儿。旧库缺表/缺列时按"查不到"降级（不 500）。
+        """
         row = self.get_profile(int(profile_id))
         if row is None:
             raise ProfileError(f"档案不存在: {profile_id}")
@@ -241,15 +271,47 @@ class ProfileStore:
             if active_profile_id(self._conn) == int(profile_id):
                 raise ProfileError("不能删除当前激活的档案，请先切换到别的档案")
             for table, label in (("sessions", "会话"), ("dossiers", "档案")):
-                n = self._conn.execute(
-                    f"SELECT COUNT(*) AS n FROM {table} WHERE profile_id = ?",
-                    (int(profile_id),)).fetchone()["n"]
+                n = self._count(self._conn,
+                                f"SELECT COUNT(*) AS n FROM {table} WHERE profile_id = ?",
+                                (int(profile_id),))
                 if int(n) > 0:
                     raise ProfileError(
                         f"该档案还有 {int(n)} 条{label}数据，为保护历史记录不支持删除；"
                         "可以改用改名或改角色")
+            # 关联订阅（BUG-13/25）：先处理订阅再删档案，不级联删运行历史。
+            subs = self._count(self._conn,
+                               "SELECT COUNT(*) AS n FROM subscriptions WHERE profile_id = ?",
+                               (int(profile_id),))
+            if subs > 0:
+                raise ProfileError(
+                    f"该档案还有 {subs} 条领域监测订阅，为保护历史记录不支持删除；"
+                    "请先在领域监测面板删除这些订阅，或改用别的档案")
+            # 关联批次（N7）：批次可能含明文材料原文（batch_items.raw_text），
+            # 删除档案会让它成为其他工作区不可见的孤儿，因此同样拒绝。
+            batches = self._count(self._conn,
+                                  "SELECT COUNT(*) AS n FROM batches WHERE profile_id = ?",
+                                  (int(profile_id),))
+            if batches > 0:
+                raw = self._count(
+                    self._conn,
+                    "SELECT COUNT(*) AS n FROM batch_items WHERE raw_text != ''"
+                    " AND batch_id IN (SELECT id FROM batches WHERE profile_id = ?)",
+                    (int(profile_id),))
+                suffix = f"（其中 {raw} 条已保存材料原文）" if raw > 0 else ""
+                raise ProfileError(
+                    f"该档案还有 {batches} 个材料批次{suffix}，为保护历史记录不支持删除；"
+                    "请先在材料分析面板删除这些批次，或改用别的档案")
             with self._conn:
                 self._conn.execute("DELETE FROM profiles WHERE id = ?", (int(profile_id),))
+
+    @staticmethod
+    def _count(conn: sqlite3.Connection, sql: str, args: tuple) -> int:
+        """关联数据计数：旧库缺表/缺列 → 0（按"查不到"降级，不把删除接口打成 500）。"""
+        try:
+            row = conn.execute(sql, args).fetchone()
+            return int(row["n"] or 0) if row is not None else 0
+        except sqlite3.Error:
+            return 0
 
     # ---- 归属查询（跨工作区防护用） ----
 
@@ -268,8 +330,31 @@ class ProfileStore:
         return int(row["profile_id"]) if row and row["profile_id"] is not None else None
 
     def role_of(self, profile_id: Optional[int]) -> str:
-        """档案角色；档案不存在/为 None → DEFAULT_ROLE（不裁剪）。"""
+        """档案角色；None/档案不存在 → ""（未知），不再默认 full。
+
+        DEFAULT_ROLE 只用于**新建** profile 的默认角色（计划 0.7 / 契约 §6）；
+        展示降级用本方法，受限操作的 fail-closed 校验用 require_role_of()。
+        """
         if profile_id is None:
-            return DEFAULT_ROLE
+            return ""
         row = self.get_profile(int(profile_id))
-        return str((row or {}).get("role") or DEFAULT_ROLE)
+        return str((row or {}).get("role") or "")
+
+    def require_role_of(self, profile_id: Optional[int]) -> str:
+        """严格取角色（受限操作的 fail-closed 用）：解析失败/未知一律抛 ValueError。
+
+        与 role_of 的软读法不同，这里必须区分"读失败"与"没有角色"——两者都**不放行**
+        （计划 0.7 / 契约 §2、§6）。已知角色返回其角色名。
+        """
+        if profile_id is None:
+            raise ValueError("当前没有激活档案工作区，无法确定角色，已拒绝本次受限操作")
+        try:
+            row = self.get_profile(int(profile_id))
+        except Exception as exc:  # noqa: BLE001  读失败 → 受限操作拒绝
+            raise ValueError(f"档案角色读取失败：{type(exc).__name__}: {exc}") from exc
+        role = str((row or {}).get("role") or "")
+        if role not in ROLES:
+            raise ValueError(
+                f"档案角色未知（profile_id={profile_id}，role={role or '空'}），"
+                "已拒绝本次受限操作；请在档案设置中重新选择角色")
+        return role

@@ -619,7 +619,7 @@ class TestScanReports(unittest.TestCase):
             conn.close()
 
     def test_v11_database_upgrades_and_is_idempotent(self):
-        """v11 老库升级补 v12/v13；存量条目深查状态留空表示历史未知。"""
+        """v11 老库升级补 v12/v13/v14；存量条目深查状态留空表示历史未知。"""
         conn = connect(self.db)
         try:
             # schema_migrations 由 migrate() 引导创建，不在迁移脚本里——手工补上。
@@ -646,8 +646,11 @@ class TestScanReports(unittest.TestCase):
                 conn.execute(
                     "INSERT INTO feed_entries (query_id, title, url, created_at)"
                     " VALUES (?, 'legacy title', 'https://legacy.invalid/1', 't')", (qid,))
-            # 升级：补 scan_reports v12 与 deep fields v13。
-            self.assertEqual(migrate(conn), 2)
+            # 升级：补 scan_reports v12、deep fields v13、轮次成本/批次到期 v14。
+            # （v14 属 2026-12-06 网页端与外发修复批次：turn_costs 表 +
+            #  batch_items.raw_input_expires_at 到期列，migrate 是顺序追加，故这里
+            #  从 v11 一次补 3 段；再次 migrate 必须 0 段＝幂等。）
+            self.assertEqual(migrate(conn), 3)
             self.assertIsNotNone(conn.execute(
                 "SELECT name FROM sqlite_master WHERE type='table'"
                 " AND name='scan_reports'").fetchone())

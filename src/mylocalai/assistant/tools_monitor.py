@@ -237,6 +237,10 @@ def run_subscription(store: Any, sub: Dict[str, Any], dossiers: Any,
     dossier_id = sub.get("dossier_id")
     if dossier_id is None:
         try:
+            # BUG-05/27：订阅主题以 claim_excerpt 落库是**短元数据**（主题，不是
+            # 原文正文）——用于列表/标题识别与去重，即使 raw-input 关闭也保留；
+            # 设置/帮助文案须明确"主题 ≠ 原文正文"。正文本身（证据 snippet）走
+            # external-cache 开关与保留期，见下面的 add_evidence。
             dossier_id = dossiers.start_dossier(query, title=str(sub.get("topic") or "")[:24],
                                                 input_kind="topic",
                                                 claim_excerpt=str(sub.get("topic") or "")[:120],
@@ -254,7 +258,16 @@ def run_subscription(store: Any, sub: Dict[str, Any], dossiers: Any,
         try:
             prev = dossiers.store.evidence(int(dossier_id))
             batch = (max(int(r.get("batch", 1)) for r in prev) + 1) if prev else 1
-            dossiers.store.add_evidence(int(dossier_id), batch, rows)
+            # BUG-02：证据写入显式按 external-cache 开关与保留期落库（此前走
+            # add_evidence 的默认值 save_external_cache=True、无到期时间，关闭
+            # 开关也照样存正文、且清理永远命中不到）。关闭时 snippet 为空，
+            # URL/标题/立场等必要短元数据保留（产品决策 0.2）。
+            cache_allowed = bool(prefs.cache_allowed())
+            dossiers.store.add_evidence(
+                int(dossier_id), batch, rows,
+                save_external_cache=cache_allowed,
+                cache_retention_days=(prefs.retention_days("external_cache")
+                                      if cache_allowed else None))
         except Exception:  # noqa: BLE001  证据落库失败不挡运行记录
             pass
     snapshot = _attention_snapshot(query, results)

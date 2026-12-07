@@ -37,6 +37,26 @@ def _load(raw: Any, default: Any) -> Any:
         return default
 
 
+def _first_run_at(created_at: str, frequency_s: Any) -> str:
+    """首跑时间 = 创建时间 + frequency_s（BUG-08；不做"创建即到期"）。
+
+    以 created_at 为基准计算（而不是各自取 now），保证两列严格相差 frequency_s；
+    频率非法时退回创建时间（调用方另有 400 校验，store 层不抛）。
+    """
+    from datetime import datetime, timedelta
+    try:
+        seconds = int(frequency_s)
+    except (TypeError, ValueError):
+        return str(created_at)
+    if seconds <= 0:
+        return str(created_at)
+    try:
+        base = datetime.fromisoformat(str(created_at))
+    except (TypeError, ValueError):
+        base = datetime.now().astimezone()
+    return (base + timedelta(seconds=seconds)).isoformat(timespec="seconds")
+
+
 def _row_to_sub(row: Any) -> Dict[str, Any]:
     out = dict(row)
     out["keywords"] = _load(out.get("keywords"), [])
@@ -79,6 +99,9 @@ class SubscriptionStore:
         if profile_id is None:
             profile_id = self.active_profile_id() or None
         now = _now()
+        # BUG-08（计划第五节决策 1 / 契约 §8）：新建订阅的首跑时间 =
+        # 创建时间 + frequency_s，不再"创建即到期"（避免刚建好就被调度线程跑掉）。
+        first_run = _first_run_at(now, frequency_s)
         with self._lock, self._conn:
             cur = self._conn.execute(
                 "INSERT INTO subscriptions (profile_id, topic, keywords, domains,"
@@ -88,7 +111,7 @@ class SubscriptionStore:
                  _dump(list(keywords or [])), _dump(list(domains or [])[:MAX_DOMAINS]),
                  int(frequency_s),
                  int(dossier_id) if dossier_id is not None else None,
-                 now, now, now))
+                 first_run, now, now))
             return int(cur.lastrowid)
 
     def get_subscription(self, sub_id: int) -> Optional[Dict[str, Any]]:

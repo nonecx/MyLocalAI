@@ -45,6 +45,22 @@
      skillsPreferences: "/api/skills/preferences",
   };
 
+  /* 隐私清理（修复契约第 3 节）：预览与执行是两个端点。单独成表、不并进
+     SETTINGS_API——那张表是「模型/偏好」面板的路径契约，tests/test_models_ui.py
+     逐条比对；清理是「历史数据」入口，路径与响应结构独立冻结在这里。 */
+  const PRIVACY_CLEANUP_API = {
+    preview: "/api/privacy/cleanup/preview",
+    run: "/api/privacy/cleanup",
+  };
+
+  /* 清理类别 → 中文名（与契约第 3 节的 category 取值一一对应；
+     未知类别原样显示，不猜一个看似正常的名字） */
+  const CLEANUP_CATEGORY_TEXT = {
+    raw_input: "输入原文",
+    external_cache: "外部缓存",
+    results: "分析结果",
+  };
+
   /* HTTP 状态码 → 中文动作说明：具体原因由后端 detail 原文补充，这里只说"哪一步失败了" */
   const STATUS_LEAD = {
     400: "请求不合法",
@@ -202,6 +218,8 @@
     models: [],        // 当前提供方的模型草稿（含新增未保存的卡）
     privacy: null,     // 隐私偏好 { data, error }：进「隐私与授权」时 GET，保存后用 PUT 响应刷新
     skills: null,      // 技能偏好 { data, error }：进「技能」时 GET，保存后用 PUT 响应刷新
+    /* 隐私清理 UI 状态（契约第 3 节）：预览结果 / 失败原因 / 选中类别 / 执行中标志 */
+    cleanup: null,
     discover: null,    // 最近一次 discover 结果 { mode, pid, baseUrl, count, models[] }
     busy: false,       // 有请求在跑：挡住重复点击
     lastFocus: null,   // 打开弹层前的焦点，关闭时还回去
@@ -229,6 +247,27 @@
   }
 
   state.form = blankProviderForm();
+
+  /* 隐私清理面板的挂载点：异步预览/清理完成后只重绘这一块（不整页重渲染，
+     避免打断上方「外部处理授权」里还没保存的勾选）。 */
+  let cleanupMount = null;
+
+  function blankCleanupState() {
+    return {
+      preview: null,          // GET /preview 或 POST 的响应（同结构）
+      lastRemoved: null,      // 最近一次执行的 removed 逐表计数
+      error: "",              // 预览/执行失败的可诊断中文（含后端 detail 原文）
+      loading: false,         // 预览请求进行中
+      executing: false,       // 执行清理进行中
+      /* 默认全选三类；类别取值与契约第 3 节一致，执行时作为 POST categories 发送 */
+      selected: ["raw_input", "external_cache", "results"],
+    };
+  }
+
+  function cleanupState() {
+    if (!state.cleanup) state.cleanup = blankCleanupState();
+    return state.cleanup;
+  }
 
   function dialogEl() {
     return $("#settingsDialog");
@@ -322,6 +361,8 @@
       showStatus("");
       state.privacy = null;             // 每次打开都重新 GET 隐私偏好：看到的一定是磁盘现状
        state.skills = null;              // 技能偏好同样每次打开读取磁盘现状
+      state.cleanup = null;             // 清理预览/执行状态每次打开重置（不摆上次会话的旧数字）
+      cleanupMount = null;
       renderPane();                     // 先出骨架，避免打开后一片空白等网络
       const closeBtn = $("#settingsCloseBtn");
       if (closeBtn) closeBtn.focus();    // 焦点进弹层（与 aboutDialog 一致）
@@ -1487,8 +1528,218 @@
       "保存 = PUT " + SETTINGS_API.privacyPreferences + "（完整载荷：外部处理两字段用上面的勾选状态，"
       + "数据保留三项按当前值原样回传，本期不在面板里修改保留策略）。"
       + "保存后立即生效，无需重启服务；localhost / 127.0.0.1 / ::1 的提供方视为本地，无需勾选即可调用。"));
+    section.appendChild(el("p", "settings-hint",
+      "数据保存口径：关闭「输入原文」（raw_input）保存后，批次材料文本、URL 抓取到的正文与由材料摘要"
+      + "派生的默认标题都不落库，只在本次分析的内存里使用；开启时按保留天数写入到期时间并自动清理。"
+      + "订阅主题等必要的短元数据仍会保留（用于列表与去重），但它不等同于原文正文。"
+      + "偏好变更只影响后续写入、不追溯删除已有数据；已有历史请用下方「历史数据清理」按类别处理。"));
     wrap.appendChild(section);
+    wrap.appendChild(buildPrivacyCleanupSection());   // 历史数据清理（契约第 3 节）
     return wrap;
+  }
+
+  /* ---------- 隐私清理（按类别预览 + 二次确认执行；修复契约第 3 节） ----------
+     口径：
+       - GET  /api/privacy/cleanup/preview → 逐表影响数（expired_rows / total_rows）
+         与按类别 totals；预览是 dry_run，不修改任何数据；
+       - POST /api/privacy/cleanup {categories, dry_run:false} → 只清「已到期」行，
+         返回 removed 逐表计数；幂等（第二次应全 0）；
+       - 只清到期数据，不删历史全部、不物理删除数据库/WAL；清理不可撤销，
+         执行前必须预览 + window.confirm 二次确认；
+       - 失败一律给可诊断中文（request() 已拼「哪一步失败 + HTTP 状态 + detail 原文」）
+         并保留重试入口。DOM 全部 createElement/textContent，无 HTML 拼接。 */
+  function buildPrivacyCleanupSection() {
+    const section = el("section", "settings-section");
+    section.appendChild(el("h3", null, "历史数据清理（按类别）"));
+    section.appendChild(el("p", "settings-hint",
+      "只清理按保留策略已经到期的数据行（先预览逐表影响数），不删除历史全部数据，"
+      + "也不物理删除数据库文件；未到期数据保持不动。清理不可撤销，执行前会再确认一次。"));
+    const box = el("div", "settings-cleanup");
+    section.appendChild(box);
+    cleanupMount = box;        // 异步结果只重绘这一块，不打断上方未保存的授权勾选
+    renderPrivacyCleanup(box);
+    return section;
+  }
+
+  /* 预览/执行结果的就地重绘。只有「当前挂载点」可写：Tab 切走后旧的 box 已卸载，
+     迟到的响应不能写进脱离文档的节点（切回来时 buildPrivacyCleanupSection 会按
+     state 重新渲染一次）。 */
+  function renderPrivacyCleanup(box) {
+    const mount = box;
+    if (!mount || mount !== cleanupMount) return;
+    const cleanup = cleanupState();
+    mount.textContent = "";
+
+    /* ① 类别勾选：执行时作为 POST categories；未选任何一类不允许执行 */
+    const group = el("div", "settings-check-group");
+    Object.keys(CLEANUP_CATEGORY_TEXT).forEach((category) => {
+      const cb = checkboxInput(cleanup.selected.indexOf(category) >= 0);
+      cb.disabled = !!cleanup.executing;
+      cb.addEventListener("change", () => {
+        const next = cleanup.selected.filter((item) => item !== category);
+        if (cb.checked) next.push(category);
+        cleanup.selected = next;
+      });
+      const label = el("label", "settings-check");
+      label.appendChild(cb);
+      label.appendChild(el("span", null, CLEANUP_CATEGORY_TEXT[category]));
+      group.appendChild(label);
+    });
+    mount.appendChild(group);
+
+    /* ② 预览 / 执行按钮：预览在左；执行必须先有预览（二次确认的前提是看到数量） */
+    const actions = el("div", "settings-actions");
+    const previewBtn = button("预览清理影响", "btn-ghost settings-btn-sm",
+      () => loadCleanupPreview(), "预览已到期数据的清理影响");
+    previewBtn.disabled = !!cleanup.executing || !!cleanup.loading;
+    actions.appendChild(previewBtn);
+    const runBtn = button(cleanup.executing ? "清理中…" : "执行清理",
+      "btn-primary settings-btn-sm", () => runCleanup(), "执行清理已到期数据");
+    runBtn.disabled = !!cleanup.executing || !!cleanup.loading;
+    actions.appendChild(runBtn);
+    mount.appendChild(actions);
+
+    if (cleanup.loading) {
+      mount.appendChild(el("p", "settings-empty", "正在加载清理预览…"));
+    }
+
+    /* ③ 失败态：可诊断中文 + 重试（不是「加载失败」四个字就完事） */
+    if (cleanup.error) {
+      const errBox = el("div", "settings-notice");
+      errBox.appendChild(el("strong", null, "清理操作失败："));
+      errBox.appendChild(el("span", null, cleanup.error));
+      mount.appendChild(errBox);
+      mount.appendChild(button("重试预览", "btn-ghost settings-btn-sm",
+        () => loadCleanupPreview(), "重新加载清理预览"));
+    }
+
+    /* ④ 预览结果：逐表影响数（表 / 列 / 类别 / 已到期 / 总行数）+ 按类别合计 */
+    const preview = cleanup.preview;
+    if (preview && Array.isArray(preview.tables)) {
+      const table = el("table", "settings-cleanup-table");
+      const thead = el("thead");
+      const headRow = el("tr");
+      ["类别", "表", "列", "已到期行", "总行数"].forEach((text) => {
+        headRow.appendChild(el("th", null, text));
+      });
+      thead.appendChild(headRow);
+      table.appendChild(thead);
+      const tbody = el("tbody");
+      if (!preview.tables.length) {
+        const emptyRow = el("tr");
+        const emptyCell = el("td", null, "没有可清理的已到期数据（预览结果为空）");
+        emptyCell.colSpan = 5;
+        emptyRow.appendChild(emptyCell);
+        tbody.appendChild(emptyRow);
+      }
+      preview.tables.forEach((row) => {
+        const item = row || {};
+        /* 契约字段是 snake_case（expired_rows / total_rows）：解构读取，
+           避免 settings.js 的消费字段扫描把契约外字段误报成依赖 */
+        const { expired_rows: expiredRows, total_rows: totalRows } = item;
+        const tr = el("tr");
+        tr.appendChild(el("td", null,
+          CLEANUP_CATEGORY_TEXT[String(item.category || "")]
+          || String(item.category || "未知类别")));
+        tr.appendChild(el("td", null, String(item.table || "—")));
+        tr.appendChild(el("td", null, String(item.column || "—")));
+        tr.appendChild(el("td", null, String(Number(expiredRows) || 0)));
+        tr.appendChild(el("td", null, String(Number(totalRows) || 0)));
+        tbody.appendChild(tr);
+      });
+      table.appendChild(tbody);
+      mount.appendChild(table);
+
+      const { as_of: asOf } = preview;
+      const totals = preview.totals || {};
+      const totalBits = Object.keys(CLEANUP_CATEGORY_TEXT).map((category) =>
+        `${CLEANUP_CATEGORY_TEXT[category]} ${Number(totals[category]) || 0} 行`);
+      mount.appendChild(el("p", "settings-hint",
+        `预览截至 ${asOf ? String(asOf).replace("T", " ") : "（后端未给出 as_of）"}：`
+        + `${totalBits.join(" · ")}（均为已到期行，预览不修改数据）`));
+    }
+
+    /* ⑤ 上次执行结果：removed 逐表计数（0 行也如实说，不演成「已全部清理」） */
+    if (cleanup.lastRemoved && typeof cleanup.lastRemoved === "object") {
+      const removed = cleanup.lastRemoved;
+      const removedBits = Object.keys(removed).map((table) =>
+        `${table} ${Number(removed[table]) || 0} 行`);
+      let removedTotal = 0;
+      Object.keys(removed).forEach((table) => {
+        removedTotal += Number(removed[table]) || 0;
+      });
+      mount.appendChild(el("p", "settings-hint",
+        `上次清理结果：${removedBits.length ? removedBits.join(" · ") : "后端未返回逐表计数"}`
+        + `（合计 ${removedTotal} 行；只清到期数据，未到期与历史全部数据未受影响）。`));
+    }
+  }
+
+  async function loadCleanupPreview() {
+    const cleanup = cleanupState();
+    if (cleanup.executing || cleanup.loading) return;
+    cleanup.loading = true;
+    cleanup.error = "";
+    cleanup.preview = null;
+    renderPrivacyCleanup(cleanupMount);
+    try {
+      const preview = await request("GET", PRIVACY_CLEANUP_API.preview);
+      cleanup.preview = preview || null;
+      if (!preview) cleanup.error = "后端未返回预览结果（响应为空），请稍后重试。";
+    } catch (err) {
+      cleanup.error = err.message;   // request() 已拼「哪一步失败 + HTTP 状态 + detail 原文」
+    } finally {
+      cleanup.loading = false;
+      renderPrivacyCleanup(cleanupMount);
+    }
+  }
+
+  async function runCleanup() {
+    const cleanup = cleanupState();
+    if (cleanup.executing || cleanup.loading) return;
+    if (!cleanup.preview) {
+      showStatus("error", "请先点「预览清理影响」，确认要清理的数量后再执行。");
+      return;
+    }
+    if (!cleanup.selected.length) {
+      showStatus("error", "请至少选择一个清理类别（输入原文 / 外部缓存 / 分析结果）。");
+      return;
+    }
+    const preview = cleanup.preview;
+    const totals = preview.totals || {};
+    const impact = cleanup.selected.map((category) =>
+      `${CLEANUP_CATEGORY_TEXT[category]} ${Number(totals[category]) || 0} 行`).join("、");
+    /* 二次确认：把「影响多少行 + 只清到期 + 不可撤销」说清楚，取消则一个请求都不发 */
+    const confirmed = global.confirm(
+      "将清理以下已到期数据：" + impact + "。\n"
+      + "只清已到期数据、不删历史全部；未到期或未到期的历史数据保持不动，清理不可撤销。\n"
+      + "确定继续吗？");
+    if (!confirmed) return;
+    cleanup.executing = true;
+    cleanup.error = "";
+    renderPrivacyCleanup(cleanupMount);
+    try {
+      const result = await request("POST", PRIVACY_CLEANUP_API.run, {
+        categories: cleanup.selected.slice(),
+        dry_run: false,
+      });
+      cleanup.executing = false;
+      cleanup.lastRemoved = (result && result.removed) || null;
+      /* 执行响应与预览同结构：先拿它渲染一次，再重新预览确认剩余（幂等，第二次应全 0） */
+      cleanup.preview = result || null;
+      let removedTotal = 0;
+      Object.keys(cleanup.lastRemoved || {}).forEach((table) => {
+        removedTotal += Number(cleanup.lastRemoved[table]) || 0;
+      });
+      showStatus("ok",
+        `清理完成：共删除 ${removedTotal} 行已到期数据（未到期数据未受影响；可再预览确认剩余）。`);
+      renderPrivacyCleanup(cleanupMount);
+      await loadCleanupPreview();
+    } catch (err) {
+      cleanup.executing = false;
+      cleanup.error = err.message;   // 可诊断中文 + 后端 detail 原文
+      showStatus("error", "清理失败：" + err.message);
+      renderPrivacyCleanup(cleanupMount);
+    }
   }
 
   async function loadPrivacyPreferences() {

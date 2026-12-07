@@ -10,8 +10,14 @@
   - daemon 线程：进程退出不被拖住；停机经 stop() 协作取消（在跑的扫描以
     partial/cancelled 收尾，已完成条目保留）；
   - **单飞**：调度循环与手动触发（web POST /api/platform/scan）互斥，同一时刻
-    只有一个扫描在跑（_scan_lock）；
+    只有一个扫描在跑（_scan_lock）；手动触发在**起线程前**原子占位
+    （_scan_lock.acquire(blocking=False)），重复/并发触发稳定返回 started=false
+    （BUG-11：不再有 check-then-start 窗口）；
   - 规则**每轮重读**：间隔、开关改了下次循环即生效，无需重启服务；
+  - **enabled 每轮扫描前重读**（BUG-10）：自动开关关闭后不再进入 _run_scan，
+    跨一个 interval 扫描数不增；重新开启后按下一次检查恢复；
+  - 自动开关只控制后台循环，手动触发在关闭时仍可用（外发仍受 runner 的实时
+    授权门约束）；
   - 启动即跑一次（服务重启后补看"停机期间"的变化），之后按间隔；
   - 巡检异常永不逃出线程：全部收进 _last_scan（status=failed）。
 """
@@ -85,15 +91,22 @@ class PlatformScheduler:
     # ---- 手动触发（web POST /api/platform/scan 用）----
 
     def trigger_async(self, queries: Optional[List[str]] = None) -> bool:
-        """后台线程跑一次扫描。已有扫描在跑 → False（单飞，不排队不叠加）。
+        """后台线程跑一次扫描。已有扫描在跑/已占位 → False（单飞，不排队不叠加）。
 
-        极小的竞态窗口（locked() 判断到线程启动之间）只可能造成一次"误报
-        忙"，最坏多等一个间隔，不会重复跑。
+        BUG-11：在起线程**之前**用 ``_scan_lock.acquire(blocking=False)`` 原子占位，
+        线程由 ``_trigger_worker`` 在 finally 里释放——不再有"先 locked() 判断、
+        线程到 _run_scan 才拿锁"的窗口，重复/并发触发稳定只有一个 started=true。
+        自动开关关闭时本入口不受影响（手动巡检仍可用，外发受 runner 实时授权门约束）。
         """
-        if self._scan_lock.locked():
+        if not self._scan_lock.acquire(blocking=False):
             return False
-        threading.Thread(target=self._run_scan, args=(queries,),
-                         name="platform-scan-manual", daemon=True).start()
+        thread = threading.Thread(target=self._trigger_worker, args=(queries,),
+                                  name="platform-scan-manual", daemon=True)
+        try:
+            thread.start()
+        except Exception:  # noqa: BLE001  起线程失败：归还占位，不假报已启动
+            self._scan_lock.release()
+            raise
         return True
 
     # ---- 状态 ----
@@ -138,33 +151,53 @@ class PlatformScheduler:
     # ---- 内部 ----
 
     def _loop(self) -> None:
-        """循环体：启动即跑一次，之后每间隔一次；停止/关开关即时响应。"""
+        """循环体：启动即跑一次，之后每间隔一次；停止/关开关即时响应。
+
+        BUG-10：**每轮扫描前**重读 enabled——自动开关关闭后不再进入 _run_scan
+        （跨一个 interval 扫描数不增），只按间隔轮询等待重新开启；重开后按下一次
+        检查恢复（无需重启服务）。stop() 用同一个 Event 立即打断等待与在跑扫描。
+        """
         while not self._stop_event.is_set():
             rules, _ = self._rules_loader()
+            if not rules.get("enabled"):
+                # 自动巡检关闭：只等待+轮询，不扫描（手动触发走 trigger_async）。
+                if self._stop_event.wait(_interval_of(rules)):
+                    return
+                continue
             self._run_scan(None)                     # 启动即跑（补看停机期间）
             if self._stop_event.is_set():
                 return
             interval = _interval_of(rules)
             if self._stop_event.wait(interval):
                 return                               # 等待中收到停止
-            rules, _ = self._rules_loader()
-            if not rules.get("enabled"):
-                continue                             # 运行中被关开关：空转等待
 
     def _run_scan(self, queries: Optional[List[str]]) -> Dict[str, Any]:
-        """带单飞锁跑一次扫描；任何异常收成 failed 摘要，绝不逃出线程。"""
+        """带单飞锁跑一次扫描（调度循环用）；任何异常收成 failed 摘要，绝不逃出线程。"""
         with self._scan_lock:
-            try:
-                summary = self.runner.scan(
-                    queries=queries, cancel_check=self._stop_event.is_set)
-            except Exception as exc:  # noqa: BLE001  调度器永不允许因巡检崩掉
-                summary = {"scan_id": None, "status": "failed",
-                           "counters": {"queries": 0, "candidates": 0, "verified": 0,
-                                        "deduped": 0, "degraded": 0},
-                           "entries": [], "queries": [],
-                           "error": f"scheduler: {type(exc).__name__}: {exc}",
-                           "warnings": []}
-            self._last_scan = summary
-            self._last_error = (summary.get("error") or ""
-                                if summary.get("status") == "failed" else "")
-            return summary
+            return self._run_scan_locked(queries)
+
+    def _trigger_worker(self, queries: Optional[List[str]]) -> None:
+        """手动触发线程体：锁已在 trigger_async 起线程前占好，这里只管跑与释放。"""
+        try:
+            self._run_scan_locked(queries)
+        except BaseException:  # noqa: BLE001  线程内绝不外抛；锁必须归还
+            pass
+        finally:
+            self._scan_lock.release()
+
+    def _run_scan_locked(self, queries: Optional[List[str]]) -> Dict[str, Any]:
+        """已持锁状态下跑一次扫描；异常收成 failed 摘要（调用方负责持锁语义）。"""
+        try:
+            summary = self.runner.scan(
+                queries=queries, cancel_check=self._stop_event.is_set)
+        except Exception as exc:  # noqa: BLE001  调度器永不允许因巡检崩掉
+            summary = {"scan_id": None, "status": "failed",
+                       "counters": {"queries": 0, "candidates": 0, "verified": 0,
+                                    "deduped": 0, "degraded": 0},
+                       "entries": [], "queries": [],
+                       "error": f"scheduler: {type(exc).__name__}: {exc}",
+                       "warnings": []}
+        self._last_scan = summary
+        self._last_error = (summary.get("error") or ""
+                            if summary.get("status") == "failed" else "")
+        return summary

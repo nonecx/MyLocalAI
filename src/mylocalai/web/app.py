@@ -25,6 +25,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
 import os
 import threading
@@ -63,6 +64,63 @@ from mylocalai.web.monitor_api import router as monitor_router  # noqa: E402
 from mylocalai.web.platform_api import router as platform_router  # noqa: E402
 
 
+# ---- 保留策略后台维护（计划 0.3 / 契约 §3）----
+# 隐私 PUT 只改后续写入策略、不删历史；已有历史数据靠这里按 expiry 幂等回收
+# （用户也可在设置页「历史数据清理」显式预览+执行）。口径：
+#   - 首轮先等一个 interval 再动数据库（启动瞬间不抢 IO，也避免把测试拖慢）；
+#   - 每轮都是幂等的：到期才清、二次跑全 0；
+#   - 任一域失败只记日志、下一轮重试，绝不让维护异常拖垮 web 进程。
+_MAINTENANCE_INTERVAL_ENV = "MYLOCALAI_MAINTENANCE_INTERVAL_S"
+_MAINTENANCE_DEFAULT_INTERVAL_S = 3600.0
+
+
+def _maintenance_interval() -> float:
+    raw = os.environ.get(_MAINTENANCE_INTERVAL_ENV, "")
+    try:
+        value = float(raw) if str(raw).strip() else _MAINTENANCE_DEFAULT_INTERVAL_S
+    except (TypeError, ValueError):
+        return _MAINTENANCE_DEFAULT_INTERVAL_S
+    return value if value > 0 else _MAINTENANCE_DEFAULT_INTERVAL_S
+
+
+def run_maintenance_once(now: Optional[str] = None) -> Dict[str, Any]:
+    """跑一轮到期清理（幂等、永不抛；返回逐域结果与可诊断错误，供日志/测试用）。"""
+    as_of = str(now or datetime.now().astimezone().isoformat(timespec="seconds"))
+    result: Dict[str, Any] = {"as_of": as_of, "dossier": {}, "platform_feed": 0,
+                              "errors": []}
+    try:
+        result["dossier"] = get_dossier_service().store.purge_expired(now=as_of)
+    except Exception as exc:  # noqa: BLE001  维护失败不拖垮 web，下一轮重试
+        result["errors"].append(f"dossier: {type(exc).__name__}: {exc}")
+    try:
+        from mylocalai.web import platform_api
+        result["platform_feed"] = platform_api.get_store().purge_expired_feed(now=as_of)
+    except Exception as exc:  # noqa: BLE001
+        result["errors"].append(f"platform: {type(exc).__name__}: {exc}")
+    if result["errors"]:
+        logging.getLogger("mylocalai.web").warning(
+            "保留策略维护有失败项（下一轮重试）: %s", result["errors"])
+    return result
+
+
+def _start_maintenance_thread() -> Any:
+    """起保留策略维护 daemon 线程，返回 (thread, stop_event)（只有单 worker 启动）。"""
+    stop = threading.Event()
+
+    def _loop() -> None:
+        interval = _maintenance_interval()
+        while not stop.wait(interval):
+            try:
+                run_maintenance_once()
+            except Exception as exc:  # noqa: BLE001  线程绝不因单轮失败退出
+                logging.getLogger("mylocalai.web").warning(
+                    "保留策略维护异常（下一轮重试）: %s: %s", type(exc).__name__, exc)
+
+    thread = threading.Thread(target=_loop, name="retention-maintenance", daemon=True)
+    thread.start()
+    return thread, stop
+
+
 @asynccontextmanager
 async def _lifespan(_app: Any):
     """应用生命周期：起领域监测调度 daemon 线程（阶段 3）+ 监测平台巡检调度。
@@ -77,18 +135,26 @@ async def _lifespan(_app: Any):
     调度器会重复巡检，故显式 _WORKERS<=1 门控（monitor 侧同款告警口径）。
     关服时只有真启动过才 stop：没启动时 get_scheduler() 会当场惰性构造一个
     调度器，那本身就是副作用。
+
+    另起一个保留策略维护 daemon 线程（计划 0.3）：按 expiry 幂等清理到期数据，
+    首轮等一个 interval 再动，关服时 set 停止事件退出。单 worker 门控同上。
     """
     from mylocalai.web import monitor_api
     from mylocalai.web import platform_api
     _monitor_started = False
     _platform_started = False
+    _maintenance_stop = None
     if _WORKERS <= 1:
         monitor_api.start_scheduler()
         _monitor_started = True
         _platform_started = platform_api.start_scheduler_if_enabled()
+        # 保留策略维护：单 worker 才起（多 worker 各自清同一库既无必要又浪费 IO）
+        _maintenance_stop = _start_maintenance_thread()[1]
     try:
         yield
     finally:
+        if _maintenance_stop is not None:
+            _maintenance_stop.set()
         if _monitor_started:
             monitor_api.stop_scheduler()
         if _platform_started:
@@ -196,16 +262,29 @@ app.include_router(platform_router)
 
 
 def _active_profile_id() -> Optional[int]:
-    """当前激活的档案工作区 id；取不到返 None（不过滤——旧库/异常的安全退化）。
+    """当前激活的档案工作区 id；**解析失败 → 503**（绝不退化成全库读取）。
 
-    口径：一律从**档案库的 store** 解析（app_state 与 dossiers/sessions 同库），
-    不另开连接——测试注入的临时库与端点看到同一个激活态。
+    口径（计划 0.7 / 契约 §2、§6）：一律从**档案库的 store** 解析（app_state 与
+    dossiers/sessions 同库），不另开连接——测试注入的临时库与端点看到同一个激活态。
+    健康库确实没有激活档案时仍返回 None（不过滤，兼容旧库/空库语义）；
+    库异常/不可读时抛 503 并给出可诊断中文 detail，不再把故障降级成
+    "跨工作区全量可见"（N1）。
     """
     try:
-        pid = get_dossier_service().store.active_profile_id()
-        return int(pid) if pid else None
-    except Exception:  # noqa: BLE001  档案库不可用不拖垮其他端点
-        return None
+        from mylocalai.dossier.profiles import resolve_active_profile_id
+        return resolve_active_profile_id(get_dossier_service().store)
+    except HTTPException:
+        raise
+    except Exception as exc:  # noqa: BLE001  档案库不可用 → fail-closed（N1）
+        import logging
+        logging.getLogger("mylocalai.web").warning(
+            "激活档案解析失败，已拒绝本次请求（fail-closed）: %s: %s",
+            type(exc).__name__, exc)
+        raise HTTPException(
+            status_code=503,
+            detail=("当前档案工作区状态不可读（档案库可能损坏/被占用），"
+                    "已拒绝本次请求以避免跨工作区读取；请检查档案库后重试："
+                    f"{type(exc).__name__}: {exc}"))
 
 # 内存历史（最新在前）。仅作演示用途：重启服务即清空，不落盘。
 _history: List[Dict[str, Any]] = []
@@ -894,25 +973,62 @@ def _unavailable_stream(session_id: int):
     return gen()
 
 
+def _action_role_503(message: str) -> HTTPException:
+    """action 预检角色不可用 → 503（中文可诊断，绝不退化成全局 allowlist）。"""
+    return HTTPException(
+        status_code=503,
+        detail=("无法确定本次结构化 action 所属档案工作区的角色，已拒绝本次请求"
+                f"（不改用全局/默认角色）：{message}"))
+
+
+def _action_role(store: Any, session_id: Optional[int],
+                 active_profile_id: Optional[int]) -> str:
+    """结构化 action 预检的角色（N6，计划 1.7 / 契约 §2、§6）。
+
+    目标会话已存在 → 用 session_profile() 的 role（会话归属档案）；新会话 →
+    用当前激活档案的角色（require_role_of，fail-closed）。解析失败/角色未知 →
+    503：既不授予 full，也不会"预检通过、200 后后台内部错误"。
+    """
+    if session_id is not None:
+        try:
+            row = store.session_profile(int(session_id)) or {}
+        except Exception as exc:  # noqa: BLE001  归属解析失败 → fail-closed
+            raise _action_role_503(f"{type(exc).__name__}: {exc}") from exc
+        role = str(row.get("role") or "").strip()
+        if not role:
+            raise _action_role_503("会话所属档案的角色未知（档案可能已被删除）")
+        return role
+    try:
+        from mylocalai.web.profiles_api import get_profile_store
+        return get_profile_store().require_role_of(active_profile_id)
+    except HTTPException:
+        raise
+    except Exception as exc:  # noqa: BLE001  角色读失败/未知 → fail-closed
+        raise _action_role_503(str(exc)) from exc
+
+
 @app.post("/api/chat")
 async def chat(req: ChatRequest, request: Request) -> StreamingResponse:
     """对话端点：SSE 流式返回助手事件（事件名封闭枚举见 mylocalai.assistant.events）。
 
-    流程：校验消息与 action 形状 → 解析/新建会话 → build_assistant_loop() 取助手核心
-    → action 语义校验（未注册/写工具/坏参数 → 400，发生在 SSE 开始之前） →
-    工作线程跑 loop.handle(session_id, message, events, cancel_check[, action])，主协程
+    流程：校验消息与 action 形状 → 定位/校验目标会话 → build_assistant_loop() 取助手核心
+    → **action 语义校验（未注册/角色 allowlist/写工具/坏参数 → 400，发生在创建会话与
+    SSE 开始之前）** → 新建会话（仅校验通过后）→ 工作线程跑
+    loop.handle(session_id, message, events, cancel_check[, action])，主协程
     drain_event_stream 轮询 events.snapshot() 吐帧。loop 抛出协议外异常时由
     web 兜底发 error 收尾，保证流必然终止。
 
     action（可选）是 x/y/z 精确输入通道：合法时 loop 跳过路由模型直接执行该只读工具，
     事件协议与顺序一个都不变（meta → status → tool_start → card → narrative → tool_end
-    → done）。非法 action 用 400 {"detail": ...} 拒绝——HTTP 层拒绝比"流里塞 error"
-    更像一次没发生的请求：前端不会误以为回合已经开始。
+    → done）。非法/受限 action 用 400 {"detail": ...} 拒绝且**不新建会话**——HTTP 层
+    拒绝比"流里塞 error"更像一次没发生的请求：前端不会误以为回合已经开始。
+    角色解析失败 → 503（不授予 full，见 _action_role）。
     """
     message = _validate_chat_message(req.message)
     action = _normalize_chat_action(req.action)
     store = get_session_store()
-    profile_id = _active_profile_id()
+    profile_id = _active_profile_id()      # N1：解析失败 503，绝不退化成全库
+    session_id: Optional[int] = None
     if req.session_id is not None:
         if isinstance(req.session_id, bool) or not isinstance(req.session_id, int) \
                 or req.session_id <= 0:
@@ -925,30 +1041,35 @@ async def chat(req: ChatRequest, request: Request) -> StreamingResponse:
         if profile_id is not None and owner is not None and int(owner) != int(profile_id):
             raise HTTPException(status_code=404, detail=f"会话不存在: {req.session_id}")
         session_id = int(req.session_id)
-    else:
-        # 新会话归当前激活档案（SessionStore.create_session 内部同口径，这里显式传）
-        # 标题派生与 MCP assistant_chat 同源（含 2026-11-19 乱码防护）：见
-        # session_store.derive_session_title——不让乱码消息造出乱码标题。
-        session_id = store.create_session(title=derive_session_title(message),
-                                          profile_id=profile_id)
 
     loop = build_assistant_loop()
-    if loop is None:
-        return StreamingResponse(_unavailable_stream(session_id),
-                                 media_type="text/event-stream", headers=_SSE_HEADERS)
 
-    if action is not None:
-        # SSE 开始之前的语义校验（注册表/allowlist/只读/参数）：抛错即 400。
-        # getattr 兜底：只实现 handle 的注入式核心（测试 stub / 旧装配）不该因本通道
-        # 缺失而 500，明确 400 告诉调用方"该核心不支持 action"。
+    if action is not None and loop is not None:
+        # N5 + N6（计划 1.7 / 契约 §2）：语义校验必须在**创建会话之前**完成——
+        # 非法/受限 action 400，且不留下空会话。getattr 兜底：只实现 handle 的
+        # 注入式核心（测试 stub / 旧装配）不该因本通道缺失而 500，明确 400 告诉
+        # 调用方"该核心不支持 action"。
         resolver = getattr(loop, "resolve_action", None)
         if resolver is None:
             raise HTTPException(status_code=400,
                                 detail="action 非法：当前助手核心不支持结构化 action")
+        role = _action_role(store, session_id, profile_id)
         try:
-            resolver(action)
+            resolver(action, role=role)
         except (_AssistantValidationError, _AssistantToolNotAllowed) as exc:
             raise HTTPException(status_code=400, detail=f"action 非法：{exc}")
+
+    if session_id is None:
+        # 新会话归当前激活档案（SessionStore.create_session 内部同口径，这里显式传）
+        # 标题派生与 MCP assistant_chat 同源（含 2026-11-19 乱码防护）：见
+        # session_store.derive_session_title——不让乱码消息造出乱码标题。
+        # N5：只有 action 语义校验通过后才会走到这里（失败请求不留下空会话）。
+        session_id = store.create_session(title=derive_session_title(message),
+                                          profile_id=profile_id)
+
+    if loop is None:
+        return StreamingResponse(_unavailable_stream(session_id),
+                                 media_type="text/event-stream", headers=_SSE_HEADERS)
 
     events = EventStream()
     worker_done = threading.Event()
@@ -1013,22 +1134,78 @@ def _sum_runs_cost(rows: Any) -> Dict[str, int]:
     return {"requests": requests, "tokens": tokens}
 
 
+def _present_session_cost(cost: Dict[str, Any]) -> Dict[str, Any]:
+    """把 store 的成本结构整成对外口径（旧库兼容）：旧数据用 tool_runs 数字顶上并标注。
+
+    store.session_cost 只加总 turn_costs（不把 tool_runs 混进新口径，避免重复计数）。
+    但旧库完全没有 turn_costs 时，tool_runs 里那批数字是**真实记录过的**历史用量——
+    把它们抹成 0 反而丢信息。这里只在"无 turn_costs 且有 tool_runs 数字"时用旧口径
+    顶上 requests/tokens，同时保留 complete=false / legacy=true / legacy_note，
+    让前端明确标注"旧口径、不完整"，而不是当作完整成本。
+    """
+    out = dict(cost)
+    legacy_runs = out.get("legacy_tool_runs") or {}
+    try:
+        legacy_requests = int(legacy_runs.get("requests") or 0)
+        legacy_tokens = int(legacy_runs.get("tokens") or 0)
+    except (TypeError, ValueError):
+        legacy_requests = legacy_tokens = 0
+    try:
+        has_turns = bool(out.get("turns"))
+        total_requests = int(out.get("requests") or 0)
+        total_tokens = int(out.get("tokens") or 0)
+    except (TypeError, ValueError):
+        has_turns = False
+        total_requests = total_tokens = 0
+    if (not has_turns and (legacy_requests or legacy_tokens)
+            and not (total_requests or total_tokens)):
+        out["requests"] = legacy_requests
+        out["tokens"] = legacy_tokens
+        out["complete"] = False
+        out.setdefault("legacy_note", "旧口径：只汇总 tool_runs，缺少路由/叙述/摘要段")
+    return out
+
+
+def _session_cost(store: Any, session_id: int) -> Dict[str, Any]:
+    """会话成本（计划 2.1 / 契约 §4）：优先逐轮 turn_costs，缺失时如实标注旧口径。
+
+    返回值保留旧前端契约的 requests/tokens 两键（左栏徽章照常渲染），并额外附
+    complete / turns / legacy / legacy_tool_runs 供"旧口径 / 不完整"标注——
+    只汇总真实落库值，缺哪块就少算哪块，绝不补造数字。
+    """
+    getter = getattr(store, "session_cost", None)
+    if callable(getter):
+        try:
+            cost = getter(int(session_id))
+            if isinstance(cost, dict):
+                return _present_session_cost(cost)
+        except Exception:  # noqa: BLE001  成本是增益面：取不到退回旧口径
+            pass
+    try:
+        legacy = _sum_runs_cost(store.runs_for_session(int(session_id)))
+    except Exception:  # noqa: BLE001
+        legacy = {"requests": 0, "tokens": 0}
+    return {"requests": int(legacy.get("requests") or 0),
+            "tokens": int(legacy.get("tokens") or 0),
+            "complete": False, "turns": [], "legacy": True,
+            "legacy_tool_runs": dict(legacy),
+            "legacy_note": "旧口径：只汇总 tool_runs，缺少路由/叙述/摘要段"}
+
+
 @app.get("/api/sessions")
 def sessions_list() -> Dict[str, Any]:
     """会话列表（未归档，updated_at 倒序，最多 100 条），含 title/updated_at。
 
-    M4：每项附 cost 汇总 {"requests","tokens"}（sum 该会话 tool_runs 的真实落库值），
-    供左栏会话列表渲染会话级累计成本徽章。逐会话取 tool_runs 是 N 次进程内 SQLite
+    M4 + 阶段 2.1：每项附 cost 汇总（逐轮 turn_costs 的 requests/tokens 真实落库值；
+    旧库没有 turn_costs 时退回 tool_runs 旧口径并标 complete=false/legacy=true），
+    供左栏会话列表渲染会话级累计成本徽章。逐会话查询是 N 次进程内 SQLite
     查询（N≤100、单机个人库量级），不值得为此加一条聚合 SQL。
     """
     store = get_session_store()
     profile_id = _active_profile_id()
     items = store.list_sessions(limit=100, profile_id=profile_id)
     for item in items:
-        try:
-            item["cost"] = _sum_runs_cost(store.runs_for_session(int(item["id"])))
-        except Exception:  # noqa: BLE001  成本汇总是增益面：取不到就缺省零值
-            item["cost"] = {"requests": 0, "tokens": 0}
+        item["cost"] = _session_cost(store, int(item["id"]))
     return {"sessions": items, "active_profile_id": profile_id}
 
 
@@ -1079,7 +1256,7 @@ def session_rename(session_id: str, req: Optional[SessionTitleRequest] = None) -
 
 @app.get("/api/sessions/{session_id}/messages")
 def session_messages(session_id: str) -> Dict[str, Any]:
-    """会话消息（时间正序）+ M4 成本汇总（cost = sum tool_runs 的真实落库值）。
+    """会话消息（时间正序）+ 成本汇总（逐轮 turn_costs；旧库退回 tool_runs 旧口径）。
     非法 sid（非正整数/不存在）→ 404。"""
     store = get_session_store()
     sid = _parse_path_id(session_id, "会话")
@@ -1091,7 +1268,7 @@ def session_messages(session_id: str) -> Dict[str, Any]:
     if profile_id is not None and owner is not None and int(owner) != int(profile_id):
         raise HTTPException(status_code=404, detail=f"会话不存在: {sid}")
     return {"session_id": sid, "messages": store.messages(sid),
-            "cost": _sum_runs_cost(store.runs_for_session(sid))}
+            "cost": _session_cost(store, sid)}
 
 
 def _session_dossier_ids(store: Any, sid: int) -> List[int]:

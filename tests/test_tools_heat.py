@@ -90,6 +90,37 @@ class TestComputeHeat(ToolsHeatTestBase):
         self.assertIsNone(out["dossier_id"])
         self.assertEqual(self.service.store.list_dossiers(limit=50), [])
 
+    def test_local_reply_matches_card_and_digest(self):
+        """BUG-19 零 LLM 快车道：本地回复内嵌同源 digest，公式依据/参数/as_of 三处一致。
+
+        依据修复计划 2.2：结构化热度 action 不进 _narrate，卡片、digest、回复的
+        公式依据/参数/as_of 必须一致（任何一处重算都会在这里红）。
+        """
+        real_formula = _real_service("heat_formula", {})
+        out = self.call("compute_heat", {"heat_formula": real_formula},
+                        x=100, y=100000, z=1000)
+        card, digest, reply = out["card"], out["digest"], out["local_reply"]
+        self.assertTrue(reply)
+        self.assertIn(digest, reply)                     # 回复内嵌同一份 digest
+        for text in (digest, reply):
+            self.assertIn("公式依据", text)
+            self.assertIn("大模型不参与", text)
+            self.assertIn(card["as_of"], text)           # as_of 同一字符串
+            self.assertIn(f"x={card['x']:g}", text)
+            self.assertIn(f"y={card['y']:g}", text)
+            self.assertIn(f"z={card['z']:g}", text)
+            self.assertIn(f"{card['score']:.2f}", text)
+        self.assertEqual(card["x"], 100.0)
+        self.assertEqual(card["y"], 100000.0)
+        self.assertEqual(card["z"], 1000.0)
+
+    def test_digest_carries_as_of_for_both_lanes(self):
+        """digest 带 as_of（check_heat 同样口径）：卡片/digest 同源，不各算各的。"""
+        detail = {"x": 1, "y": 2, "z": 3, "score": 8.6, "band": "冷启动",
+                  "profile": "spec", "proxy_flags": [], "degraded": False}
+        out = self.call("check_heat", {"heat": stub_heat_service(detail)}, topic="话题A")
+        self.assertIn(out["card"]["as_of"], out["digest"])
+
     def test_card_shape(self):
         """热度卡字段齐全：x/y/z/score/band/profile/proxy_flags/degraded/as_of。"""
         real_formula = _real_service("heat_formula", {})

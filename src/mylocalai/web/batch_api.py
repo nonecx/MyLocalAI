@@ -81,12 +81,26 @@ def get_batch_store() -> BatchStore:
 
 
 def _active_profile_id() -> Optional[int]:
-    """当前激活档案工作区 id（与 batches 同库的 app_state 单行）。"""
+    """当前激活档案工作区 id（与 batches 同库的 app_state 单行）。
+
+    N1（计划 0.7 / 契约 §2、§6）：解析失败 → 503，绝不退化成"不过滤=全库读取"；
+    健康库确实没有激活档案时仍返回 None（照旧不过滤）。
+    """
     try:
-        pid = get_batch_store().active_profile_id()
-        return int(pid) if pid else None
-    except Exception:  # noqa: BLE001  激活态读失败不过滤（安全退化）
-        return None
+        from mylocalai.dossier.profiles import resolve_active_profile_id
+        return resolve_active_profile_id(get_batch_store())
+    except HTTPException:
+        raise
+    except Exception as exc:  # noqa: BLE001  档案库不可用 → fail-closed
+        import logging
+        logging.getLogger("mylocalai.web").warning(
+            "批次接口激活档案解析失败，已拒绝本次请求（fail-closed）: %s: %s",
+            type(exc).__name__, exc)
+        raise HTTPException(
+            status_code=503,
+            detail=("当前档案工作区状态不可读（档案库可能损坏/被占用），"
+                    "无法确定批次归属，已拒绝本次请求以避免跨工作区读取；"
+                    f"请检查档案库后重试：{type(exc).__name__}: {exc}"))
 
 
 #: 材料批次面板的角色闸（语义基线）：写/运行端点仅 analyst（专业用户·材料分析）
@@ -97,14 +111,19 @@ _BATCH_PANEL_ROLES = ("analyst", "full")
 def _active_role() -> str:
     """当前激活档案工作区的角色（沿 web 层 profiles store 单例读，同一数据源）。
 
-    读不到（store 不可用/旧库/档案缺失）→ "full" 不裁剪——与
-    ProfileStore.role_of 的缺省口径一致（fail-open，与既有降级文化同向）。
+    N2（计划 0.7 / 契约 §2、§6）：角色解析失败/未知 → 503（fail-closed），
+    受限写操作不得因故障默认 full。
     """
     try:
         from mylocalai.web.profiles_api import get_profile_store
-        return get_profile_store().role_of(_active_profile_id())
-    except Exception:  # noqa: BLE001  角色读不到不裁剪（安全退化）
-        return "full"
+        return get_profile_store().require_role_of(_active_profile_id())
+    except HTTPException:
+        raise
+    except Exception as exc:  # noqa: BLE001  角色读失败/未知 → 受限操作拒绝
+        raise HTTPException(
+            status_code=503,
+            detail=("当前档案工作区的角色读取失败，已拒绝本次受限操作"
+                    f"（不再默认按 full 放行）：{type(exc).__name__}: {exc}"))
 
 
 def _require_panel_role(roles: tuple, message: str) -> None:
@@ -215,28 +234,57 @@ def batch_create(req: BatchCreateRequest) -> Dict[str, Any]:
         raise HTTPException(status_code=503,
                             detail="服务正忙（同时在跑的批次已达上限），请稍后重试",
                             headers={"Retry-After": "10"})
-    store = get_batch_store()
-    profile_id = _active_profile_id()
-    title = (req.title or "").strip() or f"材料批次（{len(items)} 条）"
-    batch_id = store.create_batch(title, req.source, items, profile_id=profile_id)
-    events = EventStream()
-    with _streams_lock:
-        _streams[batch_id] = events
-    threading.Thread(target=_run_worker,
-                     args=(batch_id, events, profile_id),
-                     name=f"batch-{batch_id}", daemon=True).start()
-    batch = store.get_batch(batch_id) or {}
+    # N4（计划 0.6 / 契约 §8）：_acquire_slot() 之后的建批次/起线程整体包
+    # try/except——动手失败（如 create_batch 写库异常）必须归还并发名额，
+    # 否则连续失败会把名额永久占满、后续请求全部 503。
+    # 名额归属：起线程成功 → 交给 _run_worker 的 finally 释放（避免双重释放）；
+    # 起线程之前失败 → 这里释放。
+    worker_started = False
+    try:
+        store = get_batch_store()
+        profile_id = _active_profile_id()      # N1：解析失败 503，名额需归还
+        title = (req.title or "").strip() or f"材料批次（{len(items)} 条）"
+        batch_id = store.create_batch(title, req.source, items, profile_id=profile_id)
+        events = EventStream()
+        with _streams_lock:
+            _streams[batch_id] = events
+        # BUG-01 跨代理契约（Lead 2026-12-06）：raw_input 关闭时原文不落库，
+        # 编排不能只从 store 回读——把本次提交的内存条目一并交给 worker
+        # （run_batch 的 items 可选入参由 privacy-data 代理追加）。
+        threading.Thread(target=_run_worker,
+                         args=(batch_id, events, profile_id, items),
+                         name=f"batch-{batch_id}", daemon=True).start()
+        worker_started = True
+        batch = store.get_batch(batch_id) or {}
+    except BaseException:
+        if not worker_started:
+            _release_slot()
+        raise
     return JSONResponse({"batch": batch}, status_code=202)
 
 
-def _run_worker(batch_id: int, events: EventStream, profile_id: Optional[int]) -> None:
-    """后台线程：装配引擎服务跑批次；收尾释放并发名额。"""
+def _run_worker(batch_id: int, events: EventStream, profile_id: Optional[int],
+                items: Optional[List[Dict[str, str]]] = None) -> None:
+    """后台线程：装配引擎服务跑批次；收尾释放并发名额。
+
+    items（BUG-01）：本次提交的内存条目（text/url/position）。raw_input 关闭时
+    store 里的 raw_text 为空，编排必须用这份内存原文；旧版 run_batch 没有该入参时
+    按签名探测降级，避免并行开发期直接 TypeError。
+    """
     try:
         loop = _build_loop()
         from mylocalai.assistant.tools_batch import run_batch
+        extra: Dict[str, Any] = {}
+        if items:
+            try:
+                import inspect
+                if "items" in inspect.signature(run_batch).parameters:
+                    extra["items"] = items
+            except (TypeError, ValueError):
+                pass
         run_batch(batch_id, store=get_batch_store(), dossiers=loop.dossiers,
                   services=loop.services, events=events, rules=_rules(),
-                  profile_id=profile_id)
+                  profile_id=profile_id, **extra)
     except Exception as exc:  # noqa: BLE001  编排炸了也要给前端一个诚实收尾
         try:
             get_batch_store().set_batch_status(batch_id, "failed",

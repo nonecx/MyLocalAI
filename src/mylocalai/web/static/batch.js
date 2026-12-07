@@ -98,6 +98,14 @@
     running: false,
     itemEls: {},          // position → {status: 徽章元素}，供 progress 事件就地刷新
     profilesPoll: null,
+    /* ---- N9 上传乱序保护：每次选择文件都带请求序号 + 文件名身份，
+       只有响应回来时仍匹配当前所选文件才写状态（旧请求慢回来不覆盖新选择） ---- */
+    uploadSeq: 0,         // 上传请求序号（每次选择/切换档案自增，作废旧响应）
+    uploadName: null,     // 当前所选文件名（身份校验，避免同名不同请求串包）
+    uploadController: null, // 在途上传的取消句柄（BUG-16：换档案即断开）
+    /* BUG-17：档案工作区代次。切换后自增；旧的列表/详情响应回来时比对代次
+       不一致即丢弃，不把 A 区的批次写进 B 区的面板。 */
+    generation: 0,
   };
 
   /* ---------- 小工具 ---------- */
@@ -265,28 +273,74 @@
     });
   }
 
+  /* 在途上传断开（BUG-16）：换档案/重选文件后旧请求没有继续跑的意义 */
+  function cancelUpload() {
+    if (state.uploadController) {
+      state.uploadController.abort();
+      state.uploadController = null;
+    }
+  }
+
+  /* 清空所有输入草稿（BUG-16）：文本 / URL / 文件解析结果 / file input。
+     换工作区后这些内容属于旧档案，尤其 fileItems 就是材料正文，不能带进新档案。 */
+  function resetDrafts() {
+    state.fileItems = null;
+    state.uploadSeq += 1;   // 作废在途上传：迟到响应序号不再匹配
+    state.uploadName = null;
+    const file = $("#batchFileInput");
+    if (file) file.value = "";   // 清空后同名文件重选也能再次触发 change
+    const hint = $("#batchFileHint");
+    if (hint) hint.textContent = DEFAULT_FILE_HINT;
+    const text = $("#batchTextInput");
+    if (text) text.value = "";
+    const urls = $("#batchUrlInput");
+    if (urls) urls.value = "";
+  }
+
+  /* N9：响应回来时是否仍是"当前所选文件"——序号排除同名重选，文件名再兜一层身份 */
+  function isCurrentUpload(seq, name) {
+    return seq === state.uploadSeq && name === state.uploadName;
+  }
+
+  /* N9 上传解析：每次选择带请求序号 + 文件名；乱序返回时只认当前所选文件。
+     历史缺陷：先选 A（慢）再选 B（快），A 的旧响应会覆盖 B 的解析结果，界面
+     显示 B、提交的却是 A 的材料。 */
   async function uploadFile(file) {
     const hint = $("#batchFileHint");
-    state.fileItems = null;
+    const seq = ++state.uploadSeq;          // N9：本次选择的请求序号
+    const name = file ? String(file.name || "") : "";
+    cancelUpload();                          // 旧请求作废（N9/BUG-16）
+    state.fileItems = null;                  // 新选择先清旧结果，避免误提交旧解析
+    state.uploadName = file ? name : null;   // N9：文件名身份（取消选择时置空）
     if (!hint) return;
     if (!file) {
       hint.textContent = DEFAULT_FILE_HINT;
       return;
     }
-    hint.textContent = `正在解析「${file.name}」…`;
+    hint.textContent = `正在解析「${name}」…`;
+    const controller = new AbortController();
+    state.uploadController = controller;
     try {
       const form = new FormData();
       form.append("file", file);           // 契约字段名：file
-      const resp = await fetch(API.upload, { method: "POST", body: form });
+      const resp = await fetch(API.upload, {
+        method: "POST", body: form, signal: controller.signal,
+      });
       const data = await resp.json().catch(() => ({}));
+      /* N9：序号/文件名不匹配（用户已改选别的文件）→ 丢弃，不写 state 与提示 */
+      if (!isCurrentUpload(seq, name)) return;
       if (!resp.ok) throw new Error(data.detail || `HTTP ${resp.status}`);
       const items = Array.isArray(data.items) ? data.items : [];
       state.fileItems = items;
       const count = Number(data.count) || items.length;
-      hint.textContent = `${count} 条材料已解析（${data.filename || file.name}）`;
+      hint.textContent = `${count} 条材料已解析（${data.filename || name}）`;
     } catch (err) {
+      if (err && err.name === "AbortError") return;   // 主动取消/换档案：不写提示
+      if (!isCurrentUpload(seq, name)) return;        // 迟到失败同样不覆盖新选择
       state.fileItems = null;
       hint.textContent = `解析失败：${(err && err.message) || err}`;
+    } finally {
+      if (state.uploadController === controller) state.uploadController = null;
     }
   }
 
@@ -349,6 +403,7 @@
     const { items, error } = collectItems();
     if (error) { showError(error); return; }
 
+    const gen = state.generation;           // BUG-17：换档案后旧批次的迟到结果不写新视图
     setRunning(true);
     state.stopRequested = false;
     hideProgress();
@@ -367,7 +422,9 @@
       showProgress("批次已创建，等待首条进度…", 0);
       await consumeStream(id);
     } catch (err) {
-      if (err && err.name === "AbortError") {
+      if (gen !== state.generation) {
+        /* 已切走工作区：旧批次的断开/失败不属于新档案，不弹错、不留进度条 */
+      } else if (err && err.name === "AbortError") {
         /* abort 断开进度流：后端检测到 SSE 客户端断开后 request_cancel，
            批次落 cancelled、未跑条目标 not_run（W2 已接线，最终状态以
            列表/详情为准） */
@@ -381,7 +438,7 @@
     } finally {
       setRunning(false);
       state.controller = null;
-      if (isAnalyst()) reload();
+      if (isAnalyst() && gen === state.generation) reload();
     }
   }
 
@@ -405,6 +462,11 @@
   /* ---------- SSE 消费（POST/GET + ReadableStream；读流/拆帧实现收口到
      cards.js 导出的 readSseStream，本文件只管事件分发） ---------- */
   async function consumeStream(id) {
+    /* N8：读流实现只在 cards.js 一份；这里若拿不到导出，给出可诊断的错误，
+       而不是照旧抛 `readSseStream is not a function` 落进无意义的「提交失败」 */
+    if (typeof readSseStream !== "function") {
+      throw new Error("SSE 读流组件未就绪（cards.js 未加载或版本过旧）");
+    }
     state.controller = new AbortController();
     const resp = await fetch(apiPath(API.batchStream, id), {
       signal: state.controller.signal,
@@ -545,14 +607,17 @@
 
   async function reload() {
     const list = $("#batchList");
+    const gen = state.generation;   // BUG-17：旧档案的迟到列表响应丢弃
     let data = null;
     try {
       const resp = await fetch(API.batches);
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       data = await resp.json();
+      if (gen !== state.generation) return;
     } catch (e) {
       /* 列表加载失败不再静默吞掉：就地渲染错误行 + 点击重试
-         （仍不阻塞面板其余交互） */
+         （仍不阻塞面板其余交互）；换了档案的迟到失败不写新视图 */
+      if (gen !== state.generation) return;
       if (list) renderListError(list);
       return;
     }
@@ -631,6 +696,7 @@
     if (!(Number(id) > 0)) return;
     const detail = $("#batchDetail");
     if (!detail) return;
+    const gen = state.generation;   // BUG-17：旧档案的迟到详情响应丢弃
     /* keepNarrative：刷新同一个批次时保留流里已产出的叙述（不被吞掉）；
        用户点开别的批次不保留——别批的叙述挂在这批下面会是误导 */
     const narrative = keepNarrative ? detail.querySelector(".chat-batch-narrative") : null;
@@ -641,12 +707,14 @@
       const resp = await fetch(apiPath(API.batchDetail, id));
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       const data = await resp.json();
+      if (gen !== state.generation) return;
       /* 契约：{"batch", "items", "summary"}——summary 在顶层（空汇总时由后端
          现算）；batch.summary 也带一份，这里顶层优先 */
       const topSummary = (data && typeof data.summary === "object") ? data.summary : null;
       renderBatchDetail((data && data.batch) || {},
         Array.isArray(data.items) ? data.items : [], narrative, topSummary);
     } catch (err) {
+      if (gen !== state.generation) return;
       detail.textContent = "";
       detail.appendChild(el("p", "chat-batch-error",
         `批次详情加载失败：${(err && err.message) || err}`));
@@ -772,12 +840,23 @@
   }
 
   function onProfileChanged() {
-    /* 换工作区 = 换数据范围：在跑的流先断（批次 id 属于旧工作区），选择与详情清空 */
+    /* 换工作区 = 换数据范围（BUG-16/17、N9）：
+       - generation 自增：旧工作区的列表/详情迟到响应回来即丢弃；
+       - 在途上传与在跑的流先断（批次 id / 材料正文都属于旧档案）；
+       - 文本、URL、文件解析结果、file input 全部清空，不把 A 区材料带进 B 区；
+       - 旧工作区列表立即清掉，不等新响应。 */
+    const wasVisible = state.visible;
+    state.generation += 1;
+    cancelUpload();
     abortRun();
     clearDetail();
     hideProgress();
     clearError();
+    resetDrafts();
+    state.batches = [];
+    renderList();
     applyVisibility();
-    if (isAnalyst()) reload();
+    /* applyVisibility 只在"隐藏 → 显示"时自动 reload；一直在显示时这里补一次 */
+    if (isAnalyst() && wasVisible) reload();
   }
 })();

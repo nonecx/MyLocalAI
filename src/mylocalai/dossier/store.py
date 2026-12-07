@@ -30,7 +30,7 @@ logger = logging.getLogger("mylocalai.dossier.store")
 __all__ = ["SCHEMA_VERSION", "DEFAULT_DB_PATH", "connect", "migrate",
            "DossierStore", "default_db_path", "title_similarity"]
 
-SCHEMA_VERSION = 13
+SCHEMA_VERSION = 14
 
 #: 顺序迁移：索引 i 的脚本把库从版本 i 升到 i+1。永不修改已发布的条目，只允许追加。
 MIGRATIONS: List[str] = [
@@ -434,6 +434,31 @@ MIGRATIONS: List[str] = [
     ALTER TABLE feed_entries ADD COLUMN deep_status TEXT NOT NULL DEFAULT '';
     ALTER TABLE feed_entries ADD COLUMN deep_reason TEXT NOT NULL DEFAULT '';
     """,
+    # v14：隐私生命周期 + 会话成本（2026-12-06，修复计划 0.1/0.3/2.1）。
+    #   - batch_items.raw_input_expires_at：批次材料原文的 raw-input 到期时间。
+    #     旧行留 NULL（历史数据不追溯改写；是否清理由显式清理入口按"已到期"决定，
+    #     旧行没有到期时间即视为未到期、不静默删除）。
+    #   - turn_costs：每轮成本明细（route/tool/narration/summary 各段 requests/tokens），
+    #     (session_id, turn_id) 唯一 —— 同一轮重复记录是 upsert 覆盖，不新增行。
+    #     旧会话没有本表行即"旧口径不完整"，读取侧标 complete=false，不补造数字。
+    """
+    ALTER TABLE batch_items ADD COLUMN raw_input_expires_at TEXT;
+    CREATE INDEX IF NOT EXISTS idx_batch_items_input_expiry
+        ON batch_items(raw_input_expires_at);
+    CREATE TABLE IF NOT EXISTS turn_costs (
+        id         INTEGER PRIMARY KEY AUTOINCREMENT,
+        session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+        turn_id    TEXT NOT NULL DEFAULT '',
+        segments   TEXT NOT NULL DEFAULT '{}',
+        requests   INTEGER NOT NULL DEFAULT 0,
+        tokens     INTEGER NOT NULL DEFAULT 0,
+        complete   INTEGER NOT NULL DEFAULT 1,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        UNIQUE (session_id, turn_id)
+    );
+    CREATE INDEX IF NOT EXISTS idx_turn_costs_session ON turn_costs(session_id, id);
+    """,
 ]
 
 
@@ -497,6 +522,63 @@ def _load(raw: Any, default: Any) -> Any:
         return json.loads(raw)
     except (TypeError, ValueError):
         return default
+
+
+# ---------------------------------------------------------------------------
+# 隐私清理（修复契约第 3 节）：类别 → 表/列清单
+# ---------------------------------------------------------------------------
+#: 已到期即清空的 (类别, 表, 列, 到期列)。只清"到期列非空且 <= now"的行，
+#: 清空内容同时把到期列置 NULL（幂等：第二次执行不再命中）。
+CLEANUP_CLEAR_TARGETS = (
+    ("raw_input", "dossiers", "input_text", "raw_input_expires_at"),
+    ("raw_input", "sessions", "title", "raw_input_expires_at"),
+    ("raw_input", "messages", "content", "raw_input_expires_at"),
+    ("raw_input", "tool_runs", "args", "input_expires_at"),
+    ("raw_input", "batch_items", "raw_text", "raw_input_expires_at"),
+    ("external_cache", "evidence_entries", "snippet", "cache_expires_at"),
+    ("results", "messages", "content", "result_expires_at"),
+    ("results", "tool_runs", "args", "result_expires_at"),
+)
+#: results 类别的"结果行"：到期即整行删除（级联删结论/证据等挂靠行）。
+CLEANUP_RESULT_DELETE = ("results", "dossiers", "result_expires_at")
+#: 各列清空后的落库值（args 是 JSON 列，清成空对象保持形状）。
+_CLEANUP_EMPTY = {"args": "{}"}
+#: 清理类别（与 core.privacy.DATA_CATEGORIES 同口径；本模块不 import core，避免
+#: 依赖方向上的无谓耦合，由测试对拍两处一致）。
+_CLEANUP_CATEGORIES = ("raw_input", "external_cache", "results")
+
+
+def _cleanup_categories(categories: Optional[Iterable[str]]) -> List[str]:
+    """归一 category 参数：None=全部；未知类别/非序列 → ValueError（web 转 400）。"""
+    if categories is None:
+        return list(_CLEANUP_CATEGORIES)
+    if isinstance(categories, (str, bytes)):
+        raise ValueError("categories 必须是类别数组（如 [\"raw_input\"]）")
+    try:
+        raw_items = list(categories)
+    except TypeError as exc:
+        raise ValueError("categories 必须是类别数组（如 [\"raw_input\"]）") from exc
+    out: List[str] = []
+    for item in raw_items:
+        category = str(item or "")
+        if category not in _CLEANUP_CATEGORIES:
+            raise ValueError(f"未知清理类别: {item!r}（可选 raw_input / external_cache / results）")
+        if category not in out:
+            out.append(category)
+    return out
+
+
+def _cleanup_now(now: Optional[str]) -> tuple[str, str]:
+    """校验 now（必须带时区）→ (as_of 原文, UTC 归一化的比较基准)。"""
+    from datetime import datetime, timezone
+    current = _now() if now is None else str(now)
+    try:
+        parsed = datetime.fromisoformat(current.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise ValueError("now must be an ISO-8601 timestamp") from exc
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        raise ValueError("now must include timezone")
+    return current, parsed.astimezone(timezone.utc).isoformat(timespec="seconds")
 
 
 # ---------------------------------------------------------------------------
@@ -843,20 +925,14 @@ class DossierStore:
         """Idempotently purge expired data by category; preserve other categories.
 
         Result expiry deletes the dossier and cascaded result rows. Raw-input expiry
-        clears only dossier input_text and user message content. External-cache expiry
-        clears only evidence snippets, retaining source/stance metadata. Physical WAL
-        and backup reclamation remains an operator retention/checkpoint responsibility.
+        clears dossier input_text, session title, user message content, tool args and
+        batch material raw_text. External-cache expiry clears only evidence snippets,
+        retaining source/stance metadata. Physical WAL and backup reclamation remains
+        an operator retention/checkpoint responsibility.
         """
-        from datetime import datetime, timezone
-        current = _now() if now is None else str(now)
-        try:
-            parsed = datetime.fromisoformat(current.replace("Z", "+00:00"))
-        except ValueError as exc:
-            raise ValueError("now must be an ISO-8601 timestamp") from exc
-        if parsed.tzinfo is None or parsed.utcoffset() is None:
-            raise ValueError("now must include timezone")
-        current_utc = parsed.astimezone(timezone.utc).isoformat(timespec="seconds")
-        stats = {"results_deleted": 0, "input_rows_cleared": 0, "cache_rows_cleared": 0}
+        _current, current_utc = _cleanup_now(now)
+        stats = {"results_deleted": 0, "input_rows_cleared": 0,
+                 "batch_input_rows_cleared": 0, "cache_rows_cleared": 0}
         with self._lock, self._conn:
             cur = self._conn.execute(
                 "DELETE FROM dossiers WHERE result_expires_at IS NOT NULL "
@@ -876,7 +952,7 @@ class DossierStore:
                 (current_utc,))
             stats["input_rows_cleared"] += cur.rowcount
             cur = self._conn.execute(
-                "UPDATE sessions SET raw_input_expires_at=NULL "
+                "UPDATE sessions SET title='', raw_input_expires_at=NULL "
                 "WHERE raw_input_expires_at IS NOT NULL "
                 "AND julianday(replace(raw_input_expires_at, 'Z', '+00:00')) <= julianday(?)",
                 (current_utc,))
@@ -905,7 +981,114 @@ class DossierStore:
                 "AND julianday(replace(cache_expires_at, 'Z', '+00:00')) <= julianday(?)",
                 (current_utc,))
             stats["cache_rows_cleared"] = cur.rowcount
+            # BUG-01：批次材料原文此前不参与到期清理，关闭保存开关也无法回收。
+            # 旧库可能缺列（未迁到 v14 的手工库）——缺失即跳过，不 500。
+            if _column_exists(self._conn, "batch_items", "raw_text") and \
+                    _column_exists(self._conn, "batch_items", "raw_input_expires_at"):
+                cur = self._conn.execute(
+                    "UPDATE batch_items SET raw_text='', raw_input_expires_at=NULL "
+                    "WHERE raw_input_expires_at IS NOT NULL "
+                    "AND julianday(replace(raw_input_expires_at, 'Z', '+00:00')) <= julianday(?)",
+                    (current_utc,))
+                stats["batch_input_rows_cleared"] += cur.rowcount
         return stats
+
+    # ---- 隐私清理预览 / 执行（修复契约第 3 节；逐表计数、只清到期行、幂等） ----
+
+    def _cleanup_counts(self, current_utc: str, categories: List[str]):
+        """扫一遍到期行（不改数据）→ (tables, totals, skipped)。逐表缺表/缺列即跳过。"""
+        tables: List[Dict[str, Any]] = []
+        skipped: List[Dict[str, str]] = []
+        totals = {category: 0 for category in categories}
+
+        def _missing(table: str, *columns: str) -> bool:
+            return (not _table_exists(self._conn, table)
+                    or any(not _column_exists(self._conn, table, column) for column in columns))
+
+        for category, table, column, expiry in CLEANUP_CLEAR_TARGETS:
+            if category not in categories:
+                continue
+            if _missing(table, column, expiry):
+                skipped.append({"table": table, "column": column, "category": category,
+                                "reason": "旧库缺表或缺列，已跳过"})
+                continue
+            expired = self._conn.execute(
+                f'SELECT COUNT(*) AS n FROM "{table}" WHERE "{expiry}" IS NOT NULL '
+                f"AND julianday(replace(\"{expiry}\", 'Z', '+00:00')) <= julianday(?)",
+                (current_utc,)).fetchone()["n"]
+            total = self._conn.execute(f'SELECT COUNT(*) AS n FROM "{table}"').fetchone()["n"]
+            tables.append({"table": table, "column": column, "category": category,
+                           "expired_rows": int(expired), "total_rows": int(total)})
+            totals[category] += int(expired)
+        category, table, expiry = CLEANUP_RESULT_DELETE
+        if category in categories:
+            if _missing(table, expiry):
+                skipped.append({"table": table, "column": "result", "category": category,
+                                "reason": "旧库缺表或缺列，已跳过"})
+            else:
+                expired = self._conn.execute(
+                    f'SELECT COUNT(*) AS n FROM "{table}" WHERE "{expiry}" IS NOT NULL '
+                    f"AND julianday(replace(\"{expiry}\", 'Z', '+00:00')) <= julianday(?)",
+                    (current_utc,)).fetchone()["n"]
+                total = self._conn.execute(f'SELECT COUNT(*) AS n FROM "{table}"').fetchone()["n"]
+                tables.append({"table": table, "column": "result", "category": category,
+                               "expired_rows": int(expired), "total_rows": int(total)})
+                totals[category] += int(expired)
+        return tables, totals, skipped
+
+    def cleanup_preview(self, *, now: Optional[str] = None,
+                        categories: Optional[Iterable[str]] = None) -> Dict[str, Any]:
+        """隐私清理预览（dry_run）：返回逐表 `expired_rows/total_rows` 与分类合计。
+
+        只读：不删行、不清内容、不建/删表。旧库缺表/缺列的表进入 `skipped`
+        而非报错；`categories` 未知 → ValueError（web 层转 400）。
+        """
+        as_of, current_utc = _cleanup_now(now)
+        selected = _cleanup_categories(categories)
+        with self._lock:
+            tables, totals, skipped = self._cleanup_counts(current_utc, selected)
+        return {"as_of": as_of, "dry_run": True, "tables": tables,
+                "totals": totals, "skipped": skipped}
+
+    def cleanup_expired(self, *, now: Optional[str] = None,
+                        categories: Optional[Iterable[str]] = None) -> Dict[str, Any]:
+        """执行隐私清理：只清已到期行，幂等（第二次全 0），不删库/WAL。
+
+        返回与 cleanup_preview 同结构（`dry_run=False`）+ `removed`（逐表实际
+        清理行数；同一张表跨类别命中时相加）。执行前先做一次同口径预览：`tables`
+        里的 `expired_rows` 是"执行前目标数"，便于前端对账。
+        """
+        as_of, current_utc = _cleanup_now(now)
+        selected = _cleanup_categories(categories)
+        with self._lock, self._conn:
+            tables, totals, skipped = self._cleanup_counts(current_utc, selected)
+            removed: Dict[str, int] = {}
+            for category, table, column, expiry in CLEANUP_CLEAR_TARGETS:
+                if category not in selected:
+                    continue
+                if not (_table_exists(self._conn, table)
+                        and _column_exists(self._conn, table, column)
+                        and _column_exists(self._conn, table, expiry)):
+                    continue
+                empty = _CLEANUP_EMPTY.get(column, "")
+                cur = self._conn.execute(
+                    f'UPDATE "{table}" SET "{column}" = ?, "{expiry}" = NULL '
+                    f'WHERE "{expiry}" IS NOT NULL '
+                    f"AND julianday(replace(\"{expiry}\", 'Z', '+00:00')) <= julianday(?)",
+                    (empty, current_utc))
+                removed[table] = removed.get(table, 0) + cur.rowcount
+            # results 的"结果行"整行删除放最后：先清挂靠列，removed 计数才与预览对得上。
+            category, table, expiry = CLEANUP_RESULT_DELETE
+            if category in selected and _table_exists(self._conn, table) \
+                    and _column_exists(self._conn, table, expiry):
+                cur = self._conn.execute(
+                    f'DELETE FROM "{table}" WHERE "{expiry}" IS NOT NULL '
+                    f"AND julianday(replace(\"{expiry}\", 'Z', '+00:00')) <= julianday(?)",
+                    (current_utc,))
+                removed[table] = removed.get(table, 0) + cur.rowcount
+        return {"as_of": as_of, "dry_run": False, "tables": tables,
+                "totals": totals, "removed": removed, "skipped": skipped}
+
 
     # ---- 结论（版本化） ----
 

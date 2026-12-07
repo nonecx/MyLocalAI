@@ -21,7 +21,7 @@ from datetime import datetime
 from typing import Any, Dict, List, Optional
 
 from mylocalai.core.card import derive_card
-from mylocalai.core.privacy import PrivacyPreferences, load_preferences
+from mylocalai.core.privacy import PrivacyPreferences, current_preferences
 from mylocalai.dossier.store import DossierStore
 
 __all__ = ["DossierService"]
@@ -126,22 +126,38 @@ def _attention_row(entries: List[Dict[str, Any]], as_of: str,
 
 
 class DossierService:
-    """档案域编排门面（store 之上的业务语义层）。"""
+    """档案域编排门面（store 之上的业务语义层）。
+
+    隐私新鲜度（N3 / BUG-06）：`privacy=` 是调用方显式注入的快照或测试替身
+    （传入即恒用）；**未传时每个写决策点现取 `current_preferences()`**——隐私 PUT
+    之后下一笔写入立刻按新策略执行，不需要重建服务/重启进程。
+    """
 
     def __init__(self, store: Optional[DossierStore] = None,
                  privacy: Optional[PrivacyPreferences] = None) -> None:
         self.store = store or DossierStore()
-        self.privacy = privacy or load_preferences()
+        self._privacy_override = privacy
 
     def close(self) -> None:
         self.store.close()
 
+    def _current_privacy(self) -> PrivacyPreferences:
+        """写决策点的偏好现取（显式注入优先；否则按文件签名刷新）。"""
+        return self._privacy_override if self._privacy_override is not None \
+            else current_preferences()
+
+    @property
+    def privacy(self) -> PrivacyPreferences:
+        """当前偏好快照（只读视图；每次访问都按新鲜度缓存刷新，不是构造时快照）。"""
+        return self._current_privacy()
+
     def _require_results_enabled(self) -> None:
-        if not self.privacy.result_allowed():
+        if not self._current_privacy().result_allowed():
             raise PermissionError("核查结果保存未启用")
 
     def _result_expiry_days(self) -> Optional[int]:
-        return self.privacy.retention_days("results") if self.privacy.result_allowed() else None
+        prefs = self._current_privacy()
+        return prefs.retention_days("results") if prefs.result_allowed() else None
 
     # ---- 建档 ----
 
@@ -154,10 +170,11 @@ class DossierService:
         激活档案——对话路径由 loop 显式传入会话所属档案（切过档案后往回发消息，
         档案仍归原会话的工作区，不跟着激活态跑）。
         """
-        if not self.privacy.result_allowed():
+        prefs = self._current_privacy()
+        if not prefs.result_allowed():
             return None
         original = str(text or "")
-        save_raw_input = self.privacy.raw_input_allowed()
+        save_raw_input = prefs.raw_input_allowed()
         input_text = original if save_raw_input else ""
         saved_claim = str(claim_excerpt or "")
         title_source = saved_claim or input_text
@@ -166,9 +183,9 @@ class DossierService:
         return self.store.create_dossier(
             title, input_text, input_kind=input_kind, claim_excerpt=saved_claim,
             save_result=True,
-            result_retention_days=self.privacy.retention_days("results"),
+            result_retention_days=prefs.retention_days("results"),
             save_raw_input=bool(input_text),
-            raw_input_retention_days=(self.privacy.retention_days("raw_input")
+            raw_input_retention_days=(prefs.retention_days("raw_input")
                                       if input_text else None),
             profile_id=profile_id)
 
@@ -185,7 +202,8 @@ class DossierService:
         独立兜底，成功时不加任何新键，失败只附加 "markers_error"。
         """
         out: Dict[str, Any] = {"version": None, "card": None, "batch": None}
-        if not self.privacy.result_allowed():
+        prefs = self._current_privacy()
+        if not prefs.result_allowed():
             return {**out, "not_saved": True, "reason": "results_saving_disabled"}
         try:
             book = result.get("evidence_book") or {}
@@ -196,9 +214,9 @@ class DossierService:
                 batch = max(int(r.get("batch", 1)) for r in prev) + 1
             self.store.add_evidence(
                 dossier_id, batch, entries,
-                save_external_cache=self.privacy.cache_allowed(),
-                cache_retention_days=(self.privacy.retention_days("external_cache")
-                                      if self.privacy.cache_allowed() else None))
+                save_external_cache=prefs.cache_allowed(),
+                cache_retention_days=(prefs.retention_days("external_cache")
+                                      if prefs.cache_allowed() else None))
             out["batch"] = batch
 
             card = derive_card(result, entries, as_of=_now_iso())
@@ -210,7 +228,7 @@ class DossierService:
                 evidence_sufficiency=card["evidence_sufficiency"],
                 as_of=card["as_of"],
                 recheck_conditions=card["recheck_conditions"],
-                result_retention_days=self.privacy.retention_days("results"),
+                result_retention_days=prefs.retention_days("results"),
                  raw_verdict={k: result.get(k) for k in
                              ("label", "risk_score", "signals", "speech_tier", "confidence")
                              if k in result},
@@ -244,8 +262,10 @@ class DossierService:
         if out.get("version") is not None:
             try:
                 dossier = self.store.get_dossier(dossier_id) or {}
+                # 原文扫描跟随写入时的策略：关闭 raw-input 时不拿输入文本去扫描
+                # （扫描结果虽只是特征分数，但输入本身不应在关闭后被再次读取利用）。
                 input_text = (str(dossier.get("input_text") or "")
-                              if self.privacy.raw_input_allowed() else "")
+                              if prefs.raw_input_allowed() else "")
                 if input_text:
                     from mylocalai.rumor.patterns import scan_markers
                     self.store.record_markers(dossier_id, scan_markers(input_text))
@@ -257,6 +277,7 @@ class DossierService:
                                duration_s: float = 0.0) -> Dict[str, Any]:
         """classic（言论土壤）结果建档：四档结论为标签，无风险分，无证据本。"""
         self._require_results_enabled()
+        prefs = self._current_privacy()
         out: Dict[str, Any] = {"version": None, "card": None}
         try:
             conclusion = str(result.get("conclusion", ""))
@@ -266,7 +287,7 @@ class DossierService:
                 confidence=card["confidence"],
                 evidence_sufficiency=card["evidence_sufficiency"],
                 as_of=card["as_of"], recheck_conditions=card["recheck_conditions"],
-                result_retention_days=self.privacy.retention_days("results"),
+                result_retention_days=prefs.retention_days("results"),
                  raw_verdict={k: result.get(k) for k in
                              ("emotion", "attack", "logic", "conclusion") if k in result})
             out["version"] = version

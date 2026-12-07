@@ -151,16 +151,81 @@ def _fetch_url_text(url: str) -> tuple[Optional[str], str]:
     return text, ""
 
 
+def _runtime_items_by_position(items: Optional[List[Dict[str, Any]]]) -> Dict[int, Dict[str, Any]]:
+    """运行期材料 → {position: item}。request 形状是 [{text,url}]（无 position 时按序）。"""
+    mapping: Dict[int, Dict[str, Any]] = {}
+    for index, raw in enumerate(items or []):
+        if not isinstance(raw, dict):
+            continue
+        position = raw.get("position", index)
+        try:
+            position = int(position)
+        except (TypeError, ValueError):
+            position = index
+        mapping[position] = raw
+    return mapping
+
+
+def _effective_items(stored: List[Dict[str, Any]],
+                     runtime: Dict[int, Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """库内条目 + 运行期材料合并出"本条要分析什么"（不回写 raw_text）。
+
+    原始输入保存关闭时库内 raw_text 为空是**预期状态**：正文只在本次运行的内存
+    里（runtime 由 web 层从请求带进来），分析完即弃；这里把有效正文放在
+    `_effective_text` 上，绝不写回 batch_items。
+    """
+    merged: List[Dict[str, Any]] = []
+    for index, row in enumerate(stored or []):
+        item = dict(row) if isinstance(row, dict) else {}
+        position = item.get("position", index)
+        try:
+            position = int(position)
+        except (TypeError, ValueError):
+            position = index
+        extra = runtime.get(position) or runtime.get(index) or {}
+        text = str(item.get("raw_text") or "").strip() or str(extra.get("text") or "").strip()
+        url = str(item.get("url") or "").strip() or str(extra.get("url") or "").strip()
+        item["_effective_text"] = text
+        item["_effective_url"] = url
+        merged.append(item)
+    return merged
+
+
+def _usage_instrumented():
+    """取线程本地用量计量函数（N10）；不可用返回 (None, None) 由调用方兜底。"""
+    try:
+        from mylocalai.llm.llm_client import usage_mark, usage_since
+        return usage_mark, usage_since
+    except Exception:  # noqa: BLE001  计量面不可用按旧降级口径
+        return None, None
+
+
 def run_batch(batch_id: int, *, store: Any, dossiers: Any, services: Dict[str, Any],
               events: Any = None, cancel_check: Optional[Callable[[], bool]] = None,
               rules: Optional[Dict[str, Any]] = None,
-              profile_id: Optional[int] = None) -> Dict[str, Any]:
-    """跑完一个批次：逐条核查 + 汇总 + 卡片。永不抛；返回批次结果 dict。"""
+              profile_id: Optional[int] = None,
+              items: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
+    """跑完一个批次：逐条核查 + 汇总 + 卡片。永不抛；返回批次结果 dict。
+
+    items（可选）：**运行期材料**，每项 {"position"?, "text", "url"}。raw_input
+    关闭时 material 正文不落库，web 层把请求里的内存 items 原样传进来；None 时才
+    从 store 读（已有落库正文的批次与既有测试路径行为不变）。库内 raw_text 为空
+    是预期状态，**绝不回填**——分析只在内存/参数里用，处理完即弃。
+    """
     from mylocalai.dossier import batch_summary
 
     cfg = _cfg(rules)
-    items = store.items(int(batch_id))
+    stored_items = store.items(int(batch_id))
+    runtime_items = _runtime_items_by_position(items)
+    work_items = _effective_items(stored_items, runtime_items)
     batch = store.get_batch(int(batch_id)) or {}
+    # raw_input 关闭时不要尝试把正文写回 batch_items（BatchStore 内部也会拦一道；
+    # 这里先判一次是为了让"不回填"在编排层也可审计）。偏好读失败 → fail-closed 不落。
+    try:
+        from mylocalai.core.privacy import current_preferences
+        save_raw_text = bool(current_preferences().raw_input_allowed())
+    except Exception:  # noqa: BLE001  偏好不可读即保守不保存
+        save_raw_text = False
     # services 可能是 dict（测试 stub）或 loop 的 _ServiceBox（只有 __getitem__）——
     # 统一按 __getitem__ 取，取不到按"未装配"降级，绝不猜一个服务。
     try:
@@ -183,21 +248,23 @@ def run_batch(batch_id: int, *, store: Any, dossiers: Any, services: Dict[str, A
         except Exception:  # noqa: BLE001
             return False
 
-    # R7：进程级真实用量计数器的段前快照（llm_client.usage_snapshot，与 loop.py
-    # 成本汇总同款读法）。计数面不可用（导入/读取失败）退回 0 起点——段后差值
-    # 自然为 0，与既有"如实降级"口径一致。
+    usage_mark_fn, usage_since_fn = _usage_instrumented()
+    # 旧环境兜底口径（usage_mark 不可用）：进程级段前快照。仅在计量面缺失时使用。
     cost_before = {"requests": 0, "tokens": 0}
-    try:
-        from mylocalai.llm.llm_client import usage_snapshot
-        cost_before = dict(usage_snapshot())
-    except Exception:  # noqa: BLE001  计数面不可用不影响编排
-        cost_before = {"requests": 0, "tokens": 0}
+    if usage_mark_fn is None:
+        try:
+            from mylocalai.llm.llm_client import usage_snapshot
+            cost_before = dict(usage_snapshot())
+        except Exception:  # noqa: BLE001  计数面不可用不影响编排
+            cost_before = {"requests": 0, "tokens": 0}
+    # 每条的分析成本（请求/令牌）：summary 的 requests/tokens 就是它的求和，可对拍。
+    costs_by_position: Dict[int, Dict[str, int]] = {}
 
-    # 同源预分组（raw_text 可能还是空——URL 条目此时未抓取；用 url 兜底参与分组）
+    # 同源预分组（用有效正文；关闭保存时正文来自运行期内存参数，不落库）
     group_ids = group_similar(
-        [str(it.get("raw_text") or it.get("url") or "") for it in items],
+        [str(it.get("_effective_text") or it.get("_effective_url") or "") for it in work_items],
         threshold=float(cfg["similarity_threshold"]))
-    for it, gid in zip(items, group_ids):
+    for it, gid in zip(work_items, group_ids):
         if gid:
             store.update_item(int(it["id"]), group_id=int(gid))
 
@@ -208,7 +275,8 @@ def run_batch(batch_id: int, *, store: Any, dossiers: Any, services: Dict[str, A
     total_deadline = time.monotonic() + float(cfg["deadline_s"])
     item_deadline_s = float(cfg["item_deadline_s"])
 
-    for index, it in enumerate(items):
+    for index, it in enumerate(work_items):
+        position = int(it.get("position", index))
         if cancelled():
             store.update_item(int(it["id"]), status="not_run", error="批次已取消")
             not_run += 1
@@ -220,23 +288,24 @@ def run_batch(batch_id: int, *, store: Any, dossiers: Any, services: Dict[str, A
             continue
 
         store.update_item(int(it["id"]), status="running")
-        emit("progress", done=index, total=len(items), position=index, status="running")
+        emit("progress", done=index, total=len(work_items), position=index, status="running")
 
-        text = str(it.get("raw_text") or "").strip()
-        if not text and str(it.get("url") or "").strip():
-            text, fetch_error = _fetch_url_text(str(it.get("url")))
+        text = str(it.get("_effective_text") or "").strip()
+        if not text and str(it.get("_effective_url") or "").strip():
+            text, fetch_error = _fetch_url_text(str(it.get("_effective_url")))
             if text:
-                store.update_item(int(it["id"]), raw_text=text[:cfg["max_item_chars"]])
+                if save_raw_text:
+                    store.update_item(int(it["id"]), raw_text=text[:cfg["max_item_chars"]])
             else:
                 store.update_item(int(it["id"]), status="blocked", error=fetch_error)
                 blocked += 1
-                emit("progress", done=index + 1, total=len(items), position=index,
+                emit("progress", done=index + 1, total=len(work_items), position=index,
                      status="blocked")
                 continue
         if not text:
             store.update_item(int(it["id"]), status="error", error="材料内容为空")
             failed += 1
-            emit("progress", done=index + 1, total=len(items), position=index,
+            emit("progress", done=index + 1, total=len(work_items), position=index,
                  status="error")
             continue
         if len(text) > cfg["max_item_chars"]:
@@ -245,10 +314,11 @@ def run_batch(batch_id: int, *, store: Any, dossiers: Any, services: Dict[str, A
         if verify is None:
             store.update_item(int(it["id"]), status="error", error="核查服务未装配")
             failed += 1
-            emit("progress", done=index + 1, total=len(items), position=index,
+            emit("progress", done=index + 1, total=len(work_items), position=index,
                  status="error")
             continue
 
+        mark = usage_mark_fn() if usage_mark_fn is not None else None
         try:
             # 条目级预算：嵌套进本线程的 deadline scope（取更紧者）
             with llm_cache.deadline_scope_at(time.monotonic() + item_deadline_s):
@@ -259,11 +329,18 @@ def run_batch(batch_id: int, *, store: Any, dossiers: Any, services: Dict[str, A
             store.update_item(int(it["id"]), status="error",
                               error=f"{type(exc).__name__}: {exc}")
             failed += 1
-            emit("progress", done=index + 1, total=len(items), position=index,
+            emit("progress", done=index + 1, total=len(work_items), position=index,
                  status="error")
             continue
         if not isinstance(result, dict):
             result = {}
+        if usage_since_fn is not None and mark is not None:
+            usage = usage_since_fn(mark)
+        else:
+            usage = {"requests": 0, "tokens": 0}
+        usage = {"requests": max(0, int(usage.get("requests") or 0)),
+                 "tokens": max(0, int(usage.get("tokens") or 0))}
+        costs_by_position[position] = usage
 
         dossier_id = None
         try:
@@ -275,16 +352,21 @@ def run_batch(batch_id: int, *, store: Any, dossiers: Any, services: Dict[str, A
         version = None
         if dossier_id is not None:
             try:
+                if usage_mark_fn is not None:
+                    requests, tokens = usage["requests"], usage["tokens"]
+                else:
+                    # 计量面缺失：requests 退回旧粗口径 llm_turns，tokens 如实 0。
+                    requests, tokens = int(result.get("llm_turns") or 0), 0
                 rec = dossiers.record_analysis(dossier_id, result, kind="batch",
                                                duration_s=0.0,
-                                               requests=int(result.get("llm_turns") or 0)) or {}
+                                               requests=requests, tokens=tokens) or {}
                 version = rec.get("version")
             except Exception:  # noqa: BLE001  落库失败照常出该条结论
                 version = None
         store.update_item(int(it["id"]), status="ok", label=label, risk_score=risk,
                           dossier_id=dossier_id)
         ok += 1
-        emit("progress", done=index + 1, total=len(items), position=index,
+        emit("progress", done=index + 1, total=len(work_items), position=index,
              status="ok", label=label, dossier_id=dossier_id, version=version)
 
     items = store.items(int(batch_id))
@@ -307,20 +389,29 @@ def run_batch(batch_id: int, *, store: Any, dossiers: Any, services: Dict[str, A
             except Exception:  # noqa: BLE001  证据读不到不影响主汇总
                 evidence_by_dossier = None
     summary = batch_summary.summarize(items, evidence_by_dossier=evidence_by_dossier)
-    # R7：段后快照与段前的差值 = 本批次真实用量（缓存命中不计数、提供方不回
-    # usage 时如实为 0——与 record_usage 的口径一致，绝不按字数估算）。这里先
-    # 算好并入 summary 落库：完结批次刷新后的 SSE 重放 done 事件也如实带成本。
-    cost = {"requests": 0, "tokens": 0}
-    try:
-        from mylocalai.llm.llm_client import usage_snapshot
-        after = usage_snapshot()
-        cost = {"requests": max(0, int(after.get("requests", 0))
-                                - int(cost_before.get("requests", 0))),
-                "tokens": max(0, int(after.get("tokens", 0))
-                              - int(cost_before.get("tokens", 0)))}
-    except Exception:  # noqa: BLE001  计数面不可用：如实退 0（既有降级口径）
+    # BUG-07/21：批次成本 = 各条目分析成本之和（与每条 analysis_runs 的
+    # requests/tokens 同源可对拍）。计量面不可用（旧环境）才退回进程级段前/段后
+    # 差值的旧口径，并标 cost_source=process_delta 如实说明不可逐条对拍。
+    measured = {"requests": sum(c["requests"] for c in costs_by_position.values()),
+                "tokens": sum(c["tokens"] for c in costs_by_position.values())}
+    if usage_mark_fn is not None:
+        cost = dict(measured)
+        cost_source = "items"
+    else:
         cost = {"requests": 0, "tokens": 0}
+        try:
+            from mylocalai.llm.llm_client import usage_snapshot
+            after = usage_snapshot()
+            cost = {"requests": max(0, int(after.get("requests", 0))
+                                    - int(cost_before.get("requests", 0))),
+                    "tokens": max(0, int(after.get("tokens", 0))
+                                  - int(cost_before.get("tokens", 0)))}
+        except Exception:  # noqa: BLE001  计数面不可用：如实退 0（既有降级口径）
+            cost = {"requests": 0, "tokens": 0}
+        cost_source = "process_delta"
     summary["cost"] = dict(cost)
+    summary["cost_source"] = cost_source
+
     # R5：blocked 与 failed 分列落库（failed_count 只记条目 error），blocked 走
     # summary JSON（BatchStore 读侧派生 blocked_count，表结构不动）。
     counts = {"ok": summary["ok"], "failed": summary["failed"],

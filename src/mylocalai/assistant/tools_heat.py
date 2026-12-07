@@ -56,10 +56,17 @@ def _heat_card(detail: Dict[str, Any], as_of: str) -> Dict[str, Any]:
 
 
 def _heat_digest(topic: str, detail: Dict[str, Any], card: Dict[str, Any]) -> str:
+    """热度摘要（卡片同源字段）：公式依据/参数/as_of 三处口径必须与卡片一致。
+
+    as_of 直接取 card["as_of"]（与卡片同一个字符串），x/y/z/score 同样取卡片值——
+    digest、本地回复、卡片三处不各算各的（BUG-19 一致性要求）。
+    """
     lines = [f"[热度评估] 话题：{topic}"]
     lines.append(f"- 关注度 E = {card['score']:.2f}/100（档位：{card['band'] or '未知'}；"
                  f"参数档 {card['profile'] or '默认'}；attention 纯函数，大模型不参与）")
+    lines.append(f"- 公式依据：attention.score_detail 确定性公式（零 API、零大模型）")
     lines.append(f"- 输入：文章数 x={card['x']:g}，阅读量 y={card['y']:g}，留言量 z={card['z']:g}")
+    lines.append(f"- 评估时间 as_of：{card['as_of']}")
     if card["proxy_flags"]:
         lines.append("- 口径标注（代理/估计值）：" + "、".join(card["proxy_flags"]))
     if card["degraded"]:
@@ -67,6 +74,21 @@ def _heat_digest(topic: str, detail: Dict[str, Any], card: Dict[str, Any]) -> st
                                         or "取数不完整，分数仅供参考"))
     if detail.get("quality"):
         lines.append(f"- 取数质量：{detail.get('quality')}")
+    return "\n".join(lines)
+
+
+def _heat_local_reply(card: Dict[str, Any], digest: str) -> str:
+    """零 LLM 快车道回复（BUG-19）：本地模板组织，不进入 loop 的 _narrate。
+
+    回复直接内嵌同源 digest（公式依据/参数/as_of 与卡片逐字段一致），并额外点明
+    "未调用大模型"这一成本口径事实；任何字段都不重算，避免三处口径分叉。
+    """
+    lines = [
+        "已按关注度公式直接算出结果（全程本地计算，未调用任何大模型）：",
+        digest,
+        f"- 用法提示：这份结果只反映参数推算的关注度（{card['band'] or '未知'}档），"
+        "不代表真假判断；需要判断说法真伪请直接说给我听。",
+    ]
     return "\n".join(lines)
 
 
@@ -108,6 +130,10 @@ def _compute_heat(ctx: Any, x: float, y: float, z: float) -> Dict[str, Any]:
 
     x/y/z 已经过 registry.xyz_param 校验（非负有限数），heat_formula 服务内部
     （attention.score_detail）还有第二层类型防御——两层一致才放行。
+
+    BUG-19 零 LLM 快车道：返回 `local_reply`（本地模板，内嵌同源 digest）——
+    loop 见到它就不再调叙述模型，整轮 requests=0/tokens=0；卡片、digest、
+    回复的公式依据/参数/as_of 全部来自同一份 card，三处口径不许分叉。
     """
     detail = ctx.services["heat_formula"](float(x), float(y), float(z))
     if not isinstance(detail, dict) or not detail:
@@ -115,7 +141,9 @@ def _compute_heat(ctx: Any, x: float, y: float, z: float) -> Dict[str, Any]:
                   "profile": "", "proxy_flags": [], "degraded": True,
                   "error": "公式服务无输出"}
     card = _heat_card(detail, _now_iso())
-    return {"ok": True, "card": card, "digest": _heat_digest("给定 x/y/z 的直算", detail, card),
+    digest = _heat_digest("给定 x/y/z 的直算", detail, card)
+    return {"ok": True, "card": card, "digest": digest,
+            "local_reply": _heat_local_reply(card, digest),
             "cost": {"requests": 0, "tokens": 0},
             "dossier_id": None, "degraded": bool(detail.get("degraded")),
             "score": card["score"], "band": card["band"],

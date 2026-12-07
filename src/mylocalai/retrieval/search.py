@@ -6,8 +6,10 @@
     连续请求会触发验证码（302 跳 wappass.baidu.com）→ 备用，触发后降级 30 分钟。
   - 证据以搜索结果摘要为主：很多原文页（公众号、百家号、澎湃）有反爬，全文抓取
     是机会式的，抓不到不影响判定。
-  - fetch_article 做了 SSRF 防护：只允许 http/https、解析主机后拒绝私网/环回/
-    链路本地地址，限制响应大小与超时——搜索结果里的 URL 是外部输入，不能盲信。
+  - fetch_article 做了 SSRF 防护：只允许 http/https、逐跳（含每个重定向目标）解析
+    主机后拒绝私网/环回/链路本地/保留/多播地址，不自动跟随重定向、跳数上限 3，
+    流式分块读取累计到硬字节上限立即停止，所有路径关闭响应——搜索结果里的 URL
+    是外部输入，不能盲信。
   - API 型搜索源（P0-1 检索源结构化升级）：清单外置在 search_sources.json，
     密钥走 key_env 指定的环境变量；enabled + 密钥两者齐备才进默认装配，执行层
     另有 skip_reason → skipped 计数兜底（不报错、不算降级主因）。授权闸与爬虫
@@ -65,8 +67,8 @@ import threading
 import time
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
-from typing import Callable, Dict, List, Optional, Tuple
-from urllib.parse import quote, urldefrag, urlparse
+from typing import Any, Callable, Dict, List, Optional, Tuple
+from urllib.parse import quote, urldefrag, urljoin, urlparse
 
 import requests
 
@@ -86,9 +88,16 @@ _HEADERS = {
 _SEARCH_TIMEOUT = 10          # 搜索请求超时（秒）
 _DEGRADE_SECONDS = 1800.0     # 百度触发验证码后的冷却时长（历史默认；现由 cooldown_seconds 覆盖）
 _FETCH_TIMEOUT = 6            # 原文抓取超时
-_FETCH_MAX_BYTES = 600_000    # 原文抓取大小上限（600KB）
+_FETCH_MAX_BYTES = 600_000    # 原文抓取硬字节上限（600KB）；流式读到即停
 _FETCH_MIN_TEXT = 200         # 提取正文短于此视为反爬页/失败
 _FETCH_MAX_TEXT = 2400        # 存入证据本的正文上限（字符）
+#: 逐跳重定向上限（BUG-12）：每次跳转都按新 URL 重新做 scheme/公网主机校验，
+#: 超过上限直接失败——不自动跟随、不放任链式跳转绕过初始校验。
+_FETCH_MAX_REDIRECTS = 3
+#: 流式读取分块大小（字节）：累计到 _FETCH_MAX_BYTES 立即停止，不整包 materialize。
+_FETCH_CHUNK_BYTES = 64 * 1024
+#: 视为"重定向"的状态码（GET 语义；303 也按 GET 继续）。
+_REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
 # 只抓分级较高的来源：自媒体/UGC 域名反爬最凶、内容也不比摘要更有分量。
 # 具体哪几档可抓由 sources_registry.json 的 fetch_tiers 声明（换行业重命名档位不再静默失效）。
 _FETCH_TIERS = FETCH_TIERS
@@ -1698,39 +1707,200 @@ def _degrade_status(merged: List[SearchResult],
 # 原文抓取（机会式）
 # ===========================================================================
 
+def _addr_is_public(addr: Any) -> bool:
+    """单个 IP 能否作为外发目标（SSRF 口径，BUG-12）。
+
+    拒 loopback / private / link-local / reserved / multicast / unspecified /
+    非全局可路由地址；IPv4-mapped IPv6（如 ``::ffff:127.0.0.1``）按其 IPv4
+    地址判定——这类地址必须等价视为环回并拒绝，IPv6 等价段（::1、fc00::/7、
+    fe80::/10 等）同样在 is_global/is_* 判定里被拒。
+    """
+    try:
+        if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+            addr = addr.ipv4_mapped
+        return bool(addr.is_global and not addr.is_private
+                    and not addr.is_loopback and not addr.is_link_local
+                    and not addr.is_reserved and not addr.is_multicast
+                    and not addr.is_unspecified)
+    except (AttributeError, ValueError):
+        return False
+
+
 def _host_is_public(host: str) -> bool:
     """SSRF 防护：解析主机名，所有 IP 都必须是公网地址。解析失败视为不安全。"""
+    text = str(host or "").strip().strip("[]")
+    if not text:
+        return False
     try:
-        addr = ipaddress.ip_address(host)     # host 本身就是 IP
-        return not (addr.is_private or addr.is_loopback or addr.is_link_local
-                    or addr.is_reserved or addr.is_multicast or addr.is_unspecified)
+        return _addr_is_public(ipaddress.ip_address(text))    # host 本身就是 IP
     except ValueError:
         pass
     try:
-        infos = socket.getaddrinfo(host, 443, proto=socket.IPPROTO_TCP)
+        infos = socket.getaddrinfo(text, 443, proto=socket.IPPROTO_TCP)
     except (socket.gaierror, OSError, UnicodeError):
         return False
+    if not infos:
+        return False
     for info in infos:
+        raw = str(info[4][0] if len(info) > 4 else "").split("%", 1)[0]
         try:
-            addr = ipaddress.ip_address(info[4][0])
+            if not _addr_is_public(ipaddress.ip_address(raw)):
+                return False
         except ValueError:
             return False
-        if (addr.is_private or addr.is_loopback or addr.is_link_local
-                or addr.is_reserved or addr.is_multicast or addr.is_unspecified):
-            return False
-    return bool(infos)
+    return True
 
 
-def _decode_html(resp: requests.Response) -> str:
-    """按 声明 → utf-8 → gbk 的顺序解码中文页面。"""
-    raw = resp.content
+def _http_target_host(url: str) -> Optional[str]:
+    """URL → 主机名（仅 http/https 且有主机时返回，否则 None）。"""
+    try:
+        parsed = urlparse(str(url or "").strip())
+    except ValueError:
+        return None
+    if parsed.scheme not in ("http", "https"):
+        return None
+    return parsed.hostname or None
+
+
+@dataclass(frozen=True)
+class _FetchOutcome:
+    """_safe_fetch 的结果（不抛异常；失败时 error 是稳定原因码）。"""
+
+    ok: bool
+    url: str = ""
+    status_code: int = 0
+    body: bytes = b""
+    error: str = ""
+
+
+def _response_header(resp: Any, name: str) -> str:
+    """取响应头（大小写不敏感）；假响应没有 headers 时回退同名属性。"""
+    try:
+        headers = getattr(resp, "headers", None)
+        if headers:
+            for key, value in headers.items():
+                if str(key).lower() == name.lower():
+                    return str(value)
+    except Exception:  # noqa: BLE001  头部畸形不影响读取
+        return ""
+    for attr in (name.lower().replace("-", "_"), name):
+        try:
+            value = getattr(resp, attr)
+        except Exception:  # noqa: BLE001
+            continue
+        if value is not None:
+            return str(value)
+    return ""
+
+
+def _iter_response_chunks(resp: Any):
+    """响应体分块迭代：真响应走流式 iter_content；无该方法的假响应回退整块。"""
+    iterator = getattr(resp, "iter_content", None)
+    if callable(iterator):
+        for chunk in iterator(chunk_size=_FETCH_CHUNK_BYTES):
+            yield chunk
+        return
+    raw = getattr(resp, "content", b"") or b""
+    if raw:
+        yield raw
+
+
+def _safe_fetch(url: str, *, headers: Optional[Dict[str, str]] = None,
+                timeout: float = _FETCH_TIMEOUT,
+                max_bytes: int = _FETCH_MAX_BYTES,
+                max_redirects: int = _FETCH_MAX_REDIRECTS,
+                cancel_check: Optional[Callable[[], bool]] = None) -> _FetchOutcome:
+    """逐跳安全抓取（BUG-12）：不自动跟随重定向 + 每跳校验 + 硬读取上限。
+
+    规则契约：
+      - ``allow_redirects=False``；重定向由本函数手动逐跳处理，每一跳都重新校验
+        scheme ∈ {http,https} 与解析后的主机为公网地址（拒 loopback/private/
+        link-local/reserved/multicast/0.0.0.0/::1 与 IPv6 等价段、IPv4-mapped）；
+      - 跳数上限 ``max_redirects``（默认 3），超过即 ``too_many_redirects``；
+      - 流式分块读取，累计到 ``max_bytes`` **立即停止**（超限 ``too_large``）；
+      - ``Content-Length`` 只用于提前拒绝，绝不作为可信长度（无该头或偏小时
+        仍按实际累计字节截断）；
+      - 成功/超限/异常/取消所有路径都在 finally 关闭响应。
+    失败不抛异常，返回带 error 原因码的 _FetchOutcome，由调用方映射展示文案。
+    """
+    current = str(url or "").strip()
+    hops = 0
+    while True:
+        host = _http_target_host(current)
+        if host is None:
+            return _FetchOutcome(False, current, error="url_invalid")
+        if not _host_is_public(host):
+            return _FetchOutcome(False, current, error="host_not_public")
+        try:
+            resp = requests.get(current, headers=headers or _HEADERS,
+                                timeout=timeout, stream=True,
+                                allow_redirects=False)
+        except requests.RequestException as exc:
+            return _FetchOutcome(False, current, error=type(exc).__name__)
+        try:
+            status = int(getattr(resp, "status_code", 0) or 0)
+            if status in _REDIRECT_STATUSES:
+                location = _response_header(resp, "Location").strip()
+                if not location:
+                    return _FetchOutcome(False, current, status,
+                                         error=f"http_{status}")
+                hops += 1
+                if hops > int(max_redirects):
+                    return _FetchOutcome(False, current, status,
+                                         error="too_many_redirects")
+                current = urljoin(current, location)
+                continue
+            if status != 200:
+                return _FetchOutcome(False, current, status, error=f"http_{status}")
+            declared = _response_header(resp, "Content-Length").strip()
+            if declared:
+                try:
+                    if int(declared) > int(max_bytes):
+                        return _FetchOutcome(False, current, status,
+                                             error="too_large")
+                except (TypeError, ValueError):
+                    pass
+            body = bytearray()
+            try:
+                for chunk in _iter_response_chunks(resp):
+                    if cancel_check is not None and cancel_check():
+                        return _FetchOutcome(False, current, status,
+                                             error="cancelled")
+                    if not chunk:
+                        continue
+                    body.extend(chunk)
+                    if len(body) > int(max_bytes):
+                        return _FetchOutcome(False, current, status,
+                                             error="too_large")
+            except requests.RequestException as exc:
+                return _FetchOutcome(False, current, status,
+                                     error=type(exc).__name__)
+            return _FetchOutcome(True, current, status, body=bytes(body))
+        finally:
+            try:
+                resp.close()
+            except Exception:  # noqa: BLE001  关闭失败不掩盖真实结果
+                pass
+
+
+def _decode_html(resp: Any) -> str:
+    """按 声明 → utf-8 → gbk 的顺序解码中文页面。
+
+    接受原始 bytes 或带 ``content`` 属性的响应对象（抓取层已按硬上限截断，
+    这里只再兜一层长度）。
+    """
+    if isinstance(resp, (bytes, bytearray)):
+        raw = bytes(resp)
+    else:
+        raw = bytes(getattr(resp, "content", b"") or b"")
+    raw = raw[:_FETCH_MAX_BYTES]
     m = re.search(rb"charset=[\"']?([\w-]+)", raw[:2048])
     for enc in ([m[1].decode("ascii", "ignore")] if m else []) + ["utf-8", "gbk", "gb18030"]:
         try:
-            return raw[:_FETCH_MAX_BYTES].decode(enc)
+            return raw.decode(enc)
         except (UnicodeDecodeError, LookupError):
             continue
-    return raw[:_FETCH_MAX_BYTES].decode("utf-8", "replace")
+    return raw.decode("utf-8", "replace")
 
 
 def _extract_text(page: str) -> str:
@@ -1747,35 +1917,24 @@ def _extract_text(page: str) -> str:
 def fetch_article(url: str, return_html: bool = False) -> Optional[Dict[str, object]]:
     """抓取一篇文章的正文（机会式：失败返回 None，证据仍以摘要为主）。
 
-    只抓分级为官方/媒体/门户的域名；SSRF 防护 + 大小/超时限制。
+    只抓分级为官方/媒体/门户的域名；抓取走 _safe_fetch——逐跳 SSRF 校验、
+    不自动跟随重定向、跳数/超时/硬字节上限，所有路径关闭响应（BUG-12）。
     return_html=True 时附带截断的原始 HTML，供浏览会话抽取页面内链接。
     """
-    try:
-        parsed = urlparse(url)
-    except ValueError:
-        return None
-    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+    if _http_target_host(url) is None:
         return None
     if classify_domain(url) not in _FETCH_TIERS:
         return None
-    if not _host_is_public(parsed.hostname):
+    outcome = _safe_fetch(url, headers=_HEADERS, timeout=_FETCH_TIMEOUT,
+                          max_bytes=_FETCH_MAX_BYTES)
+    if not outcome.ok:
         return None
-    try:
-        resp = requests.get(url, headers=_HEADERS, timeout=_FETCH_TIMEOUT, stream=True,
-                            allow_redirects=True)
-    except requests.RequestException:
-        return None
-    try:
-        if resp.status_code != 200 or len(resp.content or b"") > _FETCH_MAX_BYTES:
-            return None
-        page = _decode_html(resp)
-    finally:
-        resp.close()
+    page = _decode_html(outcome.body)
     text = _extract_text(page)
     if len(text) < _FETCH_MIN_TEXT:
         return None
     out = {"url": url, "text": text[:_FETCH_MAX_TEXT],
-           "final_url": resp.url if hasattr(resp, "url") else url}
+           "final_url": outcome.url or url}
     if return_html:
         out["html"] = page[:_FETCH_MAX_BYTES]
     return out

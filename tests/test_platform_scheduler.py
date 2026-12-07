@@ -95,22 +95,28 @@ class TestSchedulerLifecycle(unittest.TestCase):
             self.assertTrue(runner.calls)
 
     def test_rules_reloaded_each_round(self):
-        """运行中把开关关掉：循环空转不再巡检（热更新，无需重启）。"""
+        """运行中把开关关掉：跨 interval 不再巡检（热更新，无需重启）。
+
+        BUG-10 修复后 enabled 在**每轮扫描前**重读：关闭后循环只等待+轮询，
+        不再进入 _run_scan；本用例锁定"关闭后扫描数不增"。
+        """
         runner = StubRunner()
-        state = {"n": 0}
+        state = {"enabled": True}
 
         def loader():
-            state["n"] += 1
-            return RULES_FAST if state["n"] <= 1 else RULES_OFF
+            return ({"enabled": state["enabled"], "scan_interval_s": 0}, [])
 
         with mock.patch.object(sched_mod, "_MIN_INTERVAL_S", 0):
             sched = PlatformScheduler(runner=runner, rules_loader=loader)
             sched.start()
             self.assertTrue(_wait_for(lambda: len(runner.calls) >= 1))
+            state["enabled"] = False
             import time
-            time.sleep(0.2)                                # 给关开关后的循环几轮时间
+            time.sleep(0.05)                               # 让关闭生效（可能在途一轮）
+            settled = len(runner.calls)
+            time.sleep(0.2)                                # 跨多个 interval
             sched.stop()
-            self.assertEqual(len(runner.calls), 1)         # 关开关后不再跑
+            self.assertEqual(len(runner.calls), settled)   # 关开关后不再跑
 
     def test_stop_cancels_in_flight_scan(self):
         gate = threading.Event()
@@ -175,14 +181,11 @@ class TestSchedulerLifecycle(unittest.TestCase):
         sched._run_scan(None)
         self.assertNotIn("report", sched.status()["last_scan"])
 
-    def test_trigger_async_rapid_double_trigger_never_overlaps(self):
-        """单飞的 check-then-act 窗口（W1 审计 2026-11-22）：trigger_async 先
-        locked() 判断、后由线程持锁（scheduler.py trigger_async → _run_scan），
-        两次手动触发都可能在窗口内拿到 started=True——"不排队不叠加"在该窗口
-        内并不成立（第二条会排队串行跑）。本用例锁定一个在此缺口下仍必须成立
-        的不变量：**两次扫描绝不并发重叠**——日志序必须是 start/end 交替，
-        绝不出现连续两个 start（_scan_lock 的串行保证）。全 stub runner，
-        不联网、不建 store。"""
+    def test_trigger_async_rapid_double_trigger_only_one_started(self):
+        """触发单飞（BUG-11）：trigger_async 在**起线程前**原子占位
+        （_scan_lock.acquire(blocking=False)），不再有 check-then-start 窗口——
+        第一条扫描未收尾期间，第二次触发必须稳定返回 started=False，且全流程
+        （含并发线程）只启动一个扫描、绝不并发重叠。全 stub runner，不联网。"""
         import time
         gate = threading.Event()
         log = []
@@ -199,10 +202,11 @@ class TestSchedulerLifecycle(unittest.TestCase):
 
         sched = PlatformScheduler(runner=GatedRunner(), rules_loader=lambda: RULES_ON)
         first = sched.trigger_async()
-        second = sched.trigger_async()         # 第一条尚未持锁 → 窗口内可能也是 True
+        second = sched.trigger_async()         # 占位已被第一条持有 → 稳定 False
         self.assertTrue(first)
+        self.assertFalse(second, "起线程前已原子占位，重复触发必须 started=false")
         gate.set()
-        # 等所有已受理的扫描收尾（受理几条就收尾几条）
+        # 等已受理的扫描收尾（只应受理一条）
         deadline = time.monotonic() + 5
         while time.monotonic() < deadline:
             with log_lock:
@@ -210,12 +214,42 @@ class TestSchedulerLifecycle(unittest.TestCase):
                     break
             time.sleep(0.02)
         with log_lock:
-            self.assertTrue(log, "至少第一条扫描应已起跑")
-            self.assertEqual(log.count("end"), log.count("start"))
-            for prev, cur in zip(log, log[1:]):
-                self.assertFalse(prev == "start" and cur == "start",
-                                 f"出现并发扫描（连续两个 start）：{log}")
-            self.assertLessEqual(len(log), 4)  # 最多两次扫描，不无限叠加
+            self.assertEqual(log, ["start", "end"], f"只允许一次扫描：{log}")
+
+    def test_trigger_async_concurrent_calls_single_started(self):
+        """并发触发（BUG-11）：多线程同时 trigger_async，只有一个 True；
+        占位在起线程前完成，其余线程全部看到忙。"""
+        import time
+        gate = threading.Event()
+        started = []
+        lock = threading.Lock()
+
+        class GatedRunner:
+            def scan(self, *, queries=None, cancel_check=None):
+                gate.wait(5.0)
+                return dict(OK_SUMMARY)
+
+        sched = PlatformScheduler(runner=GatedRunner(), rules_loader=lambda: RULES_ON)
+        barrier = threading.Barrier(8)
+
+        def fire():
+            barrier.wait(2.0)
+            value = sched.trigger_async()
+            with lock:
+                started.append(value)
+
+        threads = [threading.Thread(target=fire) for _ in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(2.0)
+        self.assertEqual(sum(1 for v in started if v), 1,
+                         f"并发触发只应有一个 started=true：{started}")
+        gate.set()
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and sched._scan_lock.locked():
+            time.sleep(0.02)
+        self.assertFalse(sched._scan_lock.locked(), "扫描收尾后必须归还单飞占位")
 
 
 class TestCli(unittest.TestCase):

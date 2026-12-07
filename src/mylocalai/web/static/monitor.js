@@ -363,9 +363,12 @@
 
     const head = el("div", "chat-monitor-item-head");
     head.appendChild(el("span", "chat-monitor-item-title", sub.topic || `订阅 #${id}`));
-    /* R2 后 last_status 起跑即 'running'（不再是死代码）：轮询期间该行徽章显示
-        「进行中」、按钮显示「运行中…」并禁用（本端盯着的或调度在跑的都算） */
-    const running = state.runningIds.has(id) || String(sub.last_status || "") === "running";
+    /* R2 后 last_status 起跑即 'running'：运行期间该行徽章显示「进行中」、按钮显示
+       「运行中…」并禁用。但「已暂停」的订阅不会在跑：暂停态优先，按钮与状态必须一致，
+       不能在「已暂停」徽章旁还显示 disabled 的「运行中…」（用户会以为停不下来）。 */
+    const running = sub.enabled
+      ? (state.runningIds.has(id) || String(sub.last_status || "") === "running")
+      : false;
     if (!sub.enabled) {
       head.appendChild(el("span", "badge amber", "已暂停"));
     } else {
@@ -581,8 +584,19 @@
       if (resp.status === 409) {
         /* 409 两种（后端 detail 原文照抄，不改写、不猜测）：
             "该订阅正在运行中，请稍候" / "订阅已暂停，请先恢复启用后再手动运行
-            （暂停原因：…）"——暂停订阅的按钮本就可点，点后原因就显示在这里 */
-        showError(String(data.detail || "该订阅正在运行中，请稍候"));
+            （暂停原因：…）"——暂停订阅的按钮本就可点，点后原因就显示在这里。
+           这里先给出明确的中文结论，细节再拼后端 detail；不落成笼统的「提交失败」。 */
+        const detail = String((data && data.detail) || "").trim();
+        const row = state.subs.find((item) => Number(item && item.id) === Number(id));
+        const paused = (row && !row.enabled) || detail.indexOf("暂停") >= 0;
+        const pausedLead = "订阅已暂停，无法立即运行";
+        if (paused) {
+          showError(detail.indexOf(pausedLead) >= 0
+            ? detail
+            : `${pausedLead}：${detail || "请先点「恢复」启用后再试"}`);
+        } else {
+          showError(detail || "该订阅正在运行中，请稍候再试");
+        }
         state.runningIds.delete(Number(id));
         renderList();
         return;
@@ -670,14 +684,18 @@
     const id = Number(sub && sub.id) || 0;
     if (!(id > 0)) return;
     clearError();
+    const nextEnabled = !sub.enabled;
     try {
       const resp = await fetch(apiPath(API.detail, id), {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ enabled: !sub.enabled }),
+        body: JSON.stringify({ enabled: nextEnabled }),
       });
       const data = await resp.json().catch(() => ({}));
       if (!resp.ok) throw new Error(data.detail || `HTTP ${resp.status}`);
+      /* 暂停成功后立刻终止本端 run-now 轮询：否则旧轮次可能把「运行中…」按钮
+         再画回来，与刚写下的「已暂停」状态打架（后台 worker 由后端协作取消） */
+      if (!nextEnabled) finishRunPoll(id);
       await reload();
       if (state.selectedId === id) await loadDetail(id);
     } catch (err) {

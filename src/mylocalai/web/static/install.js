@@ -48,17 +48,66 @@
   }
 
   /* ---------- 弹层 ---------- */
+  /* 打开前的焦点（触发按钮）：关闭时把焦点还回去，不把键盘/读屏用户留在
+     已经隐藏的控件上（BUG-23）。 */
+  let lastTrigger = null;
+
+  /* 弹层内可聚焦元素：与 platform 抽屉同一口径——可见、未禁用、非 tabindex=-1；
+     offsetParent 过滤掉隐藏子树里的死焦点。 */
+  function focusables(root) {
+    if (!root) return [];
+    return Array.from(root.querySelectorAll(
+      "button, input, select, textarea, a[href], [tabindex]"))
+      .filter((node) => !node.disabled && node.offsetParent !== null
+        && node.getAttribute("tabindex") !== "-1");
+  }
+
   function setOpen(open) {
     const dialog = $("#installDialog");
     const btn = $("#installBtn");
     if (!dialog) return;
+    const wasOpen = !dialog.classList.contains("hidden");
+    if (open && !wasOpen) {
+      /* 记录真正的触发元素（键盘触发时 activeElement 也指向它）；缺失才退回入口按钮 */
+      const active = document.activeElement;
+      lastTrigger = (active && active !== document.body) ? active : btn;
+    }
     dialog.classList.toggle("hidden", !open);
     if (btn) btn.setAttribute("aria-expanded", open ? "true" : "false");
     if (open) {
+      /* 焦点移入弹层：优先关闭按钮，缺失时落到第一个可聚焦元素 */
       const close = $("#installCloseBtn");
-      if (close) close.focus();
-    } else if (btn) {
-      btn.focus();
+      const target = (close && close.offsetParent !== null) ? close : focusables(dialog)[0];
+      if (target) target.focus();
+    } else if (wasOpen) {
+      /* 关闭（Esc / 遮罩 / 关闭按钮 / 装好后自动关）都把焦点还给触发按钮 */
+      const back = (lastTrigger && lastTrigger.focus && document.contains(lastTrigger))
+        ? lastTrigger : btn;
+      if (back && back.focus) back.focus();
+      lastTrigger = null;
+    }
+  }
+
+  /* 焦点陷阱（BUG-23）：弹层开着时 Tab / Shift+Tab 只在弹层内循环，
+     不逃逸到背景页；循环两端用首尾元素做回绕。 */
+  function trapFocus(ev) {
+    if (ev.key !== "Tab") return;
+    const dialog = $("#installDialog");
+    if (!dialog || dialog.classList.contains("hidden")) return;
+    const items = focusables(dialog);
+    if (!items.length) return;
+    const first = items[0];
+    const last = items[items.length - 1];
+    const active = document.activeElement;
+    const inside = dialog.contains(active);
+    if (ev.shiftKey) {
+      if (!inside || active === first) {
+        ev.preventDefault();
+        last.focus();
+      }
+    } else if (!inside || active === last) {
+      ev.preventDefault();
+      first.focus();
     }
   }
 
@@ -169,8 +218,11 @@
       });
     }
     document.addEventListener("keydown", (e) => {
-      if (e.key !== "Escape") return;
-      if (dialog && !dialog.classList.contains("hidden")) setOpen(false);
+      if (e.key === "Escape") {
+        if (dialog && !dialog.classList.contains("hidden")) setOpen(false);
+        return;
+      }
+      trapFocus(e);                        /* Tab / Shift+Tab 只在弹层内循环（BUG-23） */
     });
 
     window.addEventListener("beforeinstallprompt", (e) => {

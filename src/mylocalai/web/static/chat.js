@@ -56,6 +56,10 @@
   let currentSessionId = null;   // 当前会话；null = 下一条消息自动新建
   let activeController = null;   // 本轮请求的取消句柄
   let currentTurnEl = null;      // 本轮助手回复的容器（事件往里追加）
+  /* 档案工作区代次（BUG-17）：每次切换/改名/换角色自增。旧的会话/提醒/列表/
+     详情请求在 await 之后比对代次，代次变了就丢弃迟到响应——不把 A 区的数据
+     写进 B 区的视图，也不让旧轮次的中止/失败在新档案里弹提示。 */
+  let profileGeneration = 0;
 
   function escapeHtml(s) {
     return String(s)
@@ -247,43 +251,11 @@
     appendNote(`<span class="badge red">错误${retry}</span> ${escapeHtml(msg)}`, "chat-note-error");
   }
 
-  /* ---------- SSE 帧解析（POST + ReadableStream，EventSource 不支持 POST） ---------- */
-  function parseFrame(frame) {
-    let name = "message";
-    const dataLines = [];
-    frame.split("\n").forEach((line) => {
-      const trimmed = line.replace(/\r$/, "");
-      if (trimmed.startsWith("event:")) name = trimmed.slice(6).trim();
-      else if (trimmed.startsWith("data:")) dataLines.push(trimmed.slice(5).replace(/^ /, ""));
-    });
-    if (!dataLines.length) return null;
-    try {
-      return { event: name, data: JSON.parse(dataLines.join("\n")) };
-    } catch (e) {
-      return null;   // 半截 JSON / 非 JSON 帧直接丢弃，不让整条流崩掉
-    }
-  }
-
-  async function readSseStream(resp) {
-    const reader = resp.body.getReader();
-    const decoder = new TextDecoder();
-    let buf = "";
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      buf += decoder.decode(value, { stream: true });
-      let idx;
-      while ((idx = buf.indexOf("\n\n")) >= 0) {
-        const frame = buf.slice(0, idx);
-        buf = buf.slice(idx + 2);
-        const evt = parseFrame(frame);
-        if (evt && SSE_HANDLERS[evt.event]) SSE_HANDLERS[evt.event](evt.data);
-      }
-    }
-    /* 流尾残余（正常实现每帧以空行结尾，这里只是兜底） */
-    const tail = parseFrame(buf);
-    if (tail && SSE_HANDLERS[tail.event]) SSE_HANDLERS[tail.event](tail.data);
-  }
+  /* ---------- SSE 读流（N8：共用实现收口到 cards.js） ----------
+     POST /api/chat 的响应由 cards.js 导出的 readSseStream(resp, handlers) 统一
+     拆帧与分发（帧解析/跨 chunk 缓冲/CRLF/异常终止都在那一份实现里）；本文件
+     只保留 SSE_HANDLERS 映射（事件名 → onXxx）作为 dispatcher，不再维护第二份
+     parseFrame / 读流代码。 */
 
   /* ---------- 发送 / 取消 ---------- */
   function setSending(sending) {
@@ -338,14 +310,17 @@
     /* 有 action 时走后端结构化通道：跳过路由大模型，直接执行该只读工具 */
     if (action) body.action = action;
 
-    activeController = new AbortController();
+    /* 代次快照：切换档案后本轮的中止/失败/收尾都不许写进新视图（BUG-17） */
+    const gen = profileGeneration;
+    const controller = new AbortController();
+    activeController = controller;
     setSending(true);
     try {
       const resp = await fetch(CHAT_API.chat, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(body),
-        signal: activeController.signal,
+        signal: controller.signal,
       });
       if (!resp.ok) {
         let detail = `HTTP ${resp.status}`;
@@ -355,9 +330,15 @@
         } catch (e) { /* 非 JSON 错误体 */ }
         throw new Error(detail);
       }
-      await readSseStream(resp);
+      /* N8：流解析只剩 cards.js 这一份实现；本文件传 SSE_HANDLERS 做分发 */
+      if (!window.ChatCards || typeof window.ChatCards.readSseStream !== "function") {
+        throw new Error("SSE 读流组件未就绪（cards.js 未加载或版本过旧）");
+      }
+      await window.ChatCards.readSseStream(resp, SSE_HANDLERS);
     } catch (err) {
-      if (err && err.name === "AbortError") {
+      if (gen !== profileGeneration) {
+        /* 切走档案后旧轮次的中止/失败：不在新档案里弹提示、不建新回合容器 */
+      } else if (err && err.name === "AbortError") {
         /* abort 已断开连接：后端检测到断开即置 cancelled，协作取消 */
         appendNote("已停止本轮回答（后端已收到取消信号）。");
       } else {
@@ -365,9 +346,9 @@
       }
     } finally {
       setSending(false);
-      activeController = null;
+      if (activeController === controller) activeController = null;
       currentTurnEl = null;
-      loadSessions();   // 会话 updated_at 变了，刷新排序
+      if (gen === profileGeneration) loadSessions();   // 会话 updated_at 变了，刷新排序
     }
   }
 
@@ -468,14 +449,34 @@
     line.appendChild(suffix);
   }
 
+  /* BUG-16：切换工作区时 composer 草稿（文本、算热度面板的临时输入）不属于
+     任何档案，必须清掉——否则在 A 区写了一半的内容会跟着到 B 区。 */
+  function resetComposerDraft() {
+    const input = $("#chatInput");
+    if (input) input.value = "";
+    updateCharCount();
+    resetHeatInputs();
+    setHeatPanelOpen(false);
+  }
+
   function onProfileChanged() {
-    /* 切换/改名后：左栏换边。当前会话视图一并清空（归属可能已变）。 */
+    /* 切换/改名/换角色后：左栏换边。旧档案的一切在途请求与草稿全部作废：
+       - BUG-17：代次自增，旧的会话/提醒/列表/详情响应回来时比对代次即丢弃；
+       - 旧轮次的流立即 abort（后端据此协作取消），不继续往新视图追加事件；
+       - BUG-16：当前会话视图、composer 草稿一并清空（归属可能已变）。 */
+    profileGeneration += 1;
+    if (activeController) {
+      activeController.abort();
+      activeController = null;
+    }
     currentSessionId = null;
     clearConversation();
+    resetComposerDraft();
     renderProfileLine();
     loadSessions();
     loadDossiers();
-    /* 材料批次面板跟着换边：可见性按新档案角色重判，列表按新工作区重载 */
+    /* 材料批次面板跟着换边：输入草稿/解析结果清空、在途上传与流断开、
+       旧工作区列表响应丢弃（batch.js 自管） */
     window.BatchPanel?.onProfileChanged();
     /* 领域监测面板跟着换边：run-now 轮询与选择属于旧工作区，monitor.js 自行清理 */
     window.MonitorPanel?.onProfileChanged();
@@ -488,10 +489,12 @@
   }
 
   async function loadSessions() {
+    const gen = profileGeneration;   // BUG-17：旧档案的迟到列表响应不得写进新视图
     try {
       const resp = await fetch(CHAT_API.sessions);
       if (!resp.ok) return;
       const data = await resp.json();
+      if (gen !== profileGeneration) return;
       const list = $("#chatSessionList");
       const sessions = (data && data.sessions) || [];
       if (!sessions.length) {
@@ -527,6 +530,7 @@
 
   async function selectSession(sid) {
     if (activeController) return;   // 一轮进行中不切换，避免事件串流
+    const gen = profileGeneration;  // BUG-17：旧档案的消息/提醒响应丢弃
     currentSessionId = sid;
     clearConversation();
     highlightActiveSession();
@@ -534,11 +538,12 @@
       const resp = await fetch(apiPath(CHAT_API.sessionMessages, sid));
       if (!resp.ok) return;
       const data = await resp.json();
+      if (gen !== profileGeneration) return;
       ((data && data.messages) || []).forEach(renderHistoryMessage);
     } catch (e) { /* 历史加载失败保持空白会话 */ }
     /* 被动提醒（M3-7）：打开会话/加载消息时取一次，消息流顶部一行浅色呈现；
        取不到就不显示——不弹窗、不打断（§2.2 不制造新压力） */
-    loadSessionReminders(sid);
+    if (gen === profileGeneration) loadSessionReminders(sid);   // 换档案后旧 sid 不再追
   }
 
   /* ---------- 被动提醒（M3-7，§2.2"不制造新压力"） ---------- */
@@ -555,10 +560,13 @@
   }
 
   async function loadSessionReminders(sid) {
+    const gen = profileGeneration;   // BUG-17：旧档案的提醒响应丢弃
     try {
       const resp = await fetch(apiPath(CHAT_API.sessionReminders, sid));
+      if (gen !== profileGeneration) return;
       if (!resp.ok) { renderReminderLine([]); return; }
       const data = await resp.json();
+      if (gen !== profileGeneration) return;
       renderReminderLine((data && data.lines) || []);
     } catch (e) { /* 提醒加载失败静默：不提示、不重试、不打断会话 */ }
   }
@@ -582,6 +590,7 @@
 
   async function newSession() {
     if (activeController) return;
+    const gen = profileGeneration;   // BUG-17：旧档案的建会话响应不得绑定到新档案
     try {
       const resp = await fetch(CHAT_API.sessions, {
         method: "POST",
@@ -590,10 +599,12 @@
       });
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       const s = await resp.json();
+      if (gen !== profileGeneration) return;
       currentSessionId = Number(s.id);
       clearConversation();
       await loadSessions();
     } catch (e) {
+      if (gen !== profileGeneration) return;
       chatError(`新建会话失败：${(e && e.message) || e}`);
     }
   }
@@ -605,6 +616,7 @@
   async function renameSession(sid, currentTitle) {
     const next = window.prompt("新的会话标题：", currentTitle || "");
     if (next === null) return;   // 用户取消：标题不动，也不发请求
+    const gen = profileGeneration;   // BUG-17：旧档案的迟到改名响应不写新视图
     try {
       const resp = await fetch(apiPath(CHAT_API.sessionTitle, sid), {
         method: "PUT",
@@ -619,9 +631,11 @@
         } catch (e) { /* 非 JSON 错误体 */ }
         throw new Error(detail);
       }
+      if (gen !== profileGeneration) return;
       chatClearError();
       await loadSessions();   // 标题变了 + updated_at 刷新会换排序
     } catch (e) {
+      if (gen !== profileGeneration) return;
       chatError(`改名失败：${(e && e.message) || e}`);
     }
   }
@@ -631,10 +645,12 @@
      缺章如实显示"本节暂无数据"，不编造（§2.2 口径诚实）。 */
 
   async function loadDossiers() {
+    const gen = profileGeneration;   // BUG-17：旧档案的迟到列表响应丢弃
     try {
       const resp = await fetch(CHAT_API.dossiers + "?limit=20");
       if (!resp.ok) return;
       const data = await resp.json();
+      if (gen !== profileGeneration) return;
       const items = (data && data.dossiers) || [];
       $("#chatDossierCount").textContent = String(items.length);
       const list = $("#chatDossierList");
@@ -800,11 +816,13 @@
     if (!box.classList.contains("hidden")) { box.classList.add("hidden"); return; }
     box.classList.remove("hidden");
     if (box.dataset.loaded === "1") return;
+    const gen = profileGeneration;   // BUG-17：旧档案的详情响应丢弃
     box.textContent = "加载中…";
     try {
       const resp = await fetch(apiPath(CHAT_API.dossierDetail, did));
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       const d = await resp.json();
+      if (gen !== profileGeneration) return;
       const batches = Object.entries(d.evidence_batches || {})
         .map(([b, n]) => `批次${escapeHtml(String(b))}×${escapeHtml(String(n))}`).join(" · ");
       box.innerHTML = `
@@ -815,6 +833,7 @@
         </div>`;
       box.dataset.loaded = "1";
     } catch (e) {
+      if (gen !== profileGeneration) return;
       box.textContent = `档案详情加载失败：${(e && e.message) || e}`;
     }
   }

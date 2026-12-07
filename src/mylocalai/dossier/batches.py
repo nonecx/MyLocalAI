@@ -18,7 +18,8 @@ import json
 import threading
 from typing import Any, Dict, List, Optional
 
-from mylocalai.dossier.store import _now, connect, default_db_path, migrate
+from mylocalai.core.privacy import PrivacyPreferences, current_preferences
+from mylocalai.dossier.store import _expiry, _now, connect, default_db_path, migrate
 
 __all__ = ["BatchStore"]
 
@@ -57,10 +58,19 @@ def _blocked_of(summary: Any) -> int:
 
 
 class BatchStore:
-    """批次域读写门面（batches + batch_items 两表；线程安全：RLock + WAL 单写者）。"""
+    """批次域读写门面（batches + batch_items 两表；线程安全：RLock + WAL 单写者）。
 
-    def __init__(self, db_path: Optional[object] = None) -> None:
+    隐私（BUG-01 / N3）：`privacy=` 是**显式注入的快照/测试替身**（传入即恒用）；
+    未传时每个写决策点现取 `current_preferences()`（隐私 PUT 后下一笔写入即生效）。
+    raw_input 关闭时，材料正文（批次文本材料与 URL 抓取正文）不落
+    `batch_items.raw_text`，保留期到期时间也不写；打开时正文随保留期写入
+    `raw_input_expires_at`，由 DossierStore.purge_expired / 清理 API 到期擦除。
+    """
+
+    def __init__(self, db_path: Optional[object] = None,
+                 privacy: Optional[PrivacyPreferences] = None) -> None:
         self._conn = connect(db_path if db_path is not None else default_db_path())
+        self._privacy_override = privacy
         self._lock = threading.RLock()
         with self._lock:
             migrate(self._conn)   # 幂等：确保 v7 表存在
@@ -68,6 +78,29 @@ class BatchStore:
     def close(self) -> None:
         with self._lock:
             self._conn.close()
+
+    def _current_privacy(self) -> PrivacyPreferences:
+        """写决策点的偏好现取（显式注入优先；否则按文件签名刷新）。"""
+        return self._privacy_override if self._privacy_override is not None \
+            else current_preferences()
+
+    def _raw_input_policy(self, persist_raw: Optional[bool] = None) -> tuple[bool, Optional[int]]:
+        """(是否允许保存材料正文, 保留天数/None)。偏好读取异常 → fail-closed 不保存。
+
+        persist_raw 是**可选显式覆盖**（测试/特殊调用方）；不传时每次现取偏好。
+        """
+        allowed, days = False, None
+        try:
+            prefs = self._current_privacy()
+            allowed = bool(prefs.raw_input_allowed())
+            days = prefs.retention_days("raw_input")
+        except Exception:  # noqa: BLE001  偏好不可用即保守不落正文
+            allowed, days = False, None
+        if persist_raw is not None:
+            allowed = bool(persist_raw)
+            if allowed and days is None:
+                days = 30   # 偏好不可用但调用方显式要求保存：按默认保留期，仍会到期
+        return allowed, (days if allowed else None)
 
     def active_profile_id(self) -> int:
         """当前激活的档案工作区 id（app_state 单行，与 batches 同库）。"""
@@ -81,14 +114,20 @@ class BatchStore:
     # ---- 批次 ----
 
     def create_batch(self, title: str, source: str, items: List[Dict[str, Any]],
-                     profile_id: Optional[int] = None) -> int:
+                     profile_id: Optional[int] = None,
+                     persist_raw: Optional[bool] = None) -> int:
         """建批次 + 条目（一条 INSERT 批次 + executemany 条目）；返回 batch_id。
 
         items 每项 {"text"?, "url"?}：text 模式只有 text；urls 模式只有 url
-        （原文由编排期抓取后回填 raw_text）。
+        （原文由编排期抓取后回填 raw_text）。raw_input 关闭时 text 只在请求/
+        编排期内存里用，**不写 raw_text**；打开时同时写到期时间（保留期）。
+        persist_raw 可选：显式覆盖本次写入策略（默认 None = 现取偏好，不改变
+        既有调用形状 `create_batch(title, source, items, profile_id=...)`）。
         """
         assert source in VALID_SOURCES, f"source 非法: {source}"
         now = _now()
+        save_raw_text, raw_days = self._raw_input_policy(persist_raw)
+        raw_expiry = _expiry(raw_days) if save_raw_text and raw_days is not None else None
         if profile_id is None:
             # v6 分家：未显式指定 → 归当前激活档案（与 sessions/dossiers 同口径）
             profile_id = self.active_profile_id() or None
@@ -101,9 +140,12 @@ class BatchStore:
             batch_id = int(cur.lastrowid)
             self._conn.executemany(
                 "INSERT INTO batch_items (batch_id, position, raw_text, url,"
-                " created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
-                [(batch_id, i, str(it.get("text") or ""), str(it.get("url") or ""),
-                  now, now) for i, it in enumerate(items)])
+                " raw_input_expires_at, created_at, updated_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?)",
+                [(batch_id, i,
+                  str(it.get("text") or "") if save_raw_text else "",
+                  str(it.get("url") or ""), raw_expiry, now, now)
+                 for i, it in enumerate(items)])
             return batch_id
 
     def get_batch(self, batch_id: int) -> Optional[Dict[str, Any]]:
@@ -220,9 +262,21 @@ class BatchStore:
         return dict(row) if row else None
 
     def update_item(self, item_id: int, **fields: Any) -> None:
-        """更新条目字段（status/raw_text/dossier_id/label/risk_score/error/group_id）。"""
-        allowed = {"status", "raw_text", "dossier_id", "label", "risk_score",
-                   "error", "group_id"}
+        """更新条目字段（status/raw_text/dossier_id/label/risk_score/error/group_id）。
+
+        raw_text 走隐私策略：raw_input 关闭时**静默丢弃**（不回填、不改数据库里
+        已有的空值），开启时同时写 raw_input_expires_at（保留期到期后由
+        purge_expired / 清理 API 擦除）。其他字段行为不变。
+        """
+        allowed = {"status", "raw_text", "raw_input_expires_at", "dossier_id", "label",
+                   "risk_score", "error", "group_id"}
+        if "raw_text" in fields:
+            save_raw_text, raw_days = self._raw_input_policy()
+            raw_value = str(fields.pop("raw_text") or "")
+            if save_raw_text:
+                fields["raw_text"] = raw_value
+                fields["raw_input_expires_at"] = (
+                    _expiry(raw_days) if raw_value and raw_days is not None else None)
         sets, args = [], []
         for key, value in fields.items():
             if key not in allowed:

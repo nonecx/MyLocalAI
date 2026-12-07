@@ -201,6 +201,36 @@
       "regions": ["CN"],
       "material_types": ["新闻", "以案说法"],
       "anchor": false
+    },
+    {
+      "source_id": "SRC-NVIDIA",
+      "name": "英伟达（NVIDIA）官方网站",
+      "domain": "nvidia.com",
+      "tier": "官方权威",
+      "domains": ["technology", "international"],
+      "regions": ["GLOBAL"],
+      "material_types": ["公告", "财报"],
+      "anchor": true
+    },
+    {
+      "source_id": "SRC-NVIDIA-NEWSROOM",
+      "name": "NVIDIA 官方新闻中心（Newsroom）",
+      "domain": "nvidianews.nvidia.com",
+      "tier": "官方权威",
+      "domains": ["technology", "international"],
+      "regions": ["GLOBAL"],
+      "material_types": ["公告", "财报"],
+      "anchor": true
+    },
+    {
+      "source_id": "SRC-NVIDIA-CN",
+      "name": "英伟达中国官方网站",
+      "domain": "nvidia.cn",
+      "tier": "官方权威",
+      "domains": ["technology", "international"],
+      "regions": ["CN"],
+      "material_types": ["公告", "财报"],
+      "anchor": true
     }
   ]
 }

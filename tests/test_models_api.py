@@ -414,6 +414,67 @@ class ActivateApiTest(ModelsApiTestBase):
         self.assertEqual("m-2", active["model"])
 
 
+class EnabledAndDeleteAtomicityApiTest(ModelsApiTestBase):
+    """N11/N12（计划 §0.8）：停用目标 400；删除失败 500 但配置还原。"""
+
+    def test_activate_disabled_provider_400_with_chinese_reason(self):
+        self.create_provider("acme", enabled=False)
+        resp = self.client.post("/api/models/providers/acme/activate", json={})
+        self.assertEqual(400, resp.status_code, resp.text)
+        detail = resp.json()["detail"]
+        self.assertIn("停用", detail)
+        self.assertIn("启用", detail)
+        self.assertIn("acme", detail)
+
+    def test_activate_disabled_model_400_with_chinese_reason(self):
+        self.create_provider("acme")
+        created = self.client.post("/api/models/providers/acme/models",
+                                   json=_model("acme-off", enabled=False))
+        self.assertEqual(200, created.status_code, created.text)
+        resp = self.client.post("/api/models/providers/acme/activate",
+                                json={"model": "acme-off"})
+        self.assertEqual(400, resp.status_code, resp.text)
+        detail = resp.json()["detail"]
+        self.assertIn("acme-off", detail)
+        self.assertIn("停用", detail)
+
+    def test_delete_second_write_failure_500_and_config_restored(self):
+        """N12：第二次写盘失败 → 500 + 中文诊断，且两份文件仍是删除前状态。"""
+        self.create_provider("acme", api_key=_SECRET)
+        real_write = registry._atomic_write_json
+        calls = {"n": 0}
+
+        def flaky(target, data, private=False):
+            calls["n"] += 1
+            if calls["n"] == 2:
+                raise OSError("模拟第二个文件写失败")
+            return real_write(target, data, private)
+
+        with mock.patch.object(registry, "_atomic_write_json", side_effect=flaky):
+            resp = self.client.delete("/api/models/providers/acme")
+        self.assertEqual(500, resp.status_code, resp.text)
+        detail = resp.json()["detail"]
+        self.assertIn("模拟第二个文件写失败", detail)
+        self.assertIn("还原", detail)
+        # 删除失败：提供方与密钥都应还原（页面刷新后仍能看到、密钥仍可用）
+        full = self.client.get("/api/models").json()
+        acme = self.provider_of(full, "acme")
+        self.assertTrue(acme["api_key_set"], "删除失败后密钥应仍在")
+        self.assertIn(_SECRET,
+                      json.loads(self.secrets_path.read_text(encoding="utf-8"))["secrets"]["acme"])
+
+    def test_delete_success_then_recreate_same_pid_does_not_reuse_secret(self):
+        """N12：成功删除后同 pid 重建（指向别处）不得静默复用旧密钥。"""
+        self.create_provider("acme", api_key=_SECRET)
+        ok = self.client.delete("/api/models/providers/acme")
+        self.assertEqual(200, ok.status_code, ok.text)
+        recreated = self.client.post("/api/models/providers", json=_provider_payload(
+            "acme", base_url="https://elsewhere.example.com/v2"))
+        self.assertEqual(200, recreated.status_code, recreated.text)
+        self.assertFalse(recreated.json()["api_key_set"])
+        self.assertEqual("none", recreated.json()["api_key_source"])
+
+
 class ModelCatalogApiTest(ModelsApiTestBase):
     """单个提供方的模型目录：增/删/恢复默认 + 只读字段拒绝 + :path 转换器。"""
 
