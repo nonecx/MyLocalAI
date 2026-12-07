@@ -32,9 +32,15 @@ def _prefs(*, results=True, raw=True, external=True) -> PrivacyPreferences:
     return PrivacyPreferences(data)
 
 
-def _stub_verify(label="疑似谣言", risk=62.0, fail_positions=(), turns=3):
+def _stub_verify(label="疑似谣言", risk=62.0, fail_positions=(), turns=3,
+                 degraded_components=(), agent_error="", degraded_calls=()):
     """verify 服务 stub：fail_positions 里的第 N 次调用抛错（按 text 内容识别不了，
-    用调用序计数——测试的 items 顺序即调用序）。"""
+    用调用序计数——测试的 items 顺序即调用序）。
+
+    degraded_components/agent_error：模拟"结论已出但组件降级/代理异常"的真实
+    返回形状（P1-6 批次汇总口径测试用）；degraded_calls 限定只在这些调用序上
+    返回降级信号（其余调用返回空，模拟正常条目）。
+    """
     state = {"calls": 0}
 
     def _svc(text, deep=False, on_component_done=None, cancel_check=None):
@@ -44,8 +50,10 @@ def _stub_verify(label="疑似谣言", risk=62.0, fail_positions=(), turns=3):
             raise RuntimeError("上游取证爆炸")
         if on_component_done:
             on_component_done("emotion")
+        hit = not degraded_calls or index in degraded_calls
         return {"label": label, "risk_score": risk, "signals": ["来源模糊"],
-                "degraded_components": [], "agent_error": "", "llm_turns": turns,
+                "degraded_components": list(degraded_components) if hit else [],
+                "agent_error": agent_error if hit else "", "llm_turns": turns,
                 "evidence_book": {"claim": text, "entries": [
                     {"url": "https://gov.example/1", "domain": "gov.example",
                      "domain_tier": "官方权威", "source_kind": "官方（新华网）",
@@ -304,6 +312,90 @@ class TestRunBatch(BatchTestBase):
 
 
 # ---------------------------------------------------------------------------
+# C2. 批次汇总 degraded 口径（P1-6：卡上 degraded 必须与条目 analysis run 一致）
+# ---------------------------------------------------------------------------
+
+class TestBatchDegradedAggregation(BatchTestBase):
+    def test_summarize_merges_degraded_by_position_and_dedupes(self):
+        """纯函数：error/blocked 旧口径 + 分析降级信号合并、去重、按条目顺序。"""
+        from mylocalai.dossier.batch_summary import summarize
+        items = [
+            {"position": 0, "status": "ok", "label": "疑似谣言", "dossier_id": 1},
+            {"position": 1, "status": "error", "error": "引擎超时"},
+            # 同一个原因重复出现只保留一条（去重），不同条目各自保留
+            {"position": 2, "status": "ok", "label": "低风险", "dossier_id": 2},
+        ]
+        s = summarize(items, degraded_by_position={
+            0: ["分析降级（组件：evidence）", "分析降级（组件：evidence）"],
+            2: ["分析代理异常：网络超时"],
+        })
+        self.assertEqual(s["degraded"], [
+            "第2条：引擎超时",
+            "第1条：分析降级（组件：evidence）",
+            "第3条：分析代理异常：网络超时",
+        ])
+        # 不传该参数时与旧口径逐位一致（既有 normal 路径不变）
+        self.assertEqual(summarize(items)["degraded"], ["第2条：引擎超时"])
+
+    def test_degraded_analysis_reaches_summary_and_card(self):
+        """1 条正常 + 1 条降级：summary/degraded 与卡片事件如实聚合，不编造原因。"""
+        from mylocalai.assistant.events import EventStream
+        bid = self.make_batch(["正常材料", "降级材料"])
+        events = EventStream()
+        out = self.run_batch(
+            bid, store=self.store, dossiers=self.dossiers, events=events, rules=_rules(),
+            services={"verify": _stub_verify(
+                degraded_components=["evidence", "explanation"],
+                agent_error="上游组件超时", degraded_calls=(1,))})
+        # 两条结论都成功（status=ok），但第 2 条分析降级——卡上必须能看到
+        items = self.store.items(bid)
+        self.assertEqual([it["status"] for it in items], ["ok", "ok"])
+        summary = self.store.get_batch(bid)["summary"]
+        self.assertEqual(summary["degraded"], [
+            "第2条：分析降级（组件：evidence、explanation）",
+            "第2条：分析代理异常：上游组件超时",
+        ])
+        # 与条目档案的 analysis run 口径一致（degraded=true）
+        runs = self.dossiers.store.runs(int(items[1]["dossier_id"]))
+        self.assertEqual(len(runs), 1)
+        self.assertTrue(runs[0]["degraded"])
+        self.assertEqual(runs[0]["status"], "degraded")
+        # 卡片事件带同一份 degraded 清单（前端据此显示"降级/异常记录"）
+        card = next(e for e in events.snapshot() if e["event"] == "card")
+        self.assertEqual(card["degraded"], summary["degraded"])
+        self.assertEqual(out["summary"]["degraded"], summary["degraded"])
+
+    def test_normal_ok_batch_has_empty_degraded(self):
+        """全部正常时 degraded 恒为 []（既有 normal 路径行为不变）。"""
+        from mylocalai.assistant.events import EventStream
+        bid = self.make_batch(["材料甲", "材料乙"])
+        events = EventStream()
+        out = self.run_batch(bid, store=self.store, dossiers=self.dossiers,
+                             services={"verify": _stub_verify()}, events=events,
+                             rules=_rules())
+        self.assertEqual(out["summary"]["degraded"], [])
+        self.assertEqual(self.store.get_batch(bid)["summary"]["degraded"], [])
+        card = next(e for e in events.snapshot() if e["event"] == "card")
+        self.assertEqual(card["degraded"], [])
+
+    def test_results_saving_disabled_reports_unarchived(self):
+        """结果保存关闭时条目无档案：如实记"结果未归档（结果保存已关闭）"。"""
+        from mylocalai.dossier.service import DossierService
+        from mylocalai.dossier.store import DossierStore
+        off = DossierService(DossierStore(Path(self.tmp.name) / "app.db"),
+                             privacy=_prefs(results=False))
+        self.addCleanup(off.close)
+        bid = self.make_batch(["不落库材料"])
+        out = self.run_batch(bid, store=self.store, dossiers=off,
+                             services={"verify": _stub_verify()}, events=None,
+                             rules=_rules())
+        self.assertEqual(out["summary"]["ok"], 1)
+        self.assertEqual(len(out["summary"]["degraded"]), 1)
+        self.assertTrue(out["summary"]["degraded"][0].startswith("第1条：结果未归档"),
+                        out["summary"]["degraded"])
+
+
+# ---------------------------------------------------------------------------
 # D. Web API
 # ---------------------------------------------------------------------------
 
@@ -410,6 +502,25 @@ class TestBatchApi(unittest.TestCase):
         self.assertIn("event: card", body)
         self.assertIn("batch_summary", body)
         self.assertIn("event: done", body)
+
+    def test_stream_replay_keeps_degraded_list(self):
+        """已完结批次重放用库内汇总：分析降级清单在刷新后仍显示（P1-6）。"""
+        from mylocalai.assistant.tools_batch import run_batch
+        bid = self.store.create_batch("重放降级", "text", [{"text": "甲", "url": ""}])
+        run_batch(bid, store=self.store, dossiers=self.service,
+                  services={"verify": _stub_verify(
+                      degraded_components=["evidence"], agent_error="")},
+                  events=None, rules=_rules())
+        with self.client.stream("GET", f"/api/batch/{bid}/stream") as resp:
+            self.assertEqual(resp.status_code, 200)
+            body = "".join(chunk for chunk in resp.iter_text())
+        self.assertIn("event: card", body)
+        self.assertIn("分析降级", body)
+        self.assertIn("evidence", body)
+        # 详情接口同样带该汇总（不依赖 SSE）
+        detail = self.client.get(f"/api/batch/{bid}").json()
+        self.assertEqual(detail["summary"]["degraded"],
+                         ["第1条：分析降级（组件：evidence）"])
 
     def test_cross_profile_batch_404(self):
         """批次属于别的工作区 → 404（详情与流都是）。"""

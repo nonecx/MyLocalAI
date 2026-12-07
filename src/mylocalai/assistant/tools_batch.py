@@ -191,6 +191,45 @@ def _effective_items(stored: List[Dict[str, Any]],
     return merged
 
 
+def _analysis_degraded_reasons(result: Dict[str, Any], rec: Any,
+                               dossier_id: Optional[int],
+                               results_allowed: bool,
+                               archive_error: str = "") -> List[str]:
+    """一条"分析成功但降级"的如实信号（供批次汇总卡 degraded 清单）。
+
+    与 dossier.service.record_analysis 判定 analysis_runs.degraded 同源：
+    result.degraded_components / result.agent_error；再加落库口径（结果未归档 /
+    落库降级 / 建档失败）。只转述已有事实，不猜原因、不补造文案；返回 [] 表示
+    该条没有可报告的降级信号（正常路径与旧版逐位一致）。
+    """
+    reasons: List[str] = []
+    components = result.get("degraded_components")
+    if isinstance(components, (list, tuple)):
+        names = [str(c).strip() for c in components if str(c).strip()]
+        if names:
+            reasons.append("分析降级（组件：" + "、".join(names) + "）")
+    agent_error = str(result.get("agent_error") or "").strip()
+    if agent_error:
+        reasons.append(f"分析代理异常：{agent_error[:200]}")
+    rec_dict = rec if isinstance(rec, dict) else {}
+    if dossier_id is None:
+        if archive_error:
+            reasons.append(f"结果未归档（建档失败：{archive_error[:200]}）")
+        elif not results_allowed:
+            reasons.append("结果未归档（结果保存已关闭）")
+        else:
+            # 偏好显示可保存但档案服务没建出档案：两种可能无法在本层区分，
+            # 如实并列表述，不猜一个具体原因。
+            reasons.append("结果未归档（结果保存关闭或档案服务不可用）")
+    elif rec_dict.get("not_saved"):
+        reason = str(rec_dict.get("reason") or "").strip()
+        reasons.append("结果未归档" + (f"（{reason}）" if reason else ""))
+    elif rec_dict.get("degraded"):
+        error = str(rec_dict.get("error") or "").strip()
+        reasons.append("结果落库降级" + (f"：{error[:200]}" if error else ""))
+    return reasons
+
+
 def _usage_instrumented():
     """取线程本地用量计量函数（N10）；不可用返回 (None, None) 由调用方兜底。"""
     try:
@@ -223,9 +262,12 @@ def run_batch(batch_id: int, *, store: Any, dossiers: Any, services: Dict[str, A
     # 这里先判一次是为了让"不回填"在编排层也可审计）。偏好读失败 → fail-closed 不落。
     try:
         from mylocalai.core.privacy import current_preferences
-        save_raw_text = bool(current_preferences().raw_input_allowed())
+        prefs = current_preferences()
+        save_raw_text = bool(prefs.raw_input_allowed())
+        results_allowed = bool(prefs.result_allowed())
     except Exception:  # noqa: BLE001  偏好不可读即保守不保存
         save_raw_text = False
+        results_allowed = False
     # services 可能是 dict（测试 stub）或 loop 的 _ServiceBox（只有 __getitem__）——
     # 统一按 __getitem__ 取，取不到按"未装配"降级，绝不猜一个服务。
     try:
@@ -259,6 +301,9 @@ def run_batch(batch_id: int, *, store: Any, dossiers: Any, services: Dict[str, A
             cost_before = {"requests": 0, "tokens": 0}
     # 每条的分析成本（请求/令牌）：summary 的 requests/tokens 就是它的求和，可对拍。
     costs_by_position: Dict[int, Dict[str, int]] = {}
+    # P1-6：分析成功但降级的条目信号（组件缺失/agent_error/未归档）——按 position
+    # 收集后并入 summary["degraded"]，让汇总卡与条目 analysis run 的 degraded 一致。
+    degraded_by_position: Dict[int, List[str]] = {}
 
     # 同源预分组（用有效正文；关闭保存时正文来自运行期内存参数，不落库）
     group_ids = group_similar(
@@ -343,13 +388,16 @@ def run_batch(batch_id: int, *, store: Any, dossiers: Any, services: Dict[str, A
         costs_by_position[position] = usage
 
         dossier_id = None
+        archive_error = ""
         try:
             dossier_id = dossiers.start_dossier(text, profile_id=profile_id)
-        except Exception:  # noqa: BLE001  建档失败不影响该条结论呈现
+        except Exception as exc:  # noqa: BLE001  建档失败不影响该条结论呈现
             dossier_id = None
+            archive_error = f"{type(exc).__name__}: {exc}"
         label = str(result.get("label") or "")
         risk = result.get("risk_score")
         version = None
+        rec: Dict[str, Any] = {}
         if dossier_id is not None:
             try:
                 if usage_mark_fn is not None:
@@ -361,8 +409,15 @@ def run_batch(batch_id: int, *, store: Any, dossiers: Any, services: Dict[str, A
                                                duration_s=0.0,
                                                requests=requests, tokens=tokens) or {}
                 version = rec.get("version")
-            except Exception:  # noqa: BLE001  落库失败照常出该条结论
+            except Exception as exc:  # noqa: BLE001  落库失败照常出该条结论
                 version = None
+                rec = {"degraded": True, "error": f"{type(exc).__name__}: {exc}"}
+        # P1-6：该条"结论已出但降级"的信号（与 analysis_runs.degraded 同源），
+        # 汇总卡据此如实呈现，不再出现"卡上无异常、档案里降级"的不一致。
+        reasons = _analysis_degraded_reasons(result, rec, dossier_id,
+                                             results_allowed, archive_error)
+        if reasons:
+            degraded_by_position[position] = reasons
         store.update_item(int(it["id"]), status="ok", label=label, risk_score=risk,
                           dossier_id=dossier_id)
         ok += 1
@@ -388,7 +443,9 @@ def run_batch(batch_id: int, *, store: Any, dossiers: Any, services: Dict[str, A
                 evidence_by_dossier = getter(dossier_ids)
             except Exception:  # noqa: BLE001  证据读不到不影响主汇总
                 evidence_by_dossier = None
-    summary = batch_summary.summarize(items, evidence_by_dossier=evidence_by_dossier)
+    summary = batch_summary.summarize(
+        items, evidence_by_dossier=evidence_by_dossier,
+        degraded_by_position=degraded_by_position)
     # BUG-07/21：批次成本 = 各条目分析成本之和（与每条 analysis_runs 的
     # requests/tokens 同源可对拍）。计量面不可用（旧环境）才退回进程级段前/段后
     # 差值的旧口径，并标 cost_source=process_delta 如实说明不可逐条对拍。

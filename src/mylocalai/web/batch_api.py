@@ -366,9 +366,12 @@ async def batch_stream(batch_id: str) -> StreamingResponse:
 
     # 已完结：重建卡片（meta → card → narrative → done）
     items = store.items(bid)
-    summary = batch.get("summary") if isinstance(batch.get("summary"), dict) \
+    stored = batch.get("summary") if isinstance(batch.get("summary"), dict) else {}
+    # 优先用库内汇总（含三要素与分析降级清单 P1-6：刷新后卡片不丢这些标注）；
+    # 没有可用汇总（旧数据/异常批次）才按条目现算，行为与旧版一致。
+    summary = stored if stored.get("total") is not None \
         else batch_summary.summarize(items)
-    card = batch_summary.summary_card(batch, items)
+    card = batch_summary.summary_card(batch, items, summary=summary)
 
     def _replay():
         from mylocalai.assistant.events import make_event
