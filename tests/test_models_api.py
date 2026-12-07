@@ -542,15 +542,15 @@ class ModelCatalogApiTest(ModelsApiTestBase):
         self.assertEqual({"deleted": True, "id": "vendor/model-x"}, deleted.json())
 
     def test_read_only_and_unknown_model_fields_rejected(self):
-        """GET 派生字段（is_active）与未知字段都要被点名拒绝（400 中文 detail）。"""
+        """未知字段仍点名拒绝；GET 派生字段（is_active）现在忽略（UX P2-12 回环）。"""
         self.create_provider("acme")
         read_only = self.client.post("/api/models/providers/acme/models",
                                      json=_model("m-1", is_active=True))
-        self.assertEqual(400, read_only.status_code)
-        self.assertIn("is_active", read_only.json()["detail"])
+        self.assertEqual(200, read_only.status_code, read_only.text)
+        self.assertEqual([m["id"] for m in read_only.json()["models"]], ["m-1"])
 
         unknown = self.client.post("/api/models/providers/acme/models",
-                                   json=_model("m-1", context_windowt=65536))
+                                   json=_model("m-2", context_windowt=65536))
         self.assertEqual(400, unknown.status_code)
         self.assertIn("context_windowt", unknown.json()["detail"])
 
@@ -1035,7 +1035,8 @@ class PrivacyPreferencesApiTest(ModelsApiTestBase):
                                 external_processing_providers=["acme"])
         resp = self.client.put("/api/privacy/preferences", json=payload)
         self.assertEqual(400, resp.status_code, resp.text)
-        self.assertIn("external processing is disabled", resp.json()["detail"])
+        # UX P2-9：错误文案改中文（原来直接露英文）
+        self.assertIn("外部处理总开关", resp.json()["detail"])
         self.assertFalse(self.prefs_path.exists(), "校验失败的请求不该写盘")
 
 

@@ -379,8 +379,12 @@ class ProviderValidationTests(RegistryTestCase):
         self.assert_raises_field("provider.display_nam", registry.upsert_provider, "acme",
                                  {"base_url": "https://api.example.com/v1",
                                   "display_nam": "拼错的字段名"})
-        self.assert_raises_field("api_key_set", registry.upsert_provider, "acme",
-                                 {"base_url": "https://api.example.com/v1", "api_key_set": True})
+        # 2026-12-07 UX P2-12：GET view 派生字段（api_key_set 等）现在**忽略**
+        # 而不是 400——"读出再保存"是设置面板的自然用法；拼错字段仍然拒绝。
+        result = registry.upsert_provider("acme",
+                                          {"base_url": "https://api.example.com/v1",
+                                           "api_key_set": True})
+        self.assertEqual(result["id"], "acme")
 
     def test_provider_limit_enforced(self):
         # 内置的三家也占名额：先按"上限 - 已有数量"补满，再加第 51 个就该被拒
@@ -534,8 +538,9 @@ class ModelValidationTests(RegistryTestCase):
     def test_unknown_and_read_only_model_fields_are_rejected_by_name(self):
         self.assert_raises_field("model.contex_window", registry.upsert_model, "acme",
                                  {"id": "m", "contex_window": 8192})
-        self.assert_raises_field("model.is_active", registry.upsert_model, "acme",
-                                 {"id": "m", "is_active": True})
+        # 2026-12-07 UX P2-12：模型 view 的 is_active 等派生字段忽略（不再 400）。
+        model = registry.upsert_model("acme", {"id": "m", "is_active": True})
+        self.assertEqual(model["id"], "m")
 
     def test_duplicate_model_id_in_payload_list_rejected(self):
         self.assert_raises_field("重复", registry.upsert_provider, "acme",
