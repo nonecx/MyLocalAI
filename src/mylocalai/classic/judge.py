@@ -31,7 +31,7 @@ from mylocalai.classic.language import analyze_aggression, analyze_emotion
 from mylocalai.classic.logic import analyze_logic
 from mylocalai.classic.report import generate_report, local_fallback_report
 from mylocalai.core import tiering
-from mylocalai.llm import llm_cache
+from mylocalai.llm import llm_cache, llm_client
 from mylocalai.util.console_io import force_utf8_stdio
 
 # 一次 judge() 的总时长预算（秒）。上游不可达时原先要串行等 4 个模块 × 多次重试，
@@ -182,8 +182,12 @@ def judge(
         # 子线程看不到主线程的预算（threading.local），所以用 deadline_scope_at 继承同一个
         # 绝对截止时刻，并行不会把预算撑破（2026-10-22 修复 F3）。
         budget_at = llm_cache.deadline_at()
+        # N10：三个组件在并行线程里发起真实 LLM 调用；把发起线程的用量累积器传进去，
+        # 组件线程 attach 后其用量记回本次 judge 的回合账（否则工具段成本恒 0）。
+        usage_totals = llm_client.current_usage_totals()
 
         def _run(fn, *args):
+            llm_client.attach_usage_totals(usage_totals)
             with llm_cache.deadline_scope_at(budget_at):
                 return fn(*args)
 

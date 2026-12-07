@@ -807,42 +807,78 @@ def _thread_totals() -> Dict[str, int]:
 
 
 def record_usage(requests: int = 1, tokens: int = 0) -> None:
-    """累加真实上游用量（内部使用；供计数点调用，测试也可直接注入）。"""
+    """累加真实上游用量（内部使用；供计数点调用，测试也可直接注入）。
+
+    累积器可能被 `attach_usage_totals()` 跨线程共享（RumorAgent / classic judge 的
+    并行组件线程把用量归到**发起回合的**累积器），所以两份写都在锁内完成。
+    """
     global _usage_requests, _usage_tokens
     delta_requests = int(requests)
     delta_tokens = int(tokens)
     with _usage_lock:
         _usage_requests += delta_requests
         _usage_tokens += delta_tokens
-    totals = _thread_totals()
-    totals["requests"] += delta_requests
-    totals["tokens"] += delta_tokens
+        totals = _thread_totals()
+        totals["requests"] += delta_requests
+        totals["tokens"] += delta_tokens
+
+
+def current_usage_totals() -> Dict[str, int]:
+    """当前线程的**可变**用量累积器（供跨线程归集：子线程 attach 到它上面）。
+
+    只读语义请用 usage_mark()/usage_since()；这里返回的就是内部 dict，调用方只应
+    把它交给 `attach_usage_totals()`，不要就地改写。
+    """
+    return _thread_totals()
+
+
+def attach_usage_totals(totals: Any) -> Dict[str, int]:
+    """把当前线程的计量归属挂到调用方提供的累积器上（子线程用，N10 补强）。
+
+    背景：RumorAgent 的组件补算与 Agent 主线程、classic judge 的三路并行组件都在
+    **子线程**里调 llm_client；线程本地累积器天然收不到这些调用，导致批次/工具段
+    成本显示为 0（2026-12-07 真实体验回归：批次汇总 cost={0,0}）。父线程在打 mark
+    时把自己的累积器传进来，子线程 attach 后 record_usage 直接累到父线程账上，
+    既不丢账也不会在并发回合之间互相串账（每个回合各自一份累积器）。
+
+    `totals` 不是 dict（None/坏形状）时忽略，保持本线程独立累积，永不抛。
+    """
+    if isinstance(totals, dict):
+        _usage_local.totals = totals
+    return _thread_totals()
 
 
 def usage_mark() -> Dict[str, int]:
     """当前线程的用量快照（N10 回合计量的起点；不读进程全局值）。"""
-    totals = _thread_totals()
-    return {"requests": int(totals["requests"]), "tokens": int(totals["tokens"])}
+    with _usage_lock:
+        totals = _thread_totals()
+        return {"requests": int(totals["requests"]), "tokens": int(totals["tokens"])}
 
 
 def usage_since(mark: Any) -> Dict[str, int]:
-    """相对某次 usage_mark() 的本线程增量 {"requests", "tokens"}（不为负）。"""
-    totals = _thread_totals()
-    base = mark if isinstance(mark, dict) else {}
-    try:
-        base_requests = int(base.get("requests") or 0)
-        base_tokens = int(base.get("tokens") or 0)
-    except (TypeError, ValueError):
-        base_requests = base_tokens = 0
-    return {"requests": max(0, int(totals["requests"]) - base_requests),
-            "tokens": max(0, int(totals["tokens"]) - base_tokens)}
+    """相对某次 usage_mark() 的本线程增量 {"requests", "tokens"}（不为负）。
+
+    注意：若本线程 attach 了父线程累积器，这里的"本线程"就是父线程那一份账
+    （子线程里读它没有意义，父线程读才有意义）。
+    """
+    with _usage_lock:
+        totals = _thread_totals()
+        base = mark if isinstance(mark, dict) else {}
+        try:
+            base_requests = int(base.get("requests") or 0)
+            base_tokens = int(base.get("tokens") or 0)
+        except (TypeError, ValueError):
+            base_requests = base_tokens = 0
+        return {"requests": max(0, int(totals["requests"]) - base_requests),
+                "tokens": max(0, int(totals["tokens"]) - base_tokens)}
 
 
 def usage_reset() -> None:
     """清零**当前线程**的用量累积器（回合开始/测试隔离用；不动进程全局值）。"""
-    totals = _thread_totals()
-    totals["requests"] = 0
-    totals["tokens"] = 0
+    with _usage_lock:
+        totals = _thread_totals()
+        totals["requests"] = 0
+        totals["tokens"] = 0
 
 
 def usage_snapshot() -> Dict[str, int]:
