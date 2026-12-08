@@ -1,0 +1,205 @@
+# -*- coding: utf-8 -*-
+"""Evidence-bounded tri-fold display board (900x1340mm, 150dpi).
+The title-to-body gap becomes a three-panel information ribbon; the middle
+panel contains a diagram, an authentic unsent interaction storyboard, research
+stages, and bounded engineering/performance evidence.
+"""
+from pathlib import Path
+from PIL import Image, ImageDraw, ImageFont
+ROOT=Path(r"D:\working_space\MyLocalAI\outputs\exhibition_2026")
+OUT=ROOT/"final"; OUT.mkdir(parents=True,exist_ok=True)
+BG=ROOT/"backgrounds"/"trifold_bg_900x1340_150dpi_compact_v2.png"
+SHOT=ROOT/"screenshots_v3"/"usage_workflow_strip.png"
+DPI=150; W,H=5315,7913; S=DPI/25.4
+INK=(18,34,43); BLUE=(27,111,196); BLUE_D=(21,90,158); MUTED=(72,94,108)
+RULE=(202,219,234); WHITE=(255,255,255); PALE=(235,243,250); ORANGE=(224,118,43)
+F=r"C:\Windows\Fonts\msyh.ttc"; FB=r"C:\Windows\Fonts\msyhbd.ttc"; FE=r"C:\Windows\Fonts\bahnschrift.ttf"
+im=Image.open(BG).convert("RGB")
+assert im.size==(W,H)
+d=ImageDraw.Draw(im)
+def mm(x): return round(x*S)
+BODY_ORIGIN=265.0
+BODY_TOP=180.0
+BODY_SCALE=1.08
+HEADER_BOTTOM=151.0
+def body_y(y):
+    return BODY_TOP+(y-BODY_ORIGIN)*BODY_SCALE if y>=220 else y
+def b(x0,y0,x1,y1):
+    return (mm(x0),mm(body_y(y0)),mm(x1),mm(body_y(y1)))
+def font(pt,bold=False,latin=False): return ImageFont.truetype(FE if latin else (FB if bold else F),round(pt*DPI/72))
+def text(s,x,y,pt=23,color=INK,bold=False,anchor=None,align="left",spacing=1.18,latin=False):
+    y=body_y(y)
+    f=font(pt,bold,latin); d.multiline_text((mm(x),mm(y)),s,font=f,fill=color,anchor=anchor,align=align,spacing=round(f.size*spacing)); return f
+def wrap(s,width,pt=23,bold=False):
+    f=font(pt,bold); out=[]; cur=""
+    for ch in s:
+        q=cur+ch
+        if cur and d.textbbox((0,0),q,font=f)[2]>mm(width): out.append(cur); cur=ch
+        else: cur=q
+    if cur: out.append(cur)
+    return "\n".join(out)
+def rule(x0,y,x1,color=RULE,w=.35):
+    y=body_y(y)
+    d.line((mm(x0),mm(y),mm(x1),mm(y)),fill=color,width=max(1,mm(w)))
+def rect(x0,y0,x1,y1,fill=WHITE,outline=RULE,r=2,w=.35): d.rounded_rectangle(b(x0,y0,x1,y1),radius=mm(r),fill=fill,outline=outline,width=max(1,mm(w)))
+def arrow_down(x,y,color=BLUE):
+    y=body_y(y)
+    d.line((mm(x),mm(y),mm(x),mm(y+5)),fill=color,width=max(1,mm(.4)))
+    d.polygon([(mm(x),mm(y+6)),(mm(x-1.6),mm(y+3.8)),(mm(x+1.6),mm(y+3.8))],fill=color)
+def section(x,y,num,title,w=252):
+    text(num,x,y,23,BLUE,True,latin=True); text(title,x+17,y-1,28,INK,True); rule(x,y+12,x+w)
+def caption(s,x,y,w): text(wrap(s,w,23),x,y,23,MUTED,spacing=1.12)
+def bullet(s,x,y,w):
+    d.ellipse(b(x,y+3.5,x+2,y+5.5),fill=BLUE); text(wrap(s,w-9,23),x+7,y,23,INK,spacing=1.16)
+def label_card(x,y,w,h,title,desc):
+    rect(x,y,x+w,y+h,(252,253,255),RULE,2,.3)
+    text(title,x+4,y+4,23,BLUE_D,True)
+    text(wrap(desc,w-8,23),x+4,y+29,23,INK,spacing=1.08)
+
+# HEADER — empty official project number field; never invent a competition code.
+text("项目编号",20,45,23,BLUE,True)
+rect(20,74,163,108,(252,253,255),RULE,2,.4)
+text("打破信息茧房",450,35,76,INK,True,anchor="ma",align="center")
+text("面向网络信息的智能处理与分析平台",450,84,39,BLUE,True,anchor="ma",align="center")
+text("表达线索 · 证据整理 · 人工复核",450,124,23,MUTED,anchor="ma",align="center")
+rule(20,151,880,BLUE,.45)
+# Replace the oversized motif band with an informative three-panel ribbon.
+LX,CX,RX=24,324,624; PW=252
+d.rectangle((0,mm(151),W,mm(226)),fill=(247,249,251))
+for x,label in [(LX,"左页｜摘要 · 痛点 · 设计目标"),
+                (CX,"中页｜架构 · 使用 · 验证"),
+                (RX,"右页｜对比 · 前景 · 反思")]:
+    rect(x,157,x+PW,174,(252,253,255),RULE,1.5,.3)
+    text(label,x+4,159,23,BLUE_D,True)
+
+# LEFT PANEL: abstract, problem, goal, process.
+section(LX,265,"01","摘要")
+text(wrap("从网络文本出发，整理表达线索、公开资料与证据缺口，辅助复核，不替人裁定真假。",PW,23),LX,290,23,INK)
+text("图1｜覆盖单条核查、材料批次与主题跟踪。\n各任务保留来源和待核缺口。",LX,337,23,MUTED,spacing=1.12)
+section(LX,369,"02","痛点背景")
+label_card(LX,396,PW,66,"看语气，不足以定真假","评论中的情绪、攻击性与逻辑特征不能单独证明事实。")
+label_card(LX,470,PW,66,"信息分散，复核易断链","还需提取主张、查找相关来源、比对事件并确认材料时点。")
+text("需求来自项目场景观察与推演，\n不是正式用户调查结论。",LX,541,23,MUTED,spacing=1.15)
+section(LX,588,"03","设计目标")
+text(wrap("把查找与核对拆成可检查步骤，让依据与缺口看得见、留得下。",PW,23),LX,614,23,INK)
+for i,(h,desc) in enumerate([("主张可定位","核对哪一句"),("来源可回看","保留链接与时点"),("缺口能说明","未找到不等于证伪")]):
+    yy=651+i*48; rect(LX,yy,LX+PW,yy+42,(252,253,255),RULE,1.5,.3)
+    text(h,LX+4,yy+9,23,BLUE_D,True); text(desc,LX+106,yy+9,23,INK)
+section(LX,816,"04","工作流程")
+flow=[("输入","一段文本／待核说法"),("提取","明确任务与可核主张"),("取证","检索资料、受控读源"),("整理","证据与限制，供人复核")]
+for i,(h,desc) in enumerate(flow):
+    yy=843+i*48; rect(LX,yy,LX+PW,yy+41,(255,255,255),RULE,1.5,.3)
+    text(f"0{i+1}",LX+4,yy+8,23,BLUE,True,latin=True); text(h,LX+29,yy+8,23,INK,True)
+    text(wrap(desc,160,23),LX+76,yy+8,23,MUTED)
+    if i<3: arrow_down(LX+PW/2,yy+41)
+caption("检索失败、未命中和证据不足是不同状态。",LX,1042,PW)
+section(LX,1076,"05","结果使用原则")
+for i,s in enumerate(["风险分是规则提示，不是真假概率。","来源、原文与证据时点需复核。","没有命中资料，不等于已经证伪。"]):
+    yy=1101+i*55; rect(LX,yy,LX+PW,yy+47,(252,253,255),RULE,1.5,.3)
+    text(f"0{i+1}",LX+4,yy+10,23,BLUE,True,latin=True); text(wrap(s,210,23,True),LX+32,yy+10,23,INK,True)
+
+# CENTER PANEL: compact architecture, distinct paths, usage screenshot, native
+# iteration cards and defensible engineering microbenchmarks.
+section(CX,265,"06","系统架构与授权边界")
+def arch_node(y,h,head,desc):
+    rect(CX+4,y,CX+PW-4,y+h,(255,255,255),RULE,1.7,.3)
+    text(head,CX+8,y+3,23,BLUE_D,True)
+    text(desc,CX+55,y+2,23,INK,spacing=1.0)
+arch_node(294,21,"入口","网页 / CLI / MCP")
+arrow_down(CX+PW/2,315)
+arch_node(321,36,"任务","classic表达分析 / Agent证据核查\nAttention关注度 / 主题监测")
+arrow_down(CX+PW/2,357)
+arch_node(363,22,"资源","模型 API + 授权检索 / 受控读源")
+arrow_down(CX+PW/2,385)
+arch_node(391,22,"规则","程序计算分数、校验状态与权限")
+arrow_down(CX+PW/2,413)
+arch_node(419,28,"输出/存储","证据卡 / 报告 → 人工复核\n保存授权后写入 SQLite")
+caption("图2｜概念架构；任务按需分支，外部调用与本机保存分别授权。",CX,450,PW)
+section(CX,472,"07","两条路径：表达分析与证据核查")
+rect(CX,498,CX+PW,610,(252,253,255),RULE,2,.3)
+text("CLASSIC｜三路特征 → 规则合并 → 四类标签",CX+5,504,23,BLUE_D,True)
+text(wrap("情绪＋攻击性＋逻辑 → 水军/煽动性、情绪化谣言、理性探讨、情绪宣泄/普通争论。",PW-10,23),CX+5,535,23,INK,spacing=1.08)
+text("言论特征标签，不是真假档位或身份鉴定。",CX+5,583,23,MUTED)
+rect(CX,618,CX+PW,752,(252,253,255),RULE,2,.3)
+text("AGENT｜主张提取 → 检索证据本 → 受控读源",CX+5,624,23,BLUE_D,True)
+text(wrap("五类：高风险／疑似／存疑／低风险／无可核实陈述。",PW-10,23),CX+5,655,23,INK)
+text("0–100 是规则风险分，不是概率；模型参与部分输入。",CX+5,696,23,INK)
+text("未命中不等于证伪；结果应结合来源和限制复核。",CX+5,725,23,MUTED)
+section(CX,808,"08","真实项目界面｜本地演示交互")
+caption("真实项目 UI + 本地空数据演示；例句只预填、未发送。",CX,833,PW)
+usage=Image.open(SHOT).convert("RGB")
+uw=PW; uh=uw*usage.height/usage.width
+if uh>100.0:
+    uh=100.0; uw=uh*usage.width/usage.height
+usage=usage.resize((mm(uw),mm(uh)),Image.Resampling.LANCZOS)
+ux=CX+(PW-uw)/2; uy=845; iy=body_y(uy)
+im.paste(usage,(mm(ux),mm(iy)))
+d=ImageDraw.Draw(im); d.rounded_rectangle((mm(ux-1),mm(iy-1),mm(ux+uw+1),mm(iy+uh+1)),radius=mm(1.5),outline=BLUE,width=mm(.35))
+caption("图3｜本地演示：填入待分析文本，未发送；无模型或检索结果。",CX,uy+uh/BODY_SCALE+4,PW)
+section(CX,970,"09","研发迭代｜按资料重构")
+stages=[("A","9月下旬｜分析","情绪/攻击/逻辑"),("B","10月｜取证","主张/证据/关注度"),("C","10月底—11月初｜扩展","工程底座/MCP"),("D","11月中下旬｜护栏","档案批次/监测/授权")]
+for i,(tag,title,desc) in enumerate(stages):
+    col=i%2; row=i//2; xx=CX+col*128; yy=996+row*36
+    rect(xx,yy,xx+122,yy+32,WHITE,RULE,1.5,.3)
+    text(tag,xx+3,yy+1,23,BLUE_D,True,latin=True)
+    text(title,xx+18,yy,23,INK,True)
+    text(wrap(desc,110,23),xx+4,yy+18,23,MUTED,spacing=1.0)
+caption("图4｜据报告/日记归纳；阶段非官方版本号或迭代轮数。",CX,1075,PW)
+section(CX,1100,"10","工程验证与性能边界")
+rect(CX,1126,CX+122,1172,(255,255,255),RULE,1.5,.3)
+rect(CX+130,1126,CX+PW,1172,(255,255,255),RULE,1.5,.3)
+text("20,000组",CX+4,1127,23,BLUE_D,True); text("合成输入／0规则违规",CX+4,1148,23,INK)
+text("17类",CX+134,1127,23,BLUE_D,True); text("构造护栏按预期处置",CX+134,1148,23,INK)
+text(wrap("固定seed=20261125 · Win11/Python3.12.10 · 记录于2026-11-29。",PW,23),CX,1176,23,MUTED)
+text(wrap("函数微基准：关注度E≈85,002次/秒；风险规则≈478次/秒。",PW,23),CX,1200,23,INK)
+text(wrap("合成输入的纯函数速度；不含模型/API/网络，不代表端到端吞吐。",PW,23),CX,1224,23,MUTED)
+text(wrap("探索性 classic API 样本 n=12（2026-11-25）：冷启动均值76.6秒、中位71.5秒、峰值148.5秒。",PW,23),CX,1248,23,INK)
+text(wrap("6/12出现至少一个组件降级；共享网关当时拥塞，不能当作一般性能保证。",PW,23),CX,1280,23,MUTED)
+text(wrap("工程检查不等于核查准确率；尚无足够双人标注集对照评估。",PW,23),CX,1310,23,ORANGE,True)
+
+# RIGHT PANEL: comparison, innovation, scenarios, limits and reflections.
+section(RX,265,"11","对比优势｜工程流程差异")
+# Side-by-side text comparison, deliberately avoiding unsupported ranking claims.
+rect(RX,292,RX+121,480,(255,255,255),RULE,1.8,.3)
+rect(RX+131,292,RX+PW,480,(255,255,255),RULE,1.8,.3)
+text("本项目",RX+5,297,23,BLUE_D,True)
+text("一次性问答",RX+136,297,23,BLUE_D,True)
+left_items=["任务分路：classic / Agent / 批次 / 监测。","资料流程：整理来源、时点、缺口并可存档。","复核方式：规则计算，留记录供再次检查。"]
+right_items=["开放式问答灵活，适合一次性咨询。","需使用者自行组织资料、链接与后续跟踪。","是否可复算、留档取决于所用工具和操作。"]
+for i,(a,c) in enumerate(zip(left_items,right_items)):
+    yy=330+i*50
+    bullet(a,RX+5,yy,110); bullet(c,RX+136,yy,110)
+caption("图5｜只比较工作流程，不作同条件效果或速度排名。",RX,486,PW)
+section(RX,518,"12","核心创新｜流程工程组合")
+for i,s in enumerate(["分析任务分路，避免不同问题共用同一流程。","程序规则与模型输入分开，结果连到来源记录。","授权、受控浏览、失败降级纳入工程边界。"]): bullet(s,RX,545+i*41,PW)
+caption("工程组合特点，不宣称单项技术首创或效果领先。",RX,674,PW)
+section(RX,704,"13","应用前景｜仍待验证")
+text(wrap("可探索网络素养讨论、公开资料整理、持续主题跟踪。",PW,23),RX,731,23,INK)
+text(wrap("使用者是否更易找到来源、理解缺口并完成复核，仍需真实试用。",PW,23),RX,778,23,MUTED)
+section(RX,816,"14","不足与反思")
+limits=["渠道有限/反爬/事件筛选可能漏资料；未命中不等于证伪。",
+        "模型参与主张提取和部分特征输入，可能误读语境。",
+        "Attention E 有代理估值，不代表全网阅读/留言总量。",
+        "缺少充分标注集对照，工程测试不能推出核查准确率。"]
+for i,s in enumerate(limits): bullet(s,RX,842+i*43,PW)
+section(RX,1028,"15","隐私授权")
+text(wrap("外部模型/检索获授权后离机调用；本机部署不等于全程本地。",PW,23),RX,1055,23,INK)
+section(RX,1096,"16","下一步验证")
+text(wrap("固定真实样本、双人标注，检查主张提取、证据覆盖和复核体验。",PW,23),RX,1123,23,INK)
+text("尚未完成标注集对照评价。",RX,1170,23,ORANGE,True)
+
+# Preview with nonprinting fold guides; high-resolution RGB and generic CMYK files.
+prev=im.resize((1200,1787),Image.Resampling.LANCZOS); pd=ImageDraw.Draw(prev)
+for fx in (300,600):
+    x=round(fx*1200/900)
+    for y in range(0,prev.height,18): pd.line((x,y,x,min(y+9,prev.height)),fill=(174,201,225),width=1)
+prev.save(OUT/"exhibition_trifold_900x1340_preview_v5.png",optimize=True)
+prev.save(OUT/"exhibition_trifold_900x1340_preview.png",optimize=True)
+im.save(OUT/"exhibition_trifold_900x1340_150dpi_RGB_v5.png",format="PNG",dpi=(150,150),optimize=True)
+im.save(OUT/"exhibition_trifold_900x1340_150dpi_RGB.png",format="PNG",dpi=(150,150),optimize=True)
+cmyk=im.convert("CMYK")
+cmyk.save(OUT/"exhibition_trifold_900x1340_150dpi_CMYK_v5.tif",format="TIFF",compression="tiff_lzw",dpi=(150,150))
+cmyk.save(OUT/"exhibition_trifold_900x1340_150dpi_CMYK.tif",format="TIFF",compression="tiff_lzw",dpi=(150,150))
+cmyk.save(OUT/"exhibition_trifold_900x1340_150dpi_CMYK_v5.pdf",format="PDF",resolution=150,quality=95)
+cmyk.save(OUT/"exhibition_trifold_900x1340_150dpi_CMYK.pdf",format="PDF",resolution=150,quality=95)
+print("done",im.size,"V5 board; body starts at",BODY_TOP,"mm; usage strip",uw,"x",uh,"mm")

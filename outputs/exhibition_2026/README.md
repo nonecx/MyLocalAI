@@ -1,0 +1,36 @@
+# 展板制作交付索引
+
+项目：**打破信息茧房——面向网络信息的智能处理与分析平台**
+
+## 最新成品（V5）
+
+- 主印刷文件（用户指定路径，已更新）：`final/exhibition_trifold_900x1340_150dpi_CMYK.pdf`
+- 版本归档 PDF：`final/exhibition_trifold_900x1340_150dpi_CMYK_v5.pdf`
+- 高分辨率 TIFF：`final/exhibition_trifold_900x1340_150dpi_CMYK_v5.tif`
+- RGB 原图校样：`final/exhibition_trifold_900x1340_150dpi_RGB_v5.png`
+- 预览图（含仅供预览的折线标记）：`final/exhibition_trifold_900x1340_preview_v5.png`
+- 复现脚本：`final/render_exhibition_board_v5.py`
+- 印前注意事项：`final/PRINT_HANDOFF_V5.md`
+- V5把标题下的大面积装饰空白改成三栏内容导读，正文提前；补全架构图、带阶段时间的研发过程、工程/性能数据、实际前端使用流程图及右栏对比/创新/前景/反思。
+- V4及此前版本保留作对照；V5为当前修订稿。
+
+## 协作产物
+
+- `screenshots/mylocalai-chat-home.png`：本地真实 UI 的欢迎空态主内容面板截图；未使用左侧会话/档案区域，未发送分析或搜索内容。截图采集事实详见 `screenshots/SCREENSHOT_NOTES.md`。
+- `screenshots_v3/usage_workflow_strip.png`：由真实首页与原生输入框截图排版的两步使用流程；显示文本已填入但未发送，无真实分析/检索结果。来源与边界详见 `screenshots_v3/USAGE_WORKFLOW_NOTES.md`。
+- `content_v2/COPY_V2.md` / `content_v2/SOURCES_V2.md`：文案池、事实来源与数据口径；校审引用不印在成品上。
+- `content/BOARD_COPY.md`：含三栏文案、图名图注及审核来源标记的完整文字底稿；`[S#]` 仅供校审、不印在成品上。
+- `content/FACT_CHECK.md`：事实核查、风险边界、赛事内容禁区自查。
+- `backgrounds/trifold_bg_900x1340_150dpi.png`：文字/截图以外的浅色三栏科技背景底图（RGB）。
+- `backgrounds/trifold_bg_preview.png`：带折线辅助标记的底图预览。
+- `backgrounds/trifold_bg_notes.md` / `render_trifold_background.py`：背景设计说明及复现源。
+
+## 版式暂行假设
+
+正面按 900×1340mm，全宽三栏各 300mm。折线 x=300、600mm，线两侧各20mm为重要信息禁区。规格给出 140mm 标题区 +1120mm 主体区 =1260mm，与 1340mm 总高相差 80mm；本版暂按上下各留 40mm处理。**请提交印前前先找主办方/制作方确认成品总高、折页模板/展开尺寸、留边与出血。**
+
+左上留项目编号框但未编造编号。收到主办方分配号后再填。
+
+## CMYK 色彩重要提示
+
+PDF/TIFF 是 Pillow 通用 RGB→CMYK 转换、没有印厂专用 ICC 校准、专色、黑版或总墨量控制；CMYK 模式本身不保证最终油墨颜色。请让制作方提供 ICC 或按他们的 RIP 流程转换并打样；不要未经校色直接批量印刷。
