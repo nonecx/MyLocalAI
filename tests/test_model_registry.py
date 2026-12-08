@@ -623,6 +623,147 @@ class MutationTests(RegistryTestCase):
     def test_delete_model_unknown_provider_returns_false(self):
         self.assertFalse(registry.delete_model("nope", "m"))
 
+    def test_rename_model_preserves_slot_complete_fields_and_explicit_active(self):
+        self.create_provider()
+        registry.upsert_model("acme", {"id": "before"})
+        registry.upsert_model("acme", {"id": "old", "display_name": "旧模型",
+                                       "context_window": 65536, "max_output_tokens": 8192,
+                                       "input_types": ["text", "image"], "enabled": True,
+                                       "reasoning": {"enabled": True, "param": "effort",
+                                                     "active_tier": "high", "tiers": [
+                                                         {"tier": "off", "api_value": None},
+                                                         {"tier": "high", "api_value": "high"}]}})
+        registry.upsert_model("acme", {"id": "after"})
+        registry.set_active("acme", "old")
+        payload = {"id": "vendor/new", "display_name": "新模型",
+                   "context_window": 131072, "max_output_tokens": 16384,
+                   "input_types": ["text", "image"], "enabled": True,
+                   "reasoning": {"enabled": True, "param": "reasoning_effort",
+                                 "active_tier": "medium", "tiers": [
+                                     {"tier": "off", "api_value": None},
+                                     {"tier": "medium", "api_value": "medium"}]}}
+
+        with mock.patch.object(registry, "_save_state", wraps=registry._save_state) as save:
+            result = registry.rename_model("acme", "old", payload)
+        save.assert_called_once()
+        self.assertEqual(["before", "vendor/new", "after"],
+                         [model["id"] for model in result["models"]],
+                         "重命名必须保留目录原槽位")
+        renamed = result["models"][1]
+        for key in ("id", "display_name", "context_window", "max_output_tokens",
+                    "input_types", "enabled", "reasoning"):
+            self.assertEqual(payload[key], renamed[key], f"重命名应保留完整字段 {key}")
+        self.assertTrue(renamed["is_active"])
+        self.assertEqual({"provider": "acme", "model": "vendor/new"}, registry.active())
+        registry.reset_cache()
+        self.assertEqual(["before", "vendor/new", "after"],
+                         [model["id"] for model in registry.provider_view("acme")["models"]])
+
+    def test_rename_implicit_builtin_active_becomes_explicit_new_id(self):
+        registry.set_active("deepseek")
+        self.assertEqual({"provider": "deepseek", "model": "deepseek-chat"}, registry.active())
+        self.assertIsNone(json.loads(self.models_path.read_text(encoding="utf-8"))["active"]["model"])
+
+        result = registry.rename_model("deepseek", "deepseek-chat", {
+            "id": "deepseek-v4", "display_name": "DeepSeek V4",
+            "context_window": 65536, "max_output_tokens": 8192,
+            "input_types": ["text"], "enabled": True,
+            "reasoning": {"enabled": False, "param": "reasoning_effort",
+                          "active_tier": "off", "tiers": [{"tier": "off", "api_value": None}]}})
+        self.assertEqual({"provider": "deepseek", "model": "deepseek-v4"}, registry.active())
+        disk = json.loads(self.models_path.read_text(encoding="utf-8"))
+        self.assertEqual({"provider": "deepseek", "model": "deepseek-v4"}, disk["active"])
+        self.assertTrue(next(model for model in result["models"]
+                             if model["id"] == "deepseek-v4")["is_active"])
+
+    def test_rename_custom_implicit_fallback_keeps_original_slot(self):
+        self.create_provider()
+        registry.upsert_model("acme", {"id": "first"})
+        registry.upsert_model("acme", {"id": "second"})
+        registry.set_active("acme")
+        self.assertEqual({"provider": "acme", "model": "first"}, registry.active())
+        result = registry.rename_model("acme", "first", {"id": "first-renamed"})
+        self.assertEqual(["first-renamed", "second"],
+                         [model["id"] for model in result["models"]])
+        self.assertEqual({"provider": "acme", "model": "first-renamed"}, registry.active())
+        self.assertIsNone(json.loads(self.models_path.read_text(encoding="utf-8"))["active"]["model"])
+
+    def test_rename_active_model_to_disabled_clears_selection_and_uses_enabled_fallback(self):
+        self.create_provider()
+        registry.upsert_model("acme", {"id": "selected"})
+        registry.upsert_model("acme", {"id": "fallback"})
+        registry.set_active("acme", "selected")
+
+        result = registry.rename_model("acme", "selected", {
+            "id": "renamed-disabled", "enabled": False,
+            "context_window": 65536, "max_output_tokens": 8192,
+            "input_types": ["text"],
+            "reasoning": {"enabled": False, "param": "reasoning_effort",
+                          "active_tier": "off", "tiers": [{"tier": "off", "api_value": None}]}})
+
+        disk = json.loads(self.models_path.read_text(encoding="utf-8"))
+        self.assertEqual({"provider": "acme", "model": None}, disk["active"],
+                         "禁用的新模型不得保留为显式 active")
+        self.assertEqual({"provider": "acme", "model": "fallback"}, registry.active(),
+                         "active.model 清空后应解析到另一个启用模型")
+        models = result["models"]
+        disabled = next(model for model in models if model["id"] == "renamed-disabled")
+        fallback = next(model for model in models if model["id"] == "fallback")
+        self.assertFalse(disabled["enabled"])
+        self.assertFalse(disabled["is_active"], "禁用模型不能被视为当前模型")
+        self.assertTrue(fallback["is_active"])
+        self.assertEqual("fallback", registry.runtime_resolution()["model"],
+                         "运行期不能使用刚重命名且已禁用的模型")
+
+    def test_rename_collision_or_missing_source_leaves_file_and_active_unchanged(self):
+        self.create_provider()
+        registry.upsert_model("acme", {"id": "old"})
+        registry.upsert_model("acme", {"id": "occupied"})
+        registry.set_active("acme", "old")
+        before = self.models_path.read_bytes()
+        active_before = json.loads(before)["active"]
+        with self.assertRaises(registry.ModelRegistryError) as ctx:
+            registry.rename_model("acme", "old", {"id": "occupied"})
+        self.assertIn("已存在", str(ctx.exception))
+        self.assertIsNone(registry.rename_model("acme", "missing", {"id": "new"}))
+        self.assertIsNone(registry.rename_model("ghost", "old", {"id": "new"}))
+        self.assertEqual(before, self.models_path.read_bytes())
+        self.assertEqual(active_before, json.loads(self.models_path.read_bytes())["active"])
+        self.assertEqual({"provider": "acme", "model": "old"}, registry.active())
+
+    def test_rename_invalid_body_or_context_leaves_file_and_active_unchanged(self):
+        self.create_provider()
+        registry.upsert_model("acme", {"id": "old"})
+        registry.set_active("acme", "old")
+        before = self.models_path.read_bytes()
+        for payload in (None, {"id": "new", "context_window": 1, "max_output_tokens": 2},
+                        {"id": "new", "input_types": []}):
+            with self.subTest(payload=payload):
+                with self.assertRaises(registry.ModelRegistryError):
+                    registry.rename_model("acme", "old", payload)
+                self.assertEqual(before, self.models_path.read_bytes())
+                self.assertEqual({"provider": "acme", "model": "old"}, registry.active())
+
+    def test_rename_save_failure_keeps_original_file_active_and_cache(self):
+        self.create_provider()
+        registry.upsert_model("acme", {"id": "old"})
+        registry.upsert_model("acme", {"id": "later"})
+        registry.set_active("acme", "old")
+        registry.view()  # 明确预热读缓存，失败后必须继续可用且保持旧快照
+        before = self.models_path.read_bytes()
+        cache_before = copy.deepcopy(registry._MODELS_CACHE)
+        with mock.patch.object(registry, "_atomic_write_json",
+                               side_effect=OSError("模拟原子写盘失败")) as write:
+            with self.assertRaises(OSError):
+                registry.rename_model("acme", "old", {"id": "new"})
+        write.assert_called_once()
+        self.assertEqual(before, self.models_path.read_bytes())
+        self.assertEqual({"provider": "acme", "model": "old"}, registry.active())
+        self.assertEqual(["old", "later"],
+                         [model["id"] for model in registry.provider_view("acme")["models"]])
+        self.assertEqual(cache_before, registry._MODELS_CACHE,
+                         "保存失败不应失效或污染原缓存")
+
 
 class ReorderModelsTests(RegistryTestCase):
     """`reorder_models()`：order 必须与现有目录完全相等（规格 §8.2）。"""

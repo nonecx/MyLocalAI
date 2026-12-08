@@ -67,6 +67,7 @@ __all__ = [
     "upsert_provider",
     "delete_provider",
     "upsert_model",
+    "rename_model",
     "delete_model",
     "reorder_models",
     "restore_default_models",
@@ -1375,6 +1376,61 @@ def upsert_model(pid: str, payload: Dict[str, Any]) -> Dict[str, Any]:
             models.append(model)
         _reconcile_active(state)
         _save_state(state)
+    view_result = provider_view(pid)
+    return view_result if view_result is not None else {}
+
+
+def rename_model(pid: str, old_id: str, payload: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """原子地重命名目录中的一个模型；未知提供方/源模型返回 None。
+
+    新模型对象先完整规范化，随后在同一把锁内检查目标 ID、替换原目录槽位并调整
+    active 指针，最终只调用一次 `_save_state()`。因 `_save_state()` 使用同目录原子
+    replace，校验失败不会写盘；写盘失败时内存缓存仍保留磁盘上的旧快照。
+
+    内置模型可能通过 providers.json 隐式成为 active（active.model 为 None）。若重命名
+    的正是当前隐式内置模型，则把新 ID 显式写入 active，避免解析器下一次又选回旧内置 ID。
+    自定义提供方的 first-enabled 回退则依赖原目录槽位，替换槽位后自然解析到新 ID。
+    """
+    pid = _validate_provider_id(pid)
+    source_id = old_id.strip() if isinstance(old_id, str) else old_id
+    with _LOCK:
+        state, _warns = _ensure_models()
+        entry = state["providers"].get(pid)
+        if entry is None:
+            return None
+        models = entry["models"]
+        source_index = next((index for index, model in enumerate(models)
+                             if model["id"] == source_id), None)
+        if source_index is None:
+            return None
+        if not isinstance(payload, dict):
+            raise ModelRegistryError(
+                f"模型请求体必须是对象，实际是 {type(payload).__name__}。")
+
+        renamed = _normalize_model(payload, "model")
+        new_id = renamed["id"]
+        if any(index != source_index and model["id"] == new_id
+               for index, model in enumerate(models)):
+            raise ModelRegistryError(
+                f"模型 ID {new_id!r} 已存在于提供方 {pid!r} 的目录中，不能重命名为重复 ID。")
+
+        active = state["active"]
+        migrate_active = False
+        if active["provider"] == pid:
+            if active["model"] == source_id:
+                migrate_active = True
+            elif (active["model"] is None and new_id != source_id and _is_builtin(pid)
+                  and _resolve_active_model(state, pid) == source_id):
+                migrate_active = True
+
+        # 原槽位替换，避免改变目录顺序/first-enabled 默认选择。
+        models[source_index] = renamed
+        if migrate_active:
+            # 当前模型重命名后若被一并停用，不能把 active 指向这个不可运行的 ID；
+            # 清空显式选择，让现有解析器转向 builtin 或目录首个启用模型。
+            active["model"] = new_id if renamed["enabled"] else None
+        _save_state(state)
+
     view_result = provider_view(pid)
     return view_result if view_result is not None else {}
 

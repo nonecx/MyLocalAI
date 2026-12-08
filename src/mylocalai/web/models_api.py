@@ -406,6 +406,28 @@ def upsert_provider_model(pid: str = Path(..., min_length=1),
     return result
 
 
+@router.put("/providers/{pid}/models/{old_id:path}")
+def rename_provider_model(pid: str = Path(..., min_length=1),
+                          old_id: str = Path(..., min_length=1),
+                          body: Any = Body(...)) -> Dict[str, Any]:
+    """原子重命名目录内一个模型；body 是完整新模型对象，成功返回 provider view。
+
+    old_id 使用 `:path`，因此 `encodeURIComponent()` 编码后的 slash ID 可以按原样匹配。
+    未知提供方/源模型 → 404，模型校验/目标 ID 冲突 → 400，写盘失败 → 500。
+    与新增/覆盖 POST 分离，避免重命名中途删除旧模型后新模型校验失败。
+    """
+    payload = _body_dict(body)
+    _provider_or_404(pid)
+    result = _save(lambda: model_registry.rename_model(pid, old_id, payload),
+                   f"模型配置 {model_registry.registry_path()}")
+    if result is None:
+        raise HTTPException(
+            status_code=404,
+            detail=f"提供方 {pid!r} 下没有模型 {old_id!r}（或该提供方本身不存在）。")
+    _refresh_after_write()
+    return result
+
+
 @router.delete("/providers/{pid}/models/{model_id:path}")
 def delete_provider_model(pid: str = Path(..., min_length=1),
                           model_id: str = Path(..., min_length=1)) -> Dict[str, Any]:
