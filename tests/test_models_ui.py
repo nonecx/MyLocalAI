@@ -125,6 +125,15 @@ def _parse_router_paths(source: str, fallback_prefix: str = "") -> set:
     return {prefix + path for path in paths}
 
 
+def _parse_router_method_paths(source: str, fallback_prefix: str = "") -> set:
+    """抽取后端路由的 (HTTP 方法, 前缀+路径)，检查同一路径不能只靠别的方法凑数。"""
+    prefix_matched = re.search(r"APIRouter\(\s*prefix\s*=\s*[\"']([^\"']*)[\"']", source)
+    prefix = prefix_matched.group(1) if prefix_matched else fallback_prefix
+    routes = re.findall(
+        r"@router\.(get|post|put|delete|patch)\(\s*[\"']([^\"']*)[\"']", source)
+    return {(method.upper(), prefix + path) for method, path in routes}
+
+
 _FUNCTION_RE = re.compile(r"\bfunction\s+([A-Za-z_$][\w$]*)\s*\(")
 
 
@@ -371,10 +380,14 @@ class SettingsUiStructureTest(unittest.TestCase):
         # ② 触发条件：两段都存在且不同；缺一段/相同 → 返回 null 不渲染
         self.assertTrue(_has(body, "state.data.active"), "没有读面板当前选择 active 段")
         self.assertTrue(_has(body, "state.data.runtime"), "没有读运行期生效 runtime 段")
-        self.assertTrue(_matches(body, r"activeProvider\s*===\s*runtimeProvider"),
-                        "没有比较两个提供方：判断不出'面板选择是否生效'")
+        self.assertTrue(_matches(
+            body, r"providerMismatch\s*=\s*activeProvider\s*!==\s*runtimeProvider"),
+            "提示应基于面板与运行时提供方差异构造 providerMismatch")
+        self.assertTrue(_matches(body,
+                                 r"if\s*\(\s*!providerMismatch\s*&&\s*!modelMismatch\s*\)\s*return\s+null"),
+                        "只有提供方与模型都一致时才应不显示运行时差异提示")
         self.assertTrue(_matches(body, r"return null"),
-                        "不匹配时应返回 null（renderPane 据此跳过挂载）")
+                        "两类状态都匹配时应返回 null（renderPane 据此跳过挂载）")
         # ③ 文案锚点（用词面锚住，不锁整段字节）
         for anchor in ("实际生效的提供方是", "LLM_PROVIDER=", "来自默认解析",
                        "且当前生效提供方未配置密钥"):
@@ -386,6 +399,166 @@ class SettingsUiStructureTest(unittest.TestCase):
         # 样式不造新 CSS：盒底 .settings-notice + chat.css 既有的 key-health-* 变体
         self.assertTrue(_matches(body, r'settings-notice\s+key-health-card\s+key-health-none'),
                         "错配警示卡应复用 .settings-notice 盒底与既有 key-health-none 配色变体")
+
+    def test_model_level_runtime_mismatch_is_reported_for_same_provider(self):
+        """提供方相同但模型 ID 被环境变量覆盖时，警示仍应明确两种模型的来源。"""
+        body = _function_body(self.js, "buildEnvOverrideNotice")
+        self.assertTrue(body, "settings.js 缺少运行时覆盖提示函数")
+        self.assertTrue(_has(body, "active.model"), "提示没有读取面板所选模型 ID")
+        self.assertTrue(_has(body, "runtime.model"), "提示没有读取运行时生效模型 ID")
+        self.assertTrue(_matches(body, r"modelMismatch\s*=.*activeModel\s*!==\s*runtimeModel"),
+                        "没有基于 active.model/runtime.model 的差异设置 modelMismatch")
+        self.assertTrue(_matches(body,
+                                 r"if\s*\(\s*!providerMismatch\s*&&\s*!modelMismatch\s*\)\s*return\s+null"),
+                        "同提供方但模型不同仍须越过无差异的早退条件")
+        self.assertTrue(_matches(body, r'if\s*\(providerMismatch\)\s*\{[\s\S]*?\}\s*else\s*\{'),
+                        "提供方差异与同提供方模型差异应进入不同的提示分支")
+        self.assertTrue(_matches(body, r'titleText\s*=\s*"面板所选模型与运行模型不一致："'),
+                        "同提供方模型差异提示应明确区别面板模型与运行模型")
+        self.assertTrue(_matches(body, r'请检查该提供方的 \*_MODEL 环境变量'),
+                        "模型差异提示应指导检查该提供方的 *_MODEL，而非误报 LLM_PROVIDER")
+        for label in ("面板所选模型是", "当前运行模型是"):
+            self.assertIn(label, body, f"模型差异提示缺少清楚的状态区分：{label}")
+        self.assertTrue(_has(body, "el("), "模型覆盖提示应构造可见 DOM，而非只计算差异")
+
+    def test_empty_input_types_are_rejected_before_catalog_save(self):
+        """保存目录时全不选输入类型应中止，不得静默把载荷补成 text。"""
+        body = _function_body(self.js, "saveCatalog")
+        self.assertTrue(body, "settings.js 里没有 saveCatalog")
+        guard_match = re.search(
+            r"if\s*\(\s*(?:!Array\.isArray\(\s*draft\.inputTypes\s*\)\s*\|\|\s*)?!draft\.inputTypes\.length\s*\)\s*\{",
+            body)
+        self.assertIsNotNone(guard_match,
+                             "saveCatalog 必须在组装载荷前拒绝非数组或空 inputTypes")
+        guard_start = body.find("{", guard_match.start())
+        guard_body = _brace_block(body, guard_start)
+        self.assertTrue(_matches(guard_body, r"showStatus\(\s*\"error\""),
+                        "空输入类型时应在页面显示错误")
+        self.assertTrue(_matches(guard_body, r"\breturn\s*;"),
+                        "空输入类型时必须中止，不得继续构造保存载荷")
+        self.assertLess(guard_match.start(), body.find("payloads.push"),
+                        "空输入类型校验必须先于构造/发送保存载荷")
+        self.assertTrue(_has(body, "input_types: draft.inputTypes.slice()"),
+                        "保存载荷应原样使用已选输入类型")
+        self.assertFalse(_has(body, 'inputTypes.length ? draft.inputTypes.slice() : ["text"]'),
+                         "不应把用户全部取消的输入类型静默改回 text")
+
+    def test_unsaved_catalog_confirmation_cancellation_precedes_provider_writes(self):
+        """保存既有提供方/切换当前提供方时先确认，取消分支直接 return 且不请求。"""
+        cases = (
+            ("saveProvider", r'request\(\s*"PUT"\s*,\s*apiPath\(\s*SETTINGS_API\.provider'),
+            ("activateProvider", r'request\(\s*"POST"\s*,\s*apiPath\(\s*SETTINGS_API\.providerActivate'),
+        )
+        for name, request_pattern in cases:
+            with self.subTest(action=name):
+                body = _function_body(self.js, name)
+                self.assertTrue(body, f"settings.js 里没有 {name}")
+                confirmation = re.search(
+                    r"if\s*\([^)]*!confirmDiscardDraft\([^)]*\)\s*\)\s*return\s*;",
+                    body, re.S)
+                self.assertIsNotNone(confirmation,
+                                     f"{name} 必须让取消确认直接中止，而不是继续执行")
+                request = re.search(request_pattern, body, re.S)
+                self.assertIsNotNone(request, f"{name} 中没有预期写请求，测试锚点已失效")
+                self.assertLess(confirmation.start(), request.start(),
+                                f"{name} 在确认未保存草稿之前就发出了写请求")
+
+    def test_model_card_shows_panel_selection_and_can_activate_model(self):
+        """卡片明确显示 panel active，并为已保存模型提供直接设为当前动作。"""
+        clone = _function_body(self.js, "cloneModel")
+        self.assertTrue(clone, "settings.js 里没有 cloneModel")
+        self.assertTrue(_matches(clone,
+                                 r"isActive\s*:\s*(?:src\.is_active\s*===\s*true|Boolean\(src\.is_active\)|!!\s*src\.is_active)"),
+                        "cloneModel 没以布尔语义保留后端 model-level is_active")
+        card = _function_body(self.js, "buildModelCard")
+        self.assertTrue(card, "settings.js 里没有 buildModelCard")
+        self.assertTrue(_has(card, "draft.isActive"), "模型卡没有使用 isActive 标记面板所选模型")
+        self.assertIn('"面板所选模型"', card, "模型卡需标记面板当前选中的模型")
+        self.assertIn("activateModel(provider, draft)", card,
+                      "模型卡缺少可用的设为当前模型处理器")
+        action = _function_body(self.js, "activateModel")
+        self.assertTrue(action, "没有定义 activateModel，模型卡按钮会悬空")
+        self.assertTrue(_matches(action,
+                                 r'request\(\s*"POST"\s*,\s*apiPath\(\s*SETTINGS_API\.providerActivate'),
+                        "设为当前模型应复用 provider activate API")
+        self.assertTrue(_has(action, "draft.origId"),
+                        "激活已有模型时应传模型 ID，而不是只切换提供方")
+
+    def test_provider_activation_preserves_same_provider_model_and_leaves_new_provider_unpinned(self):
+        """切 provider 不显式锁住目录首项；同 provider 激活时保留面板已选模型。"""
+        picker = _function_body(self.js, "pickActivateModel")
+        self.assertTrue(picker, "settings.js 里没有 pickActivateModel")
+        self.assertTrue(_matches(picker,
+                                 r"active\.provider[\s\S]*?provider\.id[\s\S]*?active\.model[\s\S]*?return String\(active\.model\)"),
+                        "同一提供方再次激活时应保留已显式选择的 active.model")
+        self.assertTrue(_matches(picker, r"return\s+\"\"\s*;?"),
+                        "切换到其他提供方时应省略模型选择，交给后端运行时优先级解析")
+        self.assertFalse(_has(picker, "provider.models"),
+                         "切换提供方不能把目录第一模型写成 active.model，从而压过 builtin 默认")
+
+        activate = _function_body(self.js, "activateProvider")
+        self.assertTrue(activate, "settings.js 里没有 activateProvider")
+        self.assertTrue(_has(activate, "pickActivateModel(provider)"),
+                        "设为当前提供方时没有按同 provider / 跨 provider 选择模型")
+        self.assertTrue(_matches(activate, r"model\s*\?\s*\{\s*model\s*:\s*model\s*\}\s*:\s*\{\s*\}"),
+                        "没有显式模型时必须发送空对象，让运行时采用 builtin→first-enabled 优先级")
+
+    def test_disabled_non_active_model_cannot_be_activated_and_toggle_refreshes_button(self):
+        """未选中的已保存 disabled 模型不可激活；启用开关应即时刷新激活按钮。"""
+        body = _function_body(self.js, "buildModelCard")
+        self.assertTrue(body, "settings.js 里没有 buildModelCard")
+        self.assertTrue(_matches(
+            body, r"canActivateStoredModel\s*=\s*unchangedStoredId\s*&&\s*draft\.enabled\s*!==\s*false\s*&&\s*!draft\.isActive"),
+            "激活可见性必须同时要求已存模型 ID 未变、模型 enabled 且非当前选择")
+        self.assertTrue(_matches(body, r"if\s*\(\s*canActivateStoredModel\s*&&\s*!activateBtn\.parentNode\s*\)"),
+                        "模型转为可激活时应将设为当前按钮插入模型卡")
+        self.assertTrue(_matches(body, r"else\s+if\s*\(\s*!canActivateStoredModel\s*&&\s*activateBtn\.parentNode\s*\)"),
+                        "模型禁用或状态变化后应移除设为当前按钮")
+
+        listener = re.search(
+            r'enabledInput\.addEventListener\(\s*"change"\s*,\s*\(\)\s*=>\s*\{', body)
+        self.assertIsNotNone(listener, "模型启用开关缺少 change 监听器")
+        open_brace = body.find("{", listener.start())
+        listener_body = _brace_block(body, open_brace)
+        self.assertTrue(_matches(listener_body, r"draft\.enabled\s*=\s*enabledInput\.checked"),
+                        "启用开关 change 时必须先更新草稿状态")
+        self.assertTrue(_calls(listener_body, "refreshModelStatus"),
+                        "启用/禁用后需即时刷新 active badge 与设为当前按钮")
+
+    def test_renaming_model_uses_one_put_without_delete_then_post(self):
+        """改模型 ID 时以完整对象原子 PUT；不拆成旧 DELETE + 新 POST。"""
+        body = _function_body(self.js, "saveCatalog")
+        self.assertTrue(body, "settings.js 里没有 saveCatalog")
+        matched = re.search(
+            r"if\s*\(\s*item\.draft\.origId\s*&&\s*item\.draft\.origId\s*!==\s*item\.body\.id\s*\)\s*\{",
+            body)
+        self.assertIsNotNone(matched, "没有区分已保存模型 ID 变更与普通 upsert")
+        branch_start = matched.end()
+        else_match = re.search(r"\}\s*else\s*\{", body[branch_start:])
+        self.assertIsNotNone(else_match, "rename 分支应与新增/同 ID upsert 分支明确区分")
+        rename_branch = body[branch_start:branch_start + else_match.start()]
+        upsert_branch = body[branch_start + else_match.end():]
+        self.assertTrue(_matches(rename_branch,
+                                 r'request\(\s*"PUT"\s*,\s*apiPath\(\s*SETTINGS_API\.providerModelRename'),
+                        "rename 分支必须 PUT providerModelRename")
+        self.assertTrue(_matches(rename_branch, r"providerModelRename[\s\S]*?item\.body"),
+                        "rename PUT 必须发送完整新模型对象 item.body")
+        self.assertFalse(_matches(rename_branch, r'request\(\s*"(?:DELETE|POST)"'),
+                         "rename 分支不得先 DELETE 旧模型或 POST 新模型")
+        self.assertTrue(_matches(upsert_branch,
+                                 r'request\(\s*"POST"\s*,\s*apiPath\(\s*SETTINGS_API\.providerModels'),
+                        "未改 ID 的模型/新模型仍须通过 POST providerModels upsert")
+
+    def test_model_sort_copy_describes_last_resort_fallback(self):
+        """排序提示作为模型目录实际渲染内容，并说明它只控制末级 fallback。"""
+        body = _function_body(self.js, "buildModelCatalog")
+        self.assertTrue(body, "settings.js 里没有 buildModelCatalog")
+        self.assertTrue(_matches(body, r'foot\.appendChild\(\s*el\(\s*"span"\s*,\s*"settings-field-hint"'),
+                        "末级回退说明应作为 foot 中的用户可见提示节点渲染，不是只写注释")
+        self.assertIn("目录顺序只影响末级回退", body,
+                      "缺少排序仅作用于末级 fallback 的说明")
+        self.assertIn("第一个启用模型", body,
+                      "末级 fallback 提示应解释使用目录中的第一个启用模型")
 
     def test_key_health_classes_defined_in_chat_css(self):
         """settings.js 用到的 key-health-* 类在 chat.css 都有定义（体检卡配色跨文件契约）。
@@ -648,8 +821,8 @@ class SettingsProviderFormUiTest(unittest.TestCase):
         self.assertTrue(save_body, "settings.js 里没有 saveCatalog")
         reorder_pattern = r'request\(\s*"POST"\s*,\s*apiPath\(\s*SETTINGS_API\.providerModelsReorder'
         self.assertTrue(_reaches(save_body, _all_function_bodies(self.js), reorder_pattern),
-                        "保存模型目录时没有调 POST .../models/reorder：顺序有语义"
-                        "（第一个启用的模型就是默认模型），改了顺序却没落盘等于没改")
+                        "保存模型目录时没有调 POST .../models/reorder：顺序变化应落盘；"
+                        "运行时优先面板所选/存储模型与可用内置模型，目录首个启用模型仅作末级回退")
         self.assertTrue(_has(save_body, "origOrder"),
                         "reorder 没有与「磁盘上的原顺序」比较：每次保存都重排会触发无谓写盘")
 
@@ -745,13 +918,15 @@ class SettingsApiContractTest(unittest.TestCase):
                 "路径自洽用例跳过，前端本身已按契约实现")
         cls.js = _read(SETTINGS_JS)
         cls.api = _parse_settings_api(cls.js)
-        cls.backend_routes = _parse_router_paths(_read(MODELS_API), "/api/models")
+        api_source = _read(MODELS_API)
+        cls.backend_routes = _parse_router_paths(api_source, "/api/models")
+        cls.backend_method_routes = _parse_router_method_paths(api_source, "/api/models")
 
     def test_settings_api_constants_parsed(self):
         """SETTINGS_API 能被解析出全部路径模板（解析失败本身就是回归信号）。"""
         expected_keys = {
             "models", "providers", "provider", "providerSecret", "providerActivate",
-            "providerDiscover", "providerModels", "providerModel",
+            "providerDiscover", "providerModels", "providerModel", "providerModelRename",
             "providerModelsRestore", "providerModelsReorder",
             "discover", "configPath", "configOpen", "privacyPreferences", "skillsPreferences",
         }
@@ -760,6 +935,8 @@ class SettingsApiContractTest(unittest.TestCase):
         self.assertEqual(self.api["models"], "/api/models")
         self.assertEqual(self.api["providerModelsReorder"],
                          "/api/models/providers/{pid}/models/reorder")
+        self.assertEqual(self.api["providerModelRename"],
+                         "/api/models/providers/{pid}/models/{old_id:path}")
         self.assertEqual(self.api["discover"], "/api/models/discover")
         self.assertEqual(self.api["configPath"], "/api/models/config-path")
         self.assertEqual(self.api["configOpen"], "/api/models/config/open")
@@ -773,6 +950,20 @@ class SettingsApiContractTest(unittest.TestCase):
                 continue
             self.assertIn(_shape(template), shapes,
                           f"SETTINGS_API.{name} = {template} 不在后端路由表里：{sorted(shapes)}")
+
+    def test_frontend_methods_match_backend_model_routes(self):
+        """前端调用的模型接口动词必须注册在同一路径，不能只检查路径形状。"""
+        found = set(re.findall(
+            r'request\(\s*"(GET|POST|PUT|DELETE)"\s*,\s*apiPath\(\s*SETTINGS_API\.(\w+)', self.js))
+        found |= set(re.findall(
+            r'request\(\s*"(GET|POST|PUT|DELETE)"\s*,\s*SETTINGS_API\.(\w+)', self.js))
+        backend = {(method, _shape(path)) for method, path in self.backend_method_routes}
+        for method, name in found:
+            if name in ("privacyPreferences", "skillsPreferences"):
+                continue
+            self.assertIn((method, _shape(self.api[name])), backend,
+                          f"前端 {method} SETTINGS_API.{name}={self.api[name]} "
+                          "与 models_api.py 的实际路由 method 不一致")
 
     def test_privacy_path_exists_in_privacy_api(self):
         """隐私面板读写的地址 /api/privacy/preferences 确实存在（GET 取偏好 + PUT 保存）。"""
@@ -816,6 +1007,7 @@ class SettingsApiContractTest(unittest.TestCase):
             ("POST", "providerDiscover"),
             ("POST", "providerModels"),
             ("DELETE", "providerModel"),
+            ("PUT", "providerModelRename"),
             ("POST", "providerModelsRestore"),
             # 增补 §8.3：模型排序 / 未保存提供方 discover / 配置文件定位与打开
             ("POST", "providerModelsReorder"),

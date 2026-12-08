@@ -36,6 +36,7 @@
     providerDiscover: "/api/models/providers/{pid}/discover",
     providerModels: "/api/models/providers/{pid}/models",
     providerModel: "/api/models/providers/{pid}/models/{model_id}",
+    providerModelRename: "/api/models/providers/{pid}/models/{old_id:path}",
     providerModelsRestore: "/api/models/providers/{pid}/models/restore",
     providerModelsReorder: "/api/models/providers/{pid}/models/reorder",
     discover: "/api/models/discover",
@@ -103,7 +104,7 @@
   /* ---------- 路径模板填充 ---------- */
   function apiPath(template, values) {
     const source = values || {};
-    return String(template).replace(/\{(\w+)\}/g, (whole, key) =>
+    return String(template).replace(/\{(\w+)(?::path)?\}/g, (whole, key) =>
       encodeURIComponent(String(source[key] === null || source[key] === undefined ? "" : source[key])));
   }
 
@@ -448,6 +449,7 @@
          这里补默认值等于把"目录里本来没有输入类型"悄悄改成"只有文本" */
       inputTypes: inputTypes,
       enabled: src.enabled !== false,
+      isActive: src.is_active === true,
       reasoning: {
         enabled: !!reasoning.enabled,
         param: String(reasoning.param || DEFAULT_REASONING_PARAM),
@@ -636,31 +638,30 @@
     return card;
   }
 
-  /* ---------- env 覆盖错配警示卡（WS2）----------
-     触发条件：state.data.active.provider 与 state.data.runtime.provider 都存在且不同
-     （任一段缺省就不渲染，不猜）。典型成因：.env 里 LLM_PROVIDER=longcat 压过设置
-     面板选的提供方——面板显示"已选 A"，实际生效的是 B，用户以为自己配好了，
-     而所有分析都在按 B（甚至 B 没密钥/没授权）静默降级。
-     数据源：GET /api/models 的 runtime 段（provider / source / env_provider /
-     key_source；词面以后端 src/mylocalai/llm/model_registry.py 的
-     _runtime_snapshot() 为准）。source=env 才提环境变量，否则说"来自默认解析"；
-     runtime.key_source==="none" 时补一句"当前生效提供方未配置密钥"。
-     刷新钩子：本卡在 renderPane() 里随「模型」Tab 重建，而提供方切换 / 新建 /
-     保存 / 设为当前 / 删除全都汇入 renderPane()（写操作先 loadAll() 重新拉
-     /api/models），服务端现状一变卡片自动跟随，不需要额外监听。
-     样式约定：settings.css 不新增规则，盒底复用既有 .settings-notice，配色变体用
-     chat.css 里既有的 .key-health-card/.key-health-none（红=分析降级，与体检卡
-     未配置态同一语义），不造新 CSS；DOM 全部 createElement/textContent
-     （runtime 段是接口数据，不拼 HTML）。 */
+  /* ---------- 面板/运行时模型错配警示卡（WS2）----------
+     触发条件：state.data.active 与 state.data.runtime 都有 provider；两者提供方不同，
+     或在提供方相同且两边 model 都非空时模型 ID 不同。任一必要段缺省就不猜。
+     提供方差异仅当 runtime.source === "env" 时称为 LLM_PROVIDER 环境变量覆盖；
+     同提供方模型差异提示检查该提供方对应的 *_MODEL 环境变量，不误报成提供方覆盖。
+     数据源：GET /api/models 的 active（面板所选 provider/model）和 runtime（实际
+     解析的 provider/model/source/env_provider/key_source）。source=env 才提环境变量；
+     runtime.key_source === "none" 时补充当前生效提供方未配置密钥的提醒。
+     刷新钩子：本卡在 renderPane() 里随「模型」Tab 重建；模型数据写操作经 loadAll()
+     重新读取 /api/models，确保提示跟随服务端最新状态。
+     样式约定：复用既有 .settings-notice、.key-health-card/.key-health-none；DOM
+     全部通过 createElement/textContent 生成，不拼接 HTML。 */
   function buildEnvOverrideNotice() {
     const active = state.data && state.data.active ? state.data.active : null;
     const runtime = state.data && state.data.runtime ? state.data.runtime : null;
     if (!active || !runtime) return null;               // 缺一段就不猜
     const activeProvider = String(active.provider || "");
     const runtimeProvider = String(runtime.provider || "");
-    if (!activeProvider || !runtimeProvider || activeProvider === runtimeProvider) {
-      return null;                                      // 没选/没生效/本来就一致：不警示
-    }
+    if (!activeProvider || !runtimeProvider) return null;
+    const providerMismatch = activeProvider !== runtimeProvider;
+    const activeModel = String(active.model || "");
+    const runtimeModel = String(runtime.model || "");
+    const modelMismatch = !!activeModel && !!runtimeModel && activeModel !== runtimeModel;
+    if (!providerMismatch && !modelMismatch) return null;
     const fromEnv = String(runtime.source || "") === "env";
     const envProvider = String(runtime.env_provider || "");
     const sourceText = fromEnv
@@ -668,18 +669,29 @@
       : "来自默认解析";
     const fixText = fromEnv
       ? "把 .env 里的 LLM_PROVIDER 删掉（或改成 " + activeProvider + "）并重启服务。"
-      : "请检查是什么覆盖了面板选择（未检测到 LLM_PROVIDER 环境变量），修正后重启服务。";
+      : "请核查运行提供方的解析来源并修正配置后重启服务。";
     const keyNone = String(runtime.key_source || "") === "none"
       ? "且当前生效提供方未配置密钥。"
       : "";
     const card = el("div", "settings-notice key-health-card key-health-none");
-    card.appendChild(el("strong", null, "环境变量覆盖了面板选择："));
-    card.appendChild(el("div", "key-health-text",
-      "实际生效的提供方是 " + runtimeProvider + "（" + sourceText + "），"
-      + "不是下面选的 " + activeProvider + "。面板里的选择没有生效；当前 "
-      + runtimeProvider + " 也不在隐私授权清单或没有密钥时，所有分析都会降级。"
-      + keyNone
-      + "要用 " + activeProvider + "：" + fixText));
+    let titleText;
+    let bodyText;
+    if (providerMismatch) {
+      titleText = fromEnv
+        ? "环境变量覆盖了面板提供方选择："
+        : "运行提供方与面板选择不一致：";
+      bodyText = "实际生效的提供方是 " + runtimeProvider + "（" + sourceText + "），"
+        + "不是下面选的 " + activeProvider + "。面板里的提供方选择没有生效；当前 "
+        + runtimeProvider + " 也不在隐私授权清单或没有密钥时，所有分析都会降级。"
+        + "要用 " + activeProvider + "：" + fixText;
+    } else {
+      titleText = "面板所选模型与运行模型不一致：";
+      bodyText = "当前运行模型是 " + runtimeModel + "，面板所选模型是 " + activeModel + "。"
+        + "提供方相同；请检查该提供方的 *_MODEL 环境变量，移除覆盖或改为面板所选模型后重启服务。";
+    }
+    if (keyNone) bodyText += " " + keyNone;
+    card.appendChild(el("strong", null, titleText));
+    card.appendChild(el("div", "key-health-text", bodyText));
     return card;
   }
 
@@ -995,6 +1007,8 @@
     refreshList();
 
     const foot = el("div", "settings-actions");
+    foot.appendChild(el("span", "settings-field-hint",
+      "目录顺序只影响末级回退：第一个启用模型仅在没有面板所选模型或内置默认模型时生效。"));
     foot.appendChild(button("＋ 添加模型", "btn-ghost settings-btn-sm", () => {
       state.models.push(blankModelDraft());
       refreshList();
@@ -1017,9 +1031,49 @@
 
   function buildModelCard(provider, draft, index, total, onListChange) {
     const card = el("div", "settings-model-card");
+    const statuses = el("div", "settings-badges");
+    const originalId = String(draft.origId || "");
+    const hasStoredModel = !provider.draft && !draft.isNew && !!originalId;
+    let row1 = null;
+    const activateBtn = hasStoredModel && !draft.isActive
+      ? button("设为当前模型", "btn-ghost settings-mini-btn",
+        () => activateModel(provider, draft), "设为当前模型 " + draft.displayName)
+      : null;
+
+    function refreshModelStatus() {
+      const unchangedStoredId = hasStoredModel && String(draft.id || "") === originalId;
+      statuses.textContent = "";
+      if (unchangedStoredId) {
+        if (draft.isActive) statuses.appendChild(el("span", "badge green", "面板所选模型"));
+        const runtime = state.data && state.data.runtime ? state.data.runtime : null;
+        const runtimeIsActive = !!(runtime
+          && String(runtime.provider || "") === String(provider.id || "")
+          && String(runtime.model || "") === originalId);
+        if (runtimeIsActive) statuses.appendChild(el("span", "badge gray", "运行时生效模型"));
+      } else if (hasStoredModel && String(draft.id || "") !== originalId) {
+        statuses.appendChild(el("span", "badge gray",
+          "模型 ID 重命名草稿：面板仍选择原模型 " + originalId + "；保存目录后生效。"));
+      }
+      if (statuses.childNodes.length) {
+        if (!statuses.parentNode) card.insertBefore(statuses, card.firstChild);
+      } else if (statuses.parentNode) {
+        statuses.parentNode.removeChild(statuses);
+      }
+
+      const canActivateStoredModel = unchangedStoredId && draft.enabled !== false && !draft.isActive;
+      if (activateBtn) {
+        if (canActivateStoredModel && !activateBtn.parentNode) {
+          if (row1 && row1.parentNode === card) card.insertBefore(activateBtn, row1);
+          else card.appendChild(activateBtn);
+        } else if (!canActivateStoredModel && activateBtn.parentNode) {
+          activateBtn.parentNode.removeChild(activateBtn);
+        }
+      }
+    }
+    refreshModelStatus();
 
     /* 第一行：排序把手 / 模型 ID / 显示名称 / 启用 / 上移下移 / 删除 */
-    const row1 = el("div", "settings-model-row settings-model-row-main");
+    row1 = el("div", "settings-model-row settings-model-row-main");
     /* ≡ 把手只是排序语义的视觉提示：本轮真正可操作的是右侧「↑ / ↓」按钮（键盘可达） */
     const handle = el("span", "settings-drag-handle", "≡");
     handle.title = "拖动把手（排序请用右侧的「上移 / 下移」按钮）";
@@ -1027,7 +1081,10 @@
     row1.appendChild(handle);
 
     const idInput = textInput({ value: draft.id, placeholder: "模型 ID，例如 deepseek-chat", maxlength: 200 });
-    idInput.addEventListener("input", () => { draft.id = idInput.value; });
+    idInput.addEventListener("input", () => {
+      draft.id = idInput.value;
+      refreshModelStatus();
+    });
     row1.appendChild(field("模型 ID", idInput));
 
     const nameInput = textInput({ value: draft.displayName, placeholder: "显示名称（留空用模型 ID）" });
@@ -1035,7 +1092,10 @@
     row1.appendChild(field("显示名称", nameInput));
 
     const enabledInput = checkboxInput(draft.enabled);
-    enabledInput.addEventListener("change", () => { draft.enabled = enabledInput.checked; });
+    enabledInput.addEventListener("change", () => {
+      draft.enabled = enabledInput.checked;
+      refreshModelStatus();
+    });
     row1.appendChild(field("启用", enabledInput));
 
     const orderBox = el("div", "settings-order-buttons");
@@ -1108,9 +1168,10 @@
     return card;
   }
 
-  /* 上下移一张模型卡（§8.4 第 7 条）：目录顺序有语义——目录里第一个启用的模型就是
-     默认模型（model_registry._resolve_active_model）。这里只在草稿里挪，
-     落盘由 saveCatalog / flushDraftModels 按新顺序统一写。 */
+  /* 上下移一张模型卡（§8.4 第 7 条）：目录顺序只影响运行时解析的末级 fallback——
+     仅在没有面板所选模型或可用内置默认模型时，目录中第一个启用模型才会胜出。
+     已存 active.model 与内置规格模型优先。这里只在草稿里挪，落盘由 saveCatalog /
+     flushDraftModels 按新顺序统一写。 */
   function moveModelCard(index, delta, onListChange) {
     const target = index + delta;
     if (target < 0 || target >= state.models.length) return;
@@ -1792,6 +1853,7 @@
   async function saveProvider(provider) {
     if (state.busy) return;
     const isNew = !provider;
+    if (!isNew && !confirmDiscardDraft("保存提供方设置")) return;
     const id = readValue("#settingsProviderId").trim();
     const displayName = readValue("#settingsProviderName").trim();
     const baseUrl = readValue("#settingsProviderBaseUrl").trim();
@@ -1906,8 +1968,35 @@
     return failed;
   }
 
+  async function activateModel(provider, draft) {
+    if (state.busy) return;
+    if (!provider || provider.draft || !draft || draft.isNew || !draft.origId
+        || String(draft.id || "") !== String(draft.origId)) {
+      showStatus("error", "模型目录有未保存的 ID 改名；请先保存目录，再设为当前模型。");
+      return;
+    }
+    if (draft.enabled === false) {
+      showStatus("error", "该模型当前已停用，请先启用并保存后再设为当前模型。");
+      return;
+    }
+    if (!confirmDiscardDraft("设为当前模型")) return;
+    setBusy(true);
+    try {
+      await request("POST", apiPath(SETTINGS_API.providerActivate, { pid: provider.id }),
+        { model: String(draft.origId) });
+      showStatus("ok", "已设为当前模型：" + String(draft.displayName || draft.origId) + "。");
+      await loadAll();
+    } catch (err) {
+      showStatus("error", err.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function activateProvider(provider) {
     if (state.busy) return;
+    if (!provider || provider.draft) return;  // 新建提供方必须先保存，不能激活未持久化条目
+    if (!confirmDiscardDraft("设为当前提供方")) return;
     const model = pickActivateModel(provider);
     setBusy(true);
     try {
@@ -1923,15 +2012,12 @@
     }
   }
 
-  /* 设为当前时带哪个模型：沿用当前已选模型（属于即保留），否则用该提供方第一个启用的模型 */
+  /* 设为当前时仅在本提供方沿用已选模型；切换提供方不传 model，交由后端按
+     active / builtin / first-enabled fallback 优先级解析，避免排序覆盖更高优先级默认。 */
   function pickActivateModel(provider) {
     const active = state.data && state.data.active ? state.data.active : {};
     if (String(active.provider || "") === String(provider.id) && active.model) return String(active.model);
-    const models = Array.isArray(provider.models) ? provider.models : [];
-    for (let i = 0; i < models.length; i += 1) {
-      if (models[i].enabled !== false) return String(models[i].id);
-    }
-    return models.length ? String(models[0].id) : "";
+    return "";
   }
 
   async function deleteProvider(provider) {
@@ -2159,6 +2245,15 @@
       showStatus("error", "模型目录为空：至少保留一个模型，或用「恢复默认模型」把内置目录写回来。");
       return;
     }
+    for (let i = 0; i < state.models.length; i += 1) {
+      const draft = state.models[i];
+      if (!Array.isArray(draft.inputTypes) || !draft.inputTypes.length) {
+        const modelId = String(draft.id || "").trim();
+        showStatus("error", "模型 " + (modelId || ("（第 " + (i + 1) + " 张卡）"))
+          + " 至少选择一种输入类型后才能保存。请勾选文本或图片等支持类型。");
+        return;
+      }
+    }
     const payloads = [];
     for (let i = 0; i < state.models.length; i += 1) {
       const draft = state.models[i];
@@ -2184,7 +2279,7 @@
           display_name: String(draft.displayName || "").trim() || modelId,
           context_window: contextWindow,
           max_output_tokens: maxOutput,
-          input_types: draft.inputTypes.length ? draft.inputTypes.slice() : ["text"],
+          input_types: draft.inputTypes.slice(),
           enabled: !!draft.enabled,
           reasoning: buildReasoningPayload(draft),
         },
@@ -2196,17 +2291,16 @@
       let saved = 0;
       for (let i = 0; i < payloads.length; i += 1) {
         const item = payloads[i];
-        /* 改过模型 ID 的卡：先删旧 ID 再落新 ID，否则目录里会留一条重命名的孤儿记录 */
         if (item.draft.origId && item.draft.origId !== item.body.id) {
-          await request("DELETE", apiPath(SETTINGS_API.providerModel,
-            { pid: provider.id, model_id: item.draft.origId }));
+          await request("PUT", apiPath(SETTINGS_API.providerModelRename,
+            { pid: provider.id, old_id: item.draft.origId }), item.body);
+        } else {
+          await request("POST", apiPath(SETTINGS_API.providerModels, { pid: provider.id }), item.body);
         }
-        await request("POST", apiPath(SETTINGS_API.providerModels, { pid: provider.id }), item.body);
         saved += 1;
       }
       showStatus("ok", "已保存 " + saved + " 个模型的设置。");
-      /* 顺序落盘（§8.4 第 7 条）：目录顺序有语义（第一个启用的模型即默认模型），
-         只有顺序真的变了才发 reorder——与磁盘原顺序比对，避免无谓写盘。 */
+      /* 重排只改变运行时解析的末级 fallback；已存 active.model 或内置模型仍优先。 */
       const newOrder = state.models.map((draft) => String(draft.id || "").trim());
       if (!sameOrder(newOrder, state.origOrder)) {
         await syncModelOrder(provider, newOrder);

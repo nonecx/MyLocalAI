@@ -527,6 +527,72 @@ class ModelCatalogApiTest(ModelsApiTestBase):
         unknown_restore = self.client.post("/api/models/providers/ghost/models/restore")
         self.assertEqual(404, unknown_restore.status_code)
 
+    def test_rename_model_success_path_slash_keeps_slot_and_moves_active(self):
+        self.create_provider("acme")
+        self.client.post("/api/models/providers/acme/models", json=_model("before"))
+        self.client.post("/api/models/providers/acme/models", json=_model("vendor/old"))
+        self.client.post("/api/models/providers/acme/models", json=_model("after"))
+        active = self.client.post("/api/models/providers/acme/activate",
+                                  json={"model": "vendor/old"})
+        self.assertEqual(200, active.status_code, active.text)
+
+        renamed = self.client.put(
+            "/api/models/providers/acme/models/vendor%2Fold",
+            json=_model("vendor/new", display_name="重命名模型", context_window=131072,
+                        max_output_tokens=16384, input_types=["text", "image"]))
+        self.assertEqual(200, renamed.status_code, renamed.text)
+        provider = renamed.json()
+        self.assertEqual("acme", provider["id"])
+        self.assertEqual(["before", "vendor/new", "after"],
+                         [model["id"] for model in provider["models"]])
+        self.assertTrue(provider["models"][1]["is_active"])
+        self.assertEqual("重命名模型", provider["models"][1]["display_name"])
+        self.assertEqual(131072, provider["models"][1]["context_window"])
+        self.assertEqual(["text", "image"], provider["models"][1]["input_types"])
+        self.assertEqual({"provider": "acme", "model": "vendor/new"},
+                         self.client.get("/api/models").json()["active"])
+
+    def test_rename_model_400_404_failures_do_not_mutate_registry(self):
+        self.create_provider("acme")
+        self.client.post("/api/models/providers/acme/models", json=_model("old"))
+        self.client.post("/api/models/providers/acme/models", json=_model("occupied"))
+        self.client.post("/api/models/providers/acme/activate", json={"model": "old"})
+        before = self.models_path.read_bytes()
+
+        collision = self.client.put("/api/models/providers/acme/models/old",
+                                    json=_model("occupied"))
+        self.assertEqual(400, collision.status_code, collision.text)
+        bad_context = self.client.put("/api/models/providers/acme/models/old",
+                                      json=_model("new", context_window=1,
+                                                  max_output_tokens=2))
+        self.assertEqual(400, bad_context.status_code, bad_context.text)
+        bad_body = self.client.put("/api/models/providers/acme/models/old", json=[])
+        self.assertEqual(400, bad_body.status_code, bad_body.text)
+        missing_source = self.client.put("/api/models/providers/acme/models/missing",
+                                         json=_model("new"))
+        self.assertEqual(404, missing_source.status_code, missing_source.text)
+        missing_provider = self.client.put("/api/models/providers/ghost/models/old",
+                                           json=_model("new"))
+        self.assertEqual(404, missing_provider.status_code, missing_provider.text)
+        self.assertEqual(before, self.models_path.read_bytes())
+        self.assertEqual({"provider": "acme", "model": "old"},
+                         self.client.get("/api/models").json()["active"])
+
+    def test_rename_model_write_failure_is_500_and_preserves_old_file(self):
+        self.create_provider("acme")
+        self.client.post("/api/models/providers/acme/models", json=_model("old"))
+        self.client.post("/api/models/providers/acme/activate", json={"model": "old"})
+        before = self.models_path.read_bytes()
+        with mock.patch.object(registry, "_atomic_write_json",
+                               side_effect=OSError("模拟原子写盘失败")) as write:
+            response = self.client.put("/api/models/providers/acme/models/old",
+                                       json=_model("new"))
+        self.assertEqual(500, response.status_code, response.text)
+        write.assert_called_once()
+        self.assertEqual(before, self.models_path.read_bytes())
+        self.assertEqual({"provider": "acme", "model": "old"},
+                         self.client.get("/api/models").json()["active"])
+
     def test_model_id_with_slash_uses_path_converter(self):
         """模型 ID 含 `/`：前端会 encodeURIComponent，:path 转换器必须原样接住。"""
         self.create_provider("acme")
@@ -1054,6 +1120,7 @@ class RouteRegistrationTest(ModelsApiTestBase):
             ("POST", "/api/models/providers/{}/activate"),
             ("POST", "/api/models/providers/{}/discover"),
             ("POST", "/api/models/providers/{}/models"),
+            ("PUT", "/api/models/providers/{}/models/{}"),
             ("DELETE", "/api/models/providers/{}/models/{}"),
             ("POST", "/api/models/providers/{}/models/restore"),
             # 增补 §8.3：未保存提供方取模型 / 目录排序 / 配置文件定位与打开

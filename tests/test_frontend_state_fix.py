@@ -359,8 +359,11 @@ class PrivacyCleanupUiTest(_FrontendFiles):
     def test_cleanup_endpoints_not_mixed_into_settings_api(self):
         """清理端点单独成表：SETTINGS_API 的键集合被 test_models_ui 逐条锁定。"""
         api = _parse_settings_api(self.settings)
-        self.assertEqual(len(api), 15,
+        self.assertEqual(len(api), 16,
                          f"SETTINGS_API 键集合变化会打断 test_models_ui 契约：{sorted(api)}")
+        self.assertEqual(api.get("providerModelRename"),
+                         "/api/models/providers/{pid}/models/{old_id:path}",
+                         "模型原子重命名必须留在 SETTINGS_API 并使用 old_id:path 模板")
         self.assertNotIn("cleanup", " ".join(api.keys()))
         self.assertNotIn("privacyCleanup", self.settings)
 
