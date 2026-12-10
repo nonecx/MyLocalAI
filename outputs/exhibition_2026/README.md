@@ -2,18 +2,18 @@
 
 项目：**打破信息茧房——面向网络信息的智能处理与分析平台**
 
-## 最新成品（V6）
+## 最新成品（V19校稿版）
 
-- 主印刷文件（稳定路径，已更新）：`final/exhibition_trifold_900x1340_150dpi_CMYK.pdf`
-- 版本归档 PDF：`final/exhibition_trifold_900x1340_150dpi_CMYK_v6.pdf`
-- 带出血 CMYK TIFF：`final/exhibition_trifold_900x1340_150dpi_CMYK_v6.tif`
-- Trim 尺寸 RGB 校样：`final/exhibition_trifold_900x1340_150dpi_RGB_v6.png`
-- 预览图（含仅供校稿的折线标记）：`final/exhibition_trifold_900x1340_preview_v6.png`
-- 复现脚本：`final/render_exhibition_board_v6.py`
-- 印前检查说明：`final/PRINT_HANDOFF_V6.md`
-- V6移除“摘要”占位和页侧标签，清理章节编号及异常英文标签；重建标题、项目信息、项目简介和内容图表层级。
-- PDF带 3mm（150dpi像素量化后约3.05mm）边缘扩展，900×1340mm TrimBox；印刷画面为150dpi CMYK位图，另有与画面位置对应、可搜索复制的隐藏Unicode文本层。
-- V5及更早版本保留作对照；V6为当前校稿/印刷候选，正式印刷前仍应让制作方核对刀模/出血规范及ICC。
+- 独立顶板PDF（900×150mm Trim，含3mm出血）：`final/exhibition_top_panel_900x150_150dpi_CMYK_v19.pdf`
+- 整板印刷PDF（900×1340mm Trim，含3mm出血）：`final/exhibition_trifold_900x1340_150dpi_CMYK_v19.pdf`
+- 顶板单独RGB校样：`final/exhibition_top_panel_900x150_150dpi_RGB_v19.png`
+- 整板RGB校样：`final/exhibition_trifold_900x1340_150dpi_RGB_v19.png`
+- 整板预览（含折线辅助）：`final/exhibition_trifold_900x1340_preview_v19.png`
+- V19渲染脚本：`final/render_exhibition_board_v19.py`；修改/印前说明：`final/PRINT_HANDOFF_V19.md`
+- 顶板沿用V17原展板风格：浅蓝底、轻圆角、蓝色细边与强调条；保留原项目名、副标题、项目属性、署名及左右校徽/社团标志。
+- 背景摘要加大到22pt；未能在左栏容量内放下的摘要段落顺序移至右栏顶部，之后依次为核心创新和未来展望。两段分别扩写为456字、440字；工程验证、流程图、界面和其他栏目保留。
+- 顶板与整板PDF均为150dpi CMYK，含TrimBox/BleedBox与隐藏Unicode文本层。CMYK为通用转换，正式印刷仍请制作方确认刀模、ICC/RIP及打样。
+- V18、V17与V5/V6稳定版本均保留，未覆盖。
 
 ## 协作产物
 
