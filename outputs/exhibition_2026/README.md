@@ -2,9 +2,21 @@
 
 项目：**打破信息茧房——面向网络信息的智能处理与分析平台**
 
-## 最新成品（V17校稿版）
+## 最新成品（V18校稿版）
 
-- 本次校稿印刷候选（独立归档，不覆盖稳定路径）：`final/exhibition_trifold_900x1340_150dpi_CMYK_v17.pdf`
+- 本次校稿印刷候选（独立归档，不覆盖稳定路径）：`final/exhibition_trifold_900x1340_150dpi_CMYK_v18.pdf`
+- 带3mm临时出血 CMYK TIFF：`final/exhibition_trifold_900x1340_150dpi_CMYK_v18.tif`
+- Trim尺寸RGB校样：`final/exhibition_trifold_900x1340_150dpi_RGB_v18.png`
+- 预览图（含仅供校稿的折线标记）：`final/exhibition_trifold_900x1340_preview_v18.png`
+- 复现脚本：`final/render_exhibition_board_v18.py`
+- 技术路线图源：`final/technical_route_schematic.svg`（展板流程区以高分辨率图像按比例呈现）
+- V18将“核心创新”和“未来展望”分别压缩为235字和239字；标题、校徽和社团标志纳入独立顶板。V17其它栏目、署名、UI及验证数据保持原版。
+- 背景仍使用原始底图，顶板仅作用于画布顶部标题区。PDF含150dpi CMYK位图、隐藏Unicode文本层、TrimBox和3mm出血框。
+- V5/V6稳定文件与V17及更早校稿版本均保留；正式印刷前请制作方核对刀模、出血规范、ICC/RIP色彩转换并打样。
+
+## 历史校稿（V17）
+
+- 校稿印刷候选（独立归档，不覆盖稳定路径）：`final/exhibition_trifold_900x1340_150dpi_CMYK_v17.pdf`
 - 带3mm临时出血 CMYK TIFF：`final/exhibition_trifold_900x1340_150dpi_CMYK_v17.tif`
 - Trim 尺寸 RGB 校样：`final/exhibition_trifold_900x1340_150dpi_RGB_v17.png`
 - 预览图（含仅供校稿的折线标记）：`final/exhibition_trifold_900x1340_preview_v17.png`
@@ -12,7 +24,7 @@
 - 技术路线图源：`final/technical_route_schematic.svg`（展板中以高分辨率 PNG 比例嵌入）
 - V17按要求移除了标题项目编号，将项目范围行替换为社团/作者署名；以技术路线图替换左栏工作流程步骤，并将真实项目界面移回中栏原位；合并工程验证数据与性能边界为一个板块。移除了“对比优势”模块，保留“结果使用原则”。
 - 字号相对V16进一步增大；背景直接使用原始底图。PDF含150dpi CMYK位图、隐藏Unicode文本层、TrimBox和3mm出血框。
-- V5/V6稳定文件与V16及更早校稿版本保留不覆盖；V17为本轮最新校稿候选。正式印刷前请制作方核对刀模、出血规范、ICC/RIP色彩转换并打样。
+- V5/V6稳定文件与V16及更早校稿版本保留不覆盖；V17保留为历史校稿候选，不再标为最新。正式印刷前请制作方核对刀模、出血规范、ICC/RIP色彩转换并打样。
 
 ## 协作产物
 
