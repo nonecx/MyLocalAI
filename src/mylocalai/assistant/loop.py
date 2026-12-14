@@ -558,7 +558,7 @@ def _real_service(name: str, rules: Dict[str, Any],
     """真实引擎的惰性装配（只在生产路径被触发；测试注入 stub 后永不到这里）。"""
     if name == "verify":
         def _verify(text: str, deep: bool = False, on_component_done: Optional[Callable] = None,
-                    cancel_check: Optional[Callable] = None) -> Dict[str, Any]:
+                    cancel_check: Optional[Callable] = None, state: Any = None) -> Dict[str, Any]:
             from mylocalai.rumor.agent import RumorAgent
             # classic 三维组件由入口层装配注入（依赖方向：assistant → {classic, rumor}），
             # 与 web 层 get_rumor_agent 的构造同参——不注入 funcs 会让 emotion/aggression/
@@ -575,6 +575,11 @@ def _real_service(name: str, rules: Dict[str, Any],
                     source_profile = _qualified_profile(owner.dossiers.store, rules)
                 except Exception:  # noqa: BLE001  画像是增益面：取不到就当不启用
                     source_profile = None
+            # The claim-checking executor may create the shared state before this
+            # service runs. Preserve the usual RumorAgent profile unless the caller
+            # explicitly injected a profile of its own.
+            if state is not None and getattr(state, "source_profile", None) is None:
+                state.source_profile = source_profile
             agent = RumorAgent(
                 max_chars=MAX_TEXT_LENGTH,
                 funcs={
@@ -590,6 +595,8 @@ def _real_service(name: str, rules: Dict[str, Any],
             # cancel_check（§5.3 协作取消）：回合级取消在 loop 层收口之外，引擎内协作取消
             # 经 analyze(cancel_check=...) 接到 AnalysisState.cancel——轮询命中后不再开算
             # 新组件，analyze 提前返回已完成组件的降级结论（mode="cancelled"）。
+            if state is not None:
+                return agent.analyze(text, cancel_check=cancel_check, state=state)
             return agent.analyze(text, cancel_check=cancel_check)
         return _verify
 

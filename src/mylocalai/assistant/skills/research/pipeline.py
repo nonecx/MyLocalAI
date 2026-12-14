@@ -508,7 +508,10 @@ class ResearchSkills:
         rows: List[Dict[str, Any]] = []
         attempts = ok = 0
         queries = self._queries(st, scope)
-        for query in queries:
+        row_by_url: Dict[str, Dict[str, Any]] = {}
+        for query_item in queries:
+            query = str(query_item.get("query") or "")
+            sq_ids = [str(value) for value in query_item.get("sq_ids") or [] if str(value)]
             if st.is_cancelled() or st.budget.blocked_reason:
                 break
             if not st.budget.allow("max_searches"):
@@ -522,7 +525,23 @@ class ResearchSkills:
             if results is None:
                 continue
             ok += 1
-            rows.extend({**row, "_sq_id": query} for row in results if isinstance(row, dict))
+            for result in results:
+                if not isinstance(result, dict):
+                    continue
+                row = dict(result)
+                key = url_key(row.get("url") or "")
+                if not key:
+                    row["_sq_ids"] = list(sq_ids)
+                    rows.append(row)
+                    continue
+                previous = row_by_url.get(key)
+                if previous is not None:
+                    previous["_sq_ids"] = list(dict.fromkeys(
+                        list(previous.get("_sq_ids") or []) + sq_ids))
+                    continue
+                row["_sq_ids"] = list(sq_ids)
+                row_by_url[key] = row
+                rows.append(row)
 
         if attempts and not ok:
             # 未授权/检索后端全败：不能把"没搜"说成"搜过了没找到"
@@ -550,7 +569,9 @@ class ResearchSkills:
                           "title": _clean(row.get("title"), 120) or info.name,
                           "published_at": _clean(row.get("published_at")
                                                 or row.get("date"), 40) or "",
-                          "sq_id": row.get("_sq_id") or ""})
+                          "sq_ids": list(dict.fromkeys(
+                              str(value) for value in (row.get("_sq_ids") or [])
+                              if str(value)))})
         infos.sort(key=lambda item: (0 if item["info"].verification == "catalog_anchor" else 1,
                                      tier_rank(item["info"].tier)))
         self._register_sources(st, infos, catalog, ctx)
@@ -618,7 +639,8 @@ class ResearchSkills:
                 "authority_class": info.authority_class, "verification": verification,
                 "verification_basis": basis, "url": item["url"],
                 "published_at": item["published_at"],
-                "sq_id": item.get("sq_id") or "",
+                "sq_ids": list(item.get("sq_ids") or []),
+                "sq_id": (item.get("sq_ids") or [""])[0],
                 "verified": verification != "unverified",
             }
             sources.append(entry)
@@ -630,6 +652,13 @@ class ResearchSkills:
         # （覆盖会让上一轮的证据失去来源依据，也会让引用它的发现变成悬空引用）
         merged: Dict[str, Dict[str, Any]] = {e["source_id"]: dict(e) for e in ctx.sources}
         for entry in sources:
+            previous = merged.get(entry["source_id"])
+            if previous is not None:
+                entry["sq_ids"] = list(dict.fromkeys(
+                    list(previous.get("sq_ids") or
+                         ([previous.get("sq_id")] if previous.get("sq_id") else [])) +
+                    list(entry.get("sq_ids") or [])))
+                entry["sq_id"] = (entry["sq_ids"] or [""])[0]
             merged[entry["source_id"]] = entry
         ctx.sources = list(merged.values())
         st.data["sources"] = [{
@@ -641,18 +670,34 @@ class ResearchSkills:
             "verified": entry["verified"],
         } for entry in ctx.sources]
 
-    def _queries(self, st: _RunState, scope: Mapping[str, Any]) -> List[str]:
-        """检索词：子问题 + 模型建议；先脱敏，再剥范围操作符。"""
+    def _queries(self, st: _RunState, scope: Mapping[str, Any]) -> List[Dict[str, Any]]:
+        """检索词及其子问题归属：先脱敏，再剥范围操作符；重复词合并归属。"""
         cap = int(self.rules["per_question_max_queries"])
-        raw_queries: List[Any] = [sq["text"] for sq in scope.get("sub_questions") or []]
-        raw_queries.extend(scope.get("queries") or [])
-        out: List[str] = []
-        for raw in raw_queries:
-            query = strip_query_operators(strip_pii(raw))
-            if query and query not in out:
-                out.append(query)
-            if len(out) >= max(cap * int(self.rules["max_sub_questions"]), cap):
+        raw_queries: List[Dict[str, Any]] = []
+        for sq in scope.get("sub_questions") or []:
+            if not isinstance(sq, Mapping):
+                continue
+            raw_queries.append({"text": sq.get("text"),
+                                "sq_ids": [str(sq.get("sq_id") or "")]})
+        raw_queries.extend({"text": raw, "sq_ids": []}
+                           for raw in (scope.get("queries") or []))
+        out: List[Dict[str, Any]] = []
+        by_query: Dict[str, Dict[str, Any]] = {}
+        limit = max(cap * int(self.rules["max_sub_questions"]), cap)
+        for item in raw_queries:
+            query = strip_query_operators(strip_pii(item.get("text")))
+            if not query:
+                continue
+            sq_ids = [str(value) for value in item.get("sq_ids") or [] if str(value)]
+            existing = by_query.get(query)
+            if existing is not None:
+                existing["sq_ids"] = list(dict.fromkeys(existing["sq_ids"] + sq_ids))
+                continue
+            if len(out) >= limit:
                 break
+            planned = {"query": query, "sq_ids": list(dict.fromkeys(sq_ids))}
+            by_query[query] = planned
+            out.append(planned)
         if not out:
             st.gap("子问题脱敏后无可用检索词")
         return out
@@ -750,6 +795,8 @@ class ResearchSkills:
                                        or source.get("published_at"), 40) or None,
                 "fetched_at": _clean(page.get("fetched_at"), 40) or st.clock(),
                 "summary": summary, "role": role,
+                "sq_ids": list(source.get("sq_ids") or
+                               ([source.get("sq_id")] if source.get("sq_id") else [])),
                 "sq_id": source.get("sq_id") or "",
                 "independence_group": _body_group(body),
                 "limitations": [],
@@ -780,6 +827,10 @@ class ResearchSkills:
             if duplicate:
                 for item in out:
                     if item.get("evidence_id") == duplicate:
+                        item["sq_ids"] = list(dict.fromkeys(
+                            list(item.get("sq_ids") or []) +
+                            list(record.get("sq_ids") or
+                                 ([record.get("sq_id")] if record.get("sq_id") else []))))
                         item["limitations"].append(
                             "已合并与本文引文/正文相同的其他副本（转载/镜像），不构成独立证据")
                         break
@@ -997,13 +1048,14 @@ class ResearchSkills:
     def _finalize(self, st: _RunState, ctx: _RunContext) -> None:
         """子问题覆盖状态与运行级缺口（代码生成）。
 
-        证据按"发现它的检索词 → 子问题"归属：检索词就是子问题文本（_queries 用
-        sub_questions 生成），所以 sq_id 即来源条目上的 sq_id 字段。
+        证据携带明确的 sub_question ID（SQ1/SQ2/...）；仅来源于未关联子问题的全局补充
+        查询不算某个子问题的覆盖，避免把 query 文本误当成子问题 ID。
         """
         by_sq: Dict[str, int] = {}
         for ev in st.data["evidence"]:
-            key = str(ev.get("sq_id") or "")
-            by_sq[key] = by_sq.get(key, 0) + 1
+            ids = ev.get("sq_ids") or ([ev.get("sq_id")] if ev.get("sq_id") else [])
+            for value in dict.fromkeys(str(item) for item in ids if str(item)):
+                by_sq[value] = by_sq.get(value, 0) + 1
         for sq in st.data["sub_questions"]:
             count = by_sq.get(str(sq.get("sq_id") or ""), 0)
             sq["evidence_count"] = count

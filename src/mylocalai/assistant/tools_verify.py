@@ -352,7 +352,8 @@ def _verify_claim(ctx: Any, text: str, deep: bool = False) -> Dict[str, Any]:
         card["evidence_total"] = _evidence_count(result)
     store_failed = bool(rec.get("degraded"))
     not_saved = dossier_id is None
-    claim_answer = _legacy_claim_answer(str(text), result)
+    claim_answer = (result.get("claim_answer") if isinstance(result.get("claim_answer"), dict)
+                    else _legacy_claim_answer(str(text), result))
     digest = _verify_digest(result, card)
     # The new answer object is the only source the narrator may use for truth/rumor
     # wording. Legacy risk scores remain compatibility card data, not a verdict.
@@ -522,7 +523,10 @@ def _recheck_dossier(ctx: Any, id: int) -> Dict[str, Any]:  # noqa: A002  与路
     return _result(result, card, "\n".join(lines), {"requests": requests, "tokens": 0},
                    int(id), degraded,
                    label=str(result.get("label", "")), version=rec.get("version"),
-                   batch=rec.get("batch"))
+                   batch=rec.get("batch"),
+                   claim_answer=(result.get("claim_answer")
+                                 if isinstance(result.get("claim_answer"), dict)
+                                 else _legacy_claim_answer(str(text), result)))
 
 
 def _search_web(ctx: Any, query: str) -> Dict[str, Any]:

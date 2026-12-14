@@ -485,7 +485,7 @@ scripts\ci.cmd
 .venv/Scripts/python.exe tests/rumor_agent_e2e.py --out .tmp/verify/out
 ```
 
-离线套件共 3088 个用例（unittest discover 全量，2026-12-09 模型设置 UX 修复分支实测
+离线套件共 3100 个用例（unittest discover 全量，2026-12-14 主张适配/资料收集覆盖回归分支实测
 （该 3069 项基线已含 +17 例：批次降级聚合、监测 0 结果 quality、started_at、证据 domain 双兜底）；2026-12-07 第三轮体验修复后实测
 （+22 例：`tests/test_ux_round2_health_fix.py` 健康可达性、`test_ux_round2_small_fixes.py`
 隐私中文 400 与模型配置 GET→PUT 回环、`test_ux_round2_data_fixes.py` 批次 as_of/监测 0 结果解释/
@@ -849,7 +849,8 @@ CRUD + run-now 防重入 + lifespan 调度线程、前端监测面板）；
   `docs/信息收集与权威核验技能-2026-11-20.md`）：
   - **`collect_research`**（topic；"帮我收集/整理/调研 X 的资料/最新进展/各方说法"）：
     主动调研四阶段（确定范围 → 检索资料 → 阅读摘录 → 整理简报）。主题过宽/范围依据
-    不足先追问（needs_clarification，不带着模糊输入检索）；引文必须逐字定位已读正文；
+    不足先追问（needs_clarification，不带着模糊输入检索）；检索结果保留其所属子问题 ID，
+    覆盖状态按取得的引文分别统计；引文必须逐字定位已读正文；
     关键发现必须引用已存在 evidence_id 且来源不得是未核验；只引未核验证据的一律降级
     为"线索"单独成区；模型自由文本过真假判定词/URL 过滤（页面注入改不了简报）。
   - **`verify_authority`**（text；"找权威资料证明或反驳/权威核验"）：五阶段，
@@ -905,9 +906,10 @@ CRUD + run-now 防重入 + lifespan 调度线程、前端监测面板）；
   按《Agent工作流规格》§3 落地 Plan/Run 编排层——`assistant/workflow/` 能力注册表
   （13 条能力 + 6 个横向工具裁定：档案查询/导出/检索/画像/观点属对话跟进机制，不注册为
   能力）+ `expand_plan` 代码展开（模型不拼工具）+ claim-checking 六步执行器
-  （state 共享复用 RumorAgent 完整取证链；**传播取证首次接入**：授权闸 fail-closed、
-  失败 partial 级联不阻断；`compile_answer` 答案编译，旧引擎无引文锚定时 partial+诚实
-  出口）+ 执行三轴（execution_status/task_status/assessment）随 tool_runs v9 落库
+  （state 共享复用 RumorAgent 完整取证链，避免执行器与服务重复提取主张；工具适配层保留
+  执行器的 `claim_answer`，复检入口同样透传；**传播取证首次接入**：授权闸 fail-closed、
+  失败 partial 级联不阻断；`compile_answer` 答案编译，旧引擎无完整原文/引文锚定时退回
+  insufficient 的诚实过渡答案）+ 执行三轴（execution_status/task_status/assessment）随 tool_runs v9 落库
   （plan_id/step_id/两轴新列）。
   **角色工具白名单**：`assistant_rules.json` 的 `role_tool_allowlists` 按 skill 分类裁剪——
   通用 7 能力全角色可用；专用工具按主角色分发（verify_claim/recheck_dossier/

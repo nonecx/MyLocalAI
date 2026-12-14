@@ -18,7 +18,7 @@ from mylocalai.llm.llm_client import chat_json
 CLAIMS_SYSTEM_PROMPT_BUILTIN = (
     "【角色身份】你是事实核查链的主张拆解助理，负责判断文本里有没有可被核实的事实性声明。\n"
     "【任务目标】你为谣言判定链的证据检索环节达成可核查的对象："
-    "输出 has_factual_claim 与最多 3 条声明（claim/has_source/verifiability）的结构化JSON。\n"
+    "输出 has_factual_claim 与最多 3 条声明（claim/has_source/verifiability/original_quote）的结构化JSON。\n"
     "【边界】你只拆解与标注声明，不判断任何声明为真或为假；"
     "拿不准能否核实时按“无法核实”归类，观点、情绪与预测一律不算事实性声明。\n"
     "请找出用户文本中“可被核实的事实性声明”，并输出JSON。\n"
@@ -32,8 +32,9 @@ CLAIMS_SYSTEM_PROMPT_BUILTIN = (
     "“听说/网传/朋友说/内部人士”不算可追溯来源；\n"
     "   - verifiability：只能取“可核实/无法核实”。能找到公开权威信息佐证或证伪的取“可核实”；"
     "依赖匿名消息或无法查证的取“无法核实”。\n"
+    "   - original_quote：从用户原文逐字摘录能对应这条事实主张的最短完整句段；必须原样复制，不能改写。\n"
     '请严格按照以下JSON格式输出，不要输出任何其他内容：\n'
-    '{"has_factual_claim": true, "claims": [{"claim": "...", "has_source": false, "verifiability": "无法核实"}]}'
+    '{"has_factual_claim": true, "claims": [{"claim": "...", "has_source": false, "verifiability": "无法核实", "original_quote": "原文逐字片段"}]}'
 )
 
 # ---- 生效值：配置里有就用配置的，否则用上面的内置默认（src/mylocalai/rumor/prompts.json） ----
@@ -79,11 +80,19 @@ def extract_claims(text: str) -> Dict[str, Any]:
             verifiability = str(item.get("verifiability", "")).strip()
             if verifiability not in _VERIFIABILITY_ENUM:
                 verifiability = "无法核实"  # 无法判定时按更保守（风险更高）的一侧处理
-            claims.append({
+            item_out = {
                 "claim": claim_text,
                 "has_source": _to_bool(item.get("has_source", False)),
                 "verifiability": verifiability,
-            })
+            }
+            original_quote = str(item.get("original_quote") or "").strip()
+            if original_quote:
+                quote_start = str(text).find(original_quote)
+                if quote_start >= 0:
+                    item_out["original_quote"] = original_quote
+                    item_out["source_span"] = {
+                        "start": quote_start, "end": quote_start + len(original_quote)}
+            claims.append(item_out)
 
     declared = _to_bool(obj.get("has_factual_claim", bool(claims)))
     has_claim = bool(claims) or declared
