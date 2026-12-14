@@ -175,6 +175,44 @@ class TestPrecheckAndScope(unittest.TestCase):
         self.assertTrue(out["data"]["sub_questions"])
         self.assertTrue(any("子问题" in g for g in out["gaps"]))
 
+    def test_evidence_coverage_is_mapped_to_subquestion_ids(self):
+        """检索结果按 SQ ID 归属；未命中的子问题不能被误报 covered/no_evidence。"""
+        scope = {
+            "state": "ok",
+            "scope": "官方水质通报与投诉调查",
+            "scope_basis": "自来水水质争议",
+            "time_window": "2026年",
+            "region": "杭州余杭区",
+            "sub_questions": [
+                {"text": "官方水质检测通报"},
+                {"text": "居民投诉调查进展"},
+            ],
+            "queries": [],
+        }
+        seen = []
+
+        def search(query, k):
+            seen.append(query)
+            if query == "官方水质检测通报":
+                return _results({"url": "https://www.nhc.gov.cn/a",
+                                 "title": "水质检测通报"})
+            return _results()
+
+        out = make_skills(
+            scope=scope,
+            search=search,
+            rules={"max_followup_rounds": 0},
+        ).run(TOPIC)
+
+        subquestions = out["data"]["sub_questions"]
+        self.assertEqual([item["sq_id"] for item in subquestions], ["SQ1", "SQ2"])
+        self.assertEqual([item["status"] for item in subquestions],
+                         ["covered", "no_evidence"])
+        self.assertEqual([item["evidence_count"] for item in subquestions], [1, 0])
+        self.assertIn("SQ1", out["data"]["evidence"][0]["sq_ids"])
+        self.assertNotIn("SQ2", out["data"]["evidence"][0]["sq_ids"])
+        self.assertTrue(any("覆盖不完整" in gap for gap in out["gaps"]))
+
 
 class TestSearchAndRead(unittest.TestCase):
     def test_query_operators_stripped(self):
