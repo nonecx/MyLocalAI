@@ -984,6 +984,8 @@
     } else if (!defaults.length) {
       restoreBtn.disabled = true;
       restoreBtn.title = "该提供方没有内置默认模型目录（恢复默认只对内置提供方有效）";
+      tools.appendChild(el("span", "settings-field-hint",
+        "该自定义提供方没有内置默认模型目录，无法恢复；可用“获取可用模型”导入。"));
     }
     tools.appendChild(restoreBtn);
     head.appendChild(tools);

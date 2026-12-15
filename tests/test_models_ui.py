@@ -589,6 +589,20 @@ class SettingsUiStructureTest(unittest.TestCase):
         for field in ("input_types", "reasoning_tiers"):
             self.assertTrue(_has(js, field), f"settings.js 没有读后端字段 {field}")
 
+    def test_custom_provider_restore_button_explains_disabled_state(self):
+        """自定义提供方没有内置目录时，恢复按钮禁用原因必须在界面上可见。"""
+        body = _function_body(self.js, "buildModelCatalog")
+        self.assertTrue(body, "settings.js 里没有 buildModelCatalog")
+        self.assertTrue(_matches(
+            body,
+            r"else\s+if\s*\(\s*!defaults\.length\s*\)\s*\{[\s\S]*?restoreBtn\.disabled\s*=\s*true",
+        ), "没有在无内置默认目录时禁用恢复按钮")
+        self.assertIn(
+            "该自定义提供方没有内置默认模型目录，无法恢复；可用“获取可用模型”导入。",
+            body,
+            "恢复按钮禁用时必须显示自定义提供方无法恢复的原因和替代操作",
+        )
+
     def test_token_count_parse_and_format_rule(self):
         """1M / 128K / 65536 可解析为整数；显示时 1000000 → 1M、131072 → 128K。"""
         js = self.js
