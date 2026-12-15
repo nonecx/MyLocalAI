@@ -660,12 +660,16 @@
       }
       list.innerHTML = items.map((d) => `
         <li data-did="${Number(d.id)}">
-          <div class="chat-dossier-title">${escapeHtml(d.title || "未命名核查")}</div>
-          <div class="chat-session-meta">${escapeHtml(String(d.updated_at || "").replace("T", " "))}</div>
-          <div class="chat-dossier-detail hidden"></div>
+          <button class="chat-dossier-item-toggle" type="button" aria-expanded="false"
+            aria-controls="chatDossierDetail-${Number(d.id)}">
+            <span class="chat-dossier-title">${escapeHtml(d.title || "未命名核查")}</span>
+            <span class="chat-session-meta">${escapeHtml(String(d.updated_at || "").replace("T", " "))}</span>
+          </button>
+          <div id="chatDossierDetail-${Number(d.id)}" class="chat-dossier-detail hidden"></div>
         </li>`).join("");
       list.querySelectorAll("li[data-did]").forEach((li) => {
-        li.addEventListener("click", () => toggleDossierDetail(Number(li.dataset.did), li));
+        const button = li.querySelector(".chat-dossier-item-toggle");
+        button.addEventListener("click", () => toggleDossierDetail(Number(li.dataset.did), li, button));
       });
     } catch (e) { /* 档案列表加载失败不阻塞主流程 */ }
   }
@@ -810,10 +814,12 @@
     ].join("");
   }
 
-  async function toggleDossierDetail(did, li) {
+  async function toggleDossierDetail(did, li, button) {
     const box = li.querySelector(".chat-dossier-detail");
     if (!box) return;
-    if (!box.classList.contains("hidden")) { box.classList.add("hidden"); return; }
+    const opening = box.classList.contains("hidden");
+    button.setAttribute("aria-expanded", opening ? "true" : "false");
+    if (!opening) { box.classList.add("hidden"); return; }
     box.classList.remove("hidden");
     if (box.dataset.loaded === "1") return;
     const gen = profileGeneration;   // BUG-17：旧档案的详情响应丢弃
@@ -845,6 +851,16 @@
 
   /* ---------- 初始化 ---------- */
   document.addEventListener("DOMContentLoaded", () => {
+    const dossierPanel = document.querySelector(".chat-dossier-panel");
+    const dossierToggle = $("#chatDossierToggle");
+    const dossierContent = $("#chatDossierContent");
+    dossierToggle.addEventListener("click", () => {
+      const expanded = dossierToggle.getAttribute("aria-expanded") === "true";
+      dossierToggle.setAttribute("aria-expanded", expanded ? "false" : "true");
+      dossierToggle.textContent = expanded ? "展开" : "收起";
+      dossierContent.hidden = expanded;
+      dossierPanel.classList.toggle("is-collapsed", expanded);
+    });
     /* 发送按钮只发普通消息：直接传 sendMessage 会把 MouseEvent 当 action 收下 */
     $("#chatSendBtn").addEventListener("click", () => sendMessage());
     $("#chatCancelBtn").addEventListener("click", () => {

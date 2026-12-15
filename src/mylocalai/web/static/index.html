@@ -237,12 +237,18 @@
       <section class="panel chat-dossier-panel">
         <div class="panel-head">
           <h2>档案库</h2>
-          <span id="chatDossierCount" class="count-chip">0</span>
+          <div class="chat-dossier-head-actions">
+            <span id="chatDossierCount" class="count-chip">0</span>
+            <button id="chatDossierToggle" class="btn-ghost chat-dossier-toggle" type="button"
+              aria-expanded="false" aria-controls="chatDossierContent">展开</button>
+          </div>
         </div>
-        <ul id="chatDossierList" class="chat-dossier-list">
-          <li class="empty">暂无档案；完成一次核查后自动沉淀</li>
-        </ul>
-        <p class="chat-dossier-hint muted">点开档案查看六章节：结论版本对比 · 证据批次 · 言论土壤 · 热度趋势 · 观点光谱 · 背景解读；可导出 Markdown。</p>
+        <div id="chatDossierContent" class="chat-dossier-content" hidden>
+          <ul id="chatDossierList" class="chat-dossier-list">
+            <li class="empty">暂无档案；完成一次核查后自动沉淀</li>
+          </ul>
+          <p class="chat-dossier-hint muted">点开档案查看六章节：结论版本对比 · 证据批次 · 言论土壤 · 热度趋势 · 观点光谱 · 背景解读；可导出 Markdown。</p>
+        </div>
       </section>
 
       <!-- 材料批次（专业用户 · 材料分析）：多条材料一次丢进去批量核查，看进度与汇总卡。
