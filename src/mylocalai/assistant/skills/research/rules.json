@@ -18,5 +18,7 @@
   "near_dup_threshold": 0.9,
   "allow_dynamic_authority": true,
   "max_dynamic_domains": 4,
-  "dynamic_min_signals": 2
+  "dynamic_min_signals": 2,
+  "query_fusion": "baseline",
+  "rrf_k": 60
 }
