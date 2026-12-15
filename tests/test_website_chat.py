@@ -540,6 +540,22 @@ class TestChatFrontendConsistency(unittest.TestCase):
         missing = [c for c in chat_classes if f".{c}" not in css]
         self.assertEqual(missing, [], f"chat.css 缺少定义：{missing}")
 
+    def test_dossier_collapse_accessibility_and_bounded_layout(self):
+        """档案库默认收起、键盘可达，且折叠/详情不会撑满侧栏。"""
+        self.assertIn('id="chatDossierToggle"', self.html)
+        self.assertIn('aria-expanded="false"', self.html)
+        self.assertIn('aria-controls="chatDossierContent"', self.html)
+        self.assertIn('id="chatDossierContent" class="chat-dossier-content" hidden', self.html)
+        self.assertIn('class="chat-dossier-item-toggle" type="button" aria-expanded="false"', self.chat_js)
+        self.assertIn('aria-controls="chatDossierDetail-${Number(d.id)}"', self.chat_js)
+        self.assertIn('setAttribute("aria-expanded", opening ? "true" : "false")', self.chat_js)
+        css = _read(CHAT_CSS)
+        self.assertIn('.chat-dossier-content[hidden] { display: none; }', css)
+        self.assertIn('max-height: min(38vh, 360px)', css)
+        self.assertIn('max-height: min(48vh, 480px)', css)
+        polish = _read(STATIC / "ui-polish.css")
+        self.assertIn('.chat-side > .chat-dossier-panel.is-collapsed { flex: 0 0 auto; }', polish)
+
     def test_cards_renderers_and_honesty_markers(self):
         """cards.js 六个渲染器齐全（含单页化的 renderInsights 与两张只读新卡），as_of / 降级 / 代理 / verdict_basis 口径都在。"""
         for fn in ("renderConclusion", "renderSpeech", "renderHeat", "renderInsights",

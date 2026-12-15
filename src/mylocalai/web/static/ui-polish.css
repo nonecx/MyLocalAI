@@ -385,6 +385,7 @@ input::placeholder, textarea::placeholder { color: #93a0ae; }
 /* 左栏三块不再等大：会话按内容、档案库吃掉剩余、画像贴底 */
 .chat-side > .chat-sessions-panel { flex: 0 0 auto; }
 .chat-side > .chat-dossier-panel { flex: 1 1 auto; min-height: 0; }
+.chat-side > .chat-dossier-panel.is-collapsed { flex: 0 0 auto; }
 .chat-side > .chat-insights-panel { flex: 0 0 auto; }
 .chat-side > .chat-batch-panel,
 .chat-side > .chat-monitor-panel { flex: 0 0 auto; }
