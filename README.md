@@ -487,7 +487,7 @@ scripts\ci.cmd
 .venv/Scripts/python.exe tests/rumor_agent_e2e.py --out .tmp/verify/out
 ```
 
-离线套件共 3101 个用例（unittest discover 全量；新增模型设置自定义提供方恢复提示回归测试，2026-12-15 实测；2026-12-14 主张适配/资料收集覆盖回归分支实测
+离线套件共 3130 个用例（unittest discover 全量；新增模型设置自定义提供方恢复提示回归测试，2026-12-15 实测；2026-12-14 主张适配/资料收集覆盖回归分支实测
 （该 3069 项基线已含 +17 例：批次降级聚合、监测 0 结果 quality、started_at、证据 domain 双兜底）；2026-12-07 第三轮体验修复后实测
 （+22 例：`tests/test_ux_round2_health_fix.py` 健康可达性、`test_ux_round2_small_fixes.py`
 隐私中文 400 与模型配置 GET→PUT 回环、`test_ux_round2_data_fixes.py` 批次 as_of/监测 0 结果解释/
@@ -852,7 +852,7 @@ CRUD + run-now 防重入 + lifespan 调度线程、前端监测面板）；
   - **`collect_research`**（topic；"帮我收集/整理/调研 X 的资料/最新进展/各方说法"）：
     主动调研四阶段（确定范围 → 检索资料 → 阅读摘录 → 整理简报）。主题过宽/范围依据
     不足先追问（needs_clarification，不带着模糊输入检索）；检索结果保留其所属子问题 ID，
-    覆盖状态按取得的引文分别统计；引文必须逐字定位已读正文；
+    覆盖状态按取得的引文分别统计；内部查询计划按子问题/facet 记录方向、时间地域与优先级，并优先补搜尚未覆盖的子问题/必要任务；时间/地域限定只有锚定在用户原文中才会用于查询。跨查询 RRF 仅为可选实验（`skills/research/rules.json` 中 `query_fusion=rrf`，默认 `baseline`），只融合现有查询结果排序，不增加请求，也不代表跨 provider 融合或事实支持度。引文必须逐字定位已读正文；
     关键发现必须引用已存在 evidence_id 且来源不得是未核验；只引未核验证据的一律降级
     为"线索"单独成区；模型自由文本过真假判定词/URL 过滤（页面注入改不了简报）。
   - **`verify_authority`**（text；"找权威资料证明或反驳/权威核验"）：五阶段，
