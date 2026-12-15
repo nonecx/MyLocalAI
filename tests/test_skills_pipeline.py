@@ -243,6 +243,19 @@ class EvidencePipelineTests(unittest.TestCase):
                                           clock=lambda: FETCHED_AT)["tool_id"],
                          "collect_evidence")
 
+    def test_transient_page_bridge_is_private_and_opt_in(self):
+        """适配器可取得锚点正文，但 run() 响应/报告永不返回完整 page_text。"""
+        skills = EvidenceSkills(llm_fn=StubLLM(), search_fn=default_search(),
+                                fetch_fn=stub_fetch(default_pages()),
+                                clock=lambda: FETCHED_AT)
+        result = skills.run(TEXT, include_page_text=True)
+        self.assertNotIn("_transient_page_texts", result)
+        self.assertNotIn("page_text", str(result))
+        self.assertTrue(skills._transient_page_texts)
+        for item in result["data"]["evidence"]:
+            body = skills._transient_page_texts[item["evidence_id"]]
+            self.assertEqual(body, normalize_text(NEWS_KEPU))
+
     # 2-3. 预检 -------------------------------------------------------------
     def test_precheck_empty_input_asks_before_any_io(self):
         """锁定空原文/纯空白在检索之前就追问，且一次 IO 都不发起。"""

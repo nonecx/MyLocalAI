@@ -30,7 +30,13 @@ sys.path.insert(1, str(ROOT))
 from mylocalai.assistant import tools_verify  # noqa: E402
 from mylocalai.assistant import loop as loop_module  # noqa: E402
 from mylocalai.assistant.skills.pipeline import normalize_text  # noqa: E402
+from mylocalai.assistant.skills.pipeline import EvidenceSkills  # noqa: E402
 from mylocalai.assistant.workflow.claim import execute_claim_checking  # noqa: E402
+from mylocalai.assistant.workflow.claim_adapter import run_adapter  # noqa: E402
+from mylocalai.assistant.workflow.claim_adapter import (  # noqa: E402
+    ClaimAdapterError,
+    build_payload,
+)
 from mylocalai.core.claim_checking import (  # noqa: E402
     validate_claim,
     validate_evidence,
@@ -330,8 +336,254 @@ class VerifyAdapterIntegrationTests(unittest.TestCase):
                          ["C1", "C2"])
         self.assertNotIn("page_text", json.dumps(out, ensure_ascii=False))
 
+    def test_claim_adapter_maps_normalized_spans_to_raw_and_keeps_only_transient_pages(self):
+        raw = "  😀报道甲　 事件\n\n已经发生；\n报道乙已经结束。  "
+        normalized = normalize_text(raw)
+        page1 = "来源一：报道甲 事件 已经发生。"
+        page2 = "来源二：报道乙已经结束。"
+        quote1, quote2 = "报道甲 事件 已经发生", "报道乙已经结束"
+        skills_result = {
+            "data": {
+                "claims": [
+                    {"claim_id": "C1", "text": quote1,
+                     "source_span": {"start": normalized.index(quote1),
+                                     "end": normalized.index(quote1) + len(quote1)}},
+                    {"claim_id": "C2", "text": quote2,
+                     "source_span": {"start": normalized.index(quote2),
+                                     "end": normalized.index(quote2) + len(quote2)}},
+                ],
+                "evidence": [
+                    {"evidence_id": "E1", "claim_ids": ["C1"], "relation": "supports",
+                     "source_id": "source-1", "url": "https://example.org/1",
+                     "fetched_at": "2026-12-14T10:00:00+08:00", "quote": quote1,
+                     "quote_span": {"start": page1.index(quote1),
+                                    "end": page1.index(quote1) + len(quote1)}},
+                    {"evidence_id": "E2", "claim_ids": ["C2"], "relation": "unclear",
+                     "source_id": "source-2", "url": "https://example.org/2",
+                     "fetched_at": "2026-12-14T10:01:00+08:00", "quote": quote2,
+                     "quote_span": {"start": page2.index(quote2),
+                                    "end": page2.index(quote2) + len(quote2)}},
+                ],
+            },
+        }
+        payload = build_payload(raw, skills_result, {"E1": page1, "E2": page2})
+        for claim in payload["claims"]:
+            span = claim["source_span"]
+            self.assertEqual(raw[span["start"]:span["end"]], claim["original_quote"])
+        self.assertEqual(payload["claims"][0]["original_quote"], raw[
+            payload["claims"][0]["source_span"]["start"]:
+            payload["claims"][0]["source_span"]["end"]])
+        self.assertEqual([item["page_text"] for item in payload["evidence"]], [page1, page2])
+
+    def test_claim_adapter_rejects_forged_normalized_span(self):
+        raw = "😀甲  事件已经发生"
+        normalized = normalize_text(raw)
+        payload = {"data": {"claims": [{"claim_id": "C1", "text": "伪造主张",
+                                            "source_span": {"start": 3, "end": 6}}],
+                             "evidence": []}}
+        self.assertNotEqual(normalized[3:6], "伪造主张")
+        with self.assertRaises(ClaimAdapterError):
+            build_payload(raw, payload, {})
+
+    def test_claim_adapter_rejects_unknown_claim_link_and_duplicate_evidence_id(self):
+        raw = "甲事件确实发生。"
+        quote = raw
+        page = "来源正文：甲事件确实发生。"
+        span = {"start": 0, "end": len(raw)}
+        ev = {"evidence_id": "E1", "claim_ids": ["missing"], "relation": "supports",
+              "source_id": "source-1", "url": "https://example.org/a",
+              "fetched_at": "2026-12-14T10:00:00+08:00", "quote": "甲事件确实发生",
+              "quote_span": {"start": page.index("甲事件确实发生"),
+                             "end": page.index("甲事件确实发生") + len("甲事件确实发生")}}
+        result = {"data": {"claims": [{"claim_id": "C1", "text": quote,
+                                        "source_span": span}], "evidence": [ev]}}
+        with self.assertRaises(ClaimAdapterError):
+            build_payload(raw, result, {"E1": page})
+        ev["claim_ids"] = ["C1"]
+        result["data"]["evidence"] = [ev, dict(ev)]
+        with self.assertRaises(ClaimAdapterError):
+            build_payload(raw, result, {"E1": page})
+
+    def test_run_adapter_clears_page_bodies_from_reused_service_instance(self):
+        raw = "甲事件确实发生"
+        page = "来源页：甲事件确实发生。"
+        quote = "甲事件确实发生"
+        skills_result = {"status": "completed", "data": {
+            "claims": [{"claim_id": "C1", "text": raw,
+                        "source_span": {"start": 0, "end": len(raw)},
+                        "claim_status": "checkable"}],
+            "evidence": [{"evidence_id": "E1", "claim_ids": ["C1"],
+                          "relation": "supports", "source_id": "s1",
+                          "url": "https://example.org/a",
+                          "fetched_at": "2026-12-14T10:00:00+08:00",
+                          "quote": quote,
+                          "quote_span": {"start": page.index(quote),
+                                         "end": page.index(quote) + len(quote)}}]},
+        }
+
+        class ReusedSkills:
+            _transient_page_texts = {}
+            def run(self, text, *, cancel_check=None, deadline=None, include_page_text=False):
+                self._transient_page_texts = {"E1": page}
+                return skills_result
+
+        instance = ReusedSkills()
+        payload = run_adapter(raw, {"evidence_skills": instance}, authorized=True)
+        self.assertEqual(payload["evidence"][0]["page_text"], page)
+        self.assertEqual(instance._transient_page_texts, {})
+
+    def test_claim_adapter_path_compiles_partial_and_strips_transient_pages(self):
+        state = _two_claim_state()
+        raw = ORIGINAL_TEXT
+        page1, page2 = PAGE_TEXT_1, PAGE_TEXT_2
+        quote1, quote2 = CLAIM_1, "报道乙已经结束"
+        skills_result = {
+            "data": {
+                "claims": [
+                    {"claim_id": "C1", "text": quote1,
+                     "source_span": {"start": raw.index(quote1),
+                                     "end": raw.index(quote1) + len(quote1)}},
+                    {"claim_id": "C2", "text": "报道乙已经结束",
+                     "source_span": {"start": raw.index("报道乙已经结束"),
+                                     "end": raw.index("报道乙已经结束") + len("报道乙已经结束")}},
+                ],
+                "evidence": [
+                    {"evidence_id": "E1", "claim_ids": ["C1"], "relation": "supports",
+                     "source_id": "source-1", "url": "https://example.org/1",
+                     "fetched_at": "2026-12-14T10:00:00+08:00", "quote": quote1,
+                     "quote_span": {"start": page1.index(quote1),
+                                    "end": page1.index(quote1) + len(quote1)}},
+                    {"evidence_id": "E2", "claim_ids": ["C2"], "relation": "refutes",
+                     "source_id": "source-2", "url": "https://example.org/2",
+                     "fetched_at": "2026-12-14T10:01:00+08:00", "quote": quote2,
+                     "quote_span": {"start": page2.index(quote2),
+                                    "end": page2.index(quote2) + len(quote2)}},
+                ],
+            },
+        }
+
+        class SkillsStub:
+            def run(self, text, *, cancel_check=None, deadline=None, include_page_text=False):
+                self.called_with = {"text": text, "include_page_text": include_page_text}
+                self._transient_page_texts = {"E1": page1, "E2": page2}
+                return skills_result
+
+        skills = SkillsStub()
+        services = {"verify": lambda text, deep=False, *, state=None, cancel_check=None: {
+            "label": "存疑待核实", "risk_score": 0, "claims": [],
+            "evidence_book": {"entries": []}, "llm_turns": 0,
+        }, "evidence_skills": lambda: skills}
+        wrapped = tools_verify._wrap_verify_fn(services)
+        cancel = lambda: False
+        with mock.patch.object(tools_verify, "_external_policy", return_value=_AuthorizedPolicy()), \
+             mock.patch("mylocalai.assistant.workflow.claim._external_policy",
+                        return_value=_AuthorizedPolicy()):
+            result = execute_claim_checking(
+                raw, deep=False, state=state, verify_fn=wrapped,
+                propagate_fn=lambda claims, **kw: {"status": "completed", "records": []},
+                cancel_check=cancel)
+        self.assertEqual(skills.called_with, {"text": raw, "include_page_text": True})
+        self.assertEqual(result["claim_answer"]["answer_status"], "partial")
+        self.assertEqual([item["assessment_status"] for item in result["claim_answer"]["claims"]],
+                         ["partial", "partial"])
+        self.assertTrue(all(item["rumor_assessment"]["state"] == "propagation_insufficient"
+                            for item in result["claim_answer"]["claims"]))
+        self.assertNotIn("page_text", json.dumps(result, ensure_ascii=False))
+        self.assertEqual(result["label"], "存疑待核实")
+
+    def test_claim_adapter_is_not_called_without_public_authorization(self):
+        calls = []
+
+        class SkillsStub:
+            def run(self, *args, **kwargs):
+                calls.append((args, kwargs))
+                return {}
+
+        services = {"verify": lambda text, deep=False, **kw: {"label": "legacy"},
+                    "evidence_skills": SkillsStub()}
+        wrapped = tools_verify._wrap_verify_fn(services)
+        with mock.patch.object(tools_verify, "_external_policy", return_value=None):
+            result = wrapped(ORIGINAL_TEXT, deep=False)
+        self.assertEqual(result["label"], "legacy")
+        self.assertNotIn("_claim_adapter", result)
+        self.assertEqual(calls, [])
+
+    def test_verify_and_recheck_tool_entries_keep_transient_pages_out_of_storage(self):
+        page = "来源一：报道甲已经发生。"
+        quote = "报道甲已经发生"
+        start = ORIGINAL_TEXT.index(CLAIM_1)
+        skills_result = {"status": "completed", "data": {
+            "claims": [{"claim_id": "X", "text": CLAIM_1,
+                        "source_span": {"start": start, "end": start + len(CLAIM_1)},
+                        "claim_status": "checkable"}],
+            "evidence": [{"evidence_id": "E1", "claim_ids": ["X"],
+                          "relation": "supports", "source_id": "s1",
+                          "url": "https://example.org/a",
+                          "fetched_at": "2026-12-14T10:00:00+08:00",
+                          "quote": quote,
+                          "quote_span": {"start": page.index(quote),
+                                         "end": page.index(quote) + len(quote)}}]},
+        }
+
+        class StateStub:
+            def __init__(self, text, funcs=None):
+                self.text = text
+                self.source_profile = None
+            def ensure(self, key):
+                if key == "claims":
+                    return {"has_factual_claim": True,
+                            "claims": [{"claim": CLAIM_1}], "unsourced_unverifiable": 0}
+                return _markers()
+
+        class SkillsStub:
+            def run(self, text, *, cancel_check=None, deadline=None, include_page_text=False):
+                self._transient_page_texts = {"E1": page}
+                return skills_result
+
+        recorded = []
+        dossiers = SimpleNamespace(
+            start_dossier=lambda *a, **k: 7,
+            store=SimpleNamespace(get_dossier=lambda dossier_id: {
+                "id": 7, "input_text": ORIGINAL_TEXT, "claim_excerpt": CLAIM_1,
+                "profile_id": None}),
+            compare_versions=lambda dossier_id: {},
+        )
+        services = {"verify": lambda text, deep=False, *, state=None, cancel_check=None: {
+            "label": "存疑待核实", "risk_score": 0, "claims": [{"claim": CLAIM_1}],
+            "evidence_book": {"entries": []}, "llm_turns": 0,
+        }, "evidence_skills": lambda: SkillsStub()}
+        ctx = _ctx(dossiers=dossiers, services=services)
+
+        def invoke(handler, *args):
+            with mock.patch("mylocalai.assistant.workflow.claim.AnalysisState", StateStub), \
+                 mock.patch.object(tools_verify, "_external_policy",
+                                   return_value=_AuthorizedPolicy()), \
+                 mock.patch("mylocalai.assistant.workflow.claim._external_policy",
+                            return_value=_AuthorizedPolicy()), \
+                 mock.patch.object(tools_verify, "_wrap_propagate_fn",
+                                   return_value=lambda claims, **kw: {
+                                       "status": "completed", "records": []}), \
+                 mock.patch.object(tools_verify, "_record",
+                                   side_effect=lambda ctx, did, result, **kw:
+                                   recorded.append(result) or {}):
+                return handler(ctx, *args)
+
+        verify_out = invoke(tools_verify._verify_claim, ORIGINAL_TEXT)
+        recheck_out = invoke(tools_verify._recheck_dossier, 7)
+        self.assertEqual(verify_out["claim_answer"]["answer_status"], "partial")
+        self.assertEqual(recheck_out["claim_answer"]["answer_status"], "partial")
+        self.assertEqual(len(recorded), 2)
+        for payload in (recorded, verify_out, recheck_out):
+            self.assertNotIn("page_text", json.dumps(payload, ensure_ascii=False))
+
 
 class ClaimContractBoundaryTests(unittest.TestCase):
+    def test_evidence_skills_never_returns_transient_page_map(self):
+        skills = EvidenceSkills(llm_fn=lambda *args: {})
+        result = skills.run("", include_page_text=True)
+        self.assertNotIn("_transient_page_texts", result)
+        self.assertEqual(skills._transient_page_texts, {})
+
     def test_claim_extractor_anchors_optional_quote_in_raw_codepoint_offsets(self):
         raw = "😀先说背景。甲事件确实发生了。"
         quote = "甲事件确实发生了。"

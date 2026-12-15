@@ -422,6 +422,10 @@ class CompiledAnswerTests(unittest.TestCase):
         self.assertNotIn("page_text", json.dumps(answer, ensure_ascii=False))
         self.assertNotIn("page_text", json.dumps(out["propagation"]["records"],
                                                  ensure_ascii=False))
+        # The executor returns the legacy verify payload as well as claim_answer;
+        # fetched bodies must be absent from that outer tool result too, because
+        # tools_verify forwards it to dossier recording.
+        self.assertNotIn("page_text", json.dumps(out, ensure_ascii=False))
 
     def test_compiler_rejection_falls_back_to_legacy_shape(self):
         """编译器拒收（引用不锚定等）→ 退回诚实过渡对象，绝不硬凑五态结论。"""

@@ -401,12 +401,17 @@ class _RunState:
     """一次运行的共享状态：错误、缺口、审计、预算、终止原因。"""
 
     def __init__(self, rules: Dict[str, Any], cancel_check: Optional[Callable[[], bool]],
-                 deadline: Optional[float], clock: Callable[[], str], raw_text: str) -> None:
+                 deadline: Optional[float], clock: Callable[[], str], raw_text: str,
+                 include_page_text: bool = False) -> None:
         self.rules = rules
         self.cancel_check = cancel_check
         self.clock = clock
         self.raw_text = raw_text
         self.deadline = deadline
+        # Page bodies are compiler-only transient data.  The public tool path
+        # leaves this disabled and therefore keeps its existing result shape.
+        self.include_page_text = bool(include_page_text)
+        self.transient_page_texts: Dict[str, str] = {}
         self.budget = _Budget(rules, deadline)
         self.errors: List[Dict[str, str]] = []
         self.gaps: List[str] = []
@@ -490,17 +495,23 @@ class EvidenceSkills:
         self.transport = transport
         self.clock = clock or _utc_now_iso
         self._fetch_probed = fetch_fn is not None
+        # Compiler-only page anchors stay on this short-lived service instance,
+        # never in the public run() result or a tool response.
+        self._transient_page_texts: Dict[str, str] = {}
 
     # -- 入口 ---------------------------------------------------------------
     def run(self, text: str, *, cancel_check: Optional[Callable[[], bool]] = None,
-            deadline: Optional[float] = None) -> Dict[str, Any]:
+            deadline: Optional[float] = None,
+            include_page_text: bool = False) -> Dict[str, Any]:
         """跑完整条流水线，返回契约 §3.3 的统一运行外壳。"""
+        self._transient_page_texts = {}
         started_at = self.clock()
         raw = text if isinstance(text, str) else ("" if text is None else str(text))
         if deadline is None:
             # 未传死线时按 total_deadline_s 自建：预算上限不该因为调用方没传就失效
             deadline = time.monotonic() + float(self.rules["total_deadline_s"])
-        st = _RunState(self.rules, cancel_check, deadline, self.clock, raw)
+        st = _RunState(self.rules, cancel_check, deadline, self.clock, raw,
+                       include_page_text=include_page_text)
 
         if not self._precheck(st):
             return self._finish(st, started_at)
@@ -1105,6 +1116,10 @@ class EvidenceSkills:
         seen_quotes.setdefault(quote_key, evidence_id)
 
         published = page.get("published_at")
+        if st.include_page_text:
+            # `quote_span` is measured against this normalized body, so retain
+            # exactly the same string for compile_answer's transient anchor check.
+            st.transient_page_texts[evidence_id] = body
         return {
             "evidence_id": evidence_id,
             "claim_ids": [claim["claim_id"]],
@@ -1279,6 +1294,10 @@ class EvidenceSkills:
             "started_at": started_at,
             "finished_at": st.clock(),
         }
+        if st.include_page_text:
+            # The only bridge is an instance-private, call-local attribute. Even
+            # opted-in run() responses remain safe to serialize or return.
+            self._transient_page_texts = dict(st.transient_page_texts)
         if st.clarify_reason:
             result["gaps"].insert(0, f"需要用户补充：{st.clarify_reason}")
         if st.failed_reason:

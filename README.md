@@ -911,8 +911,13 @@ CRUD + run-now 防重入 + lifespan 调度线程、前端监测面板）；
   （state 共享复用 RumorAgent 完整取证链，避免执行器与服务重复提取主张；工具适配层保留
   执行器的 `claim_answer`，复检入口同样透传；**传播取证首次接入**：授权闸 fail-closed、
   失败 partial 级联不阻断；`compile_answer` 答案编译，旧引擎无完整原文/引文锚定时退回
-  insufficient 的诚实过渡答案）+ 执行三轴（execution_status/task_status/assessment）随 tool_runs v9 落库
-  （plan_id/step_id/两轴新列）。
+   insufficient 的诚实过渡答案）+ 执行三轴（execution_status/task_status/assessment）随 tool_runs v9 落库
+   （plan_id/step_id/两轴新列）。
+   **窄 Claim Adapter（2026-12-15）**：verify/recheck 在 public-search 与 public-web 授权均开启时
+   复用 EvidenceSkills 收集结构化主张和已锚定引文，再由 `core.claim_workflow.compile_answer`
+   校验并生成 claim_answer；旧 label/risk_score/verdict/evidence_book 保持原样。当前没有整体真实性
+   充分性评估器或独立复核，因此答案按 partial/review-needed 呈现；缺结构、坏锚点、无证据或未授权时
+   保留 legacy insufficient_data 降级。页面正文仅作为编译瞬态锚点，不进入工具结果、档案或日志。
   **角色工具白名单**：`assistant_rules.json` 的 `role_tool_allowlists` 按 skill 分类裁剪——
   通用 7 能力全角色可用；专用工具按主角色分发（verify_claim/recheck_dossier/
   check_statistics 仅 layperson+full，compare_dossiers 仅 analyst+full，event_timeline
