@@ -230,6 +230,26 @@ def _legacy_answer(original_text: str, verify_result: Dict[str, Any],
             "source_text_available_in_memory": bool(original_text)}
 
 
+def _without_page_text(value: Any) -> Any:
+    """Return a response-safe copy with transient fetched page bodies removed.
+
+    ``page_text`` is intentionally available to :func:`compile_answer` only while
+    validating quote anchors.  The verify payload is otherwise preserved for the
+    legacy RumorAgent/card contract, so sanitizing only the compiled answer is not
+    sufficient: ``_finalize`` also carries the original verify result forward and
+    ``tools_verify`` may archive that object.  Walk arbitrary nested mappings and
+    sequences without mutating the compiler's input (or a caller-owned result).
+    """
+    if isinstance(value, dict):
+        return {key: _without_page_text(item) for key, item in value.items()
+                if key not in {"page_text", "_transient_page_texts", "_claim_adapter"}}
+    if isinstance(value, list):
+        return [_without_page_text(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_without_page_text(item) for item in value)
+    return value
+
+
 def _execution_so_far(plan: Any) -> str:
     """validate_answer 时点的执行轴：取已完结步骤状态的归并（compile_answer 的
     execution_status 决定 assessment_status 能否到 validated——此刻 assess/validate/
@@ -248,10 +268,12 @@ def _try_compile(original_text: str, verify_result: Dict[str, Any],
     """新引擎契约路径：verify 结果带齐 source_span/evidence 锚点/truth_assessments/
     assessor_ids 时走 core.compile_answer；缺料或编译器拒收（引用不锚定/字段缺失）→
     None（调用方退回诚实过渡对象），绝不硬凑五态结论。"""
-    claims = verify_result.get("claims")
-    evidence = verify_result.get("evidence")
-    assessments = verify_result.get("truth_assessments")
-    assessor_ids = verify_result.get("assessor_ids")
+    adapter = verify_result.get("_claim_adapter")
+    payload = adapter if isinstance(adapter, dict) else verify_result
+    claims = payload.get("claims")
+    evidence = payload.get("evidence")
+    assessments = payload.get("truth_assessments")
+    assessor_ids = payload.get("assessor_ids")
     if not (isinstance(claims, list) and claims and isinstance(evidence, list) and evidence
             and isinstance(assessments, dict) and assessments
             and isinstance(assessor_ids, dict) and assessor_ids):
@@ -266,15 +288,20 @@ def _try_compile(original_text: str, verify_result: Dict[str, Any],
                         prop_status, "")
     if not prop_default:
         return None
+    adapter_ids = ([str(item.get("claim_id") or "") for item in claims
+                    if isinstance(item, dict)] if payload is not verify_result else claim_ids)
+    status_ids = [cid for cid in adapter_ids if cid]
+    if not status_ids:
+        return None
     fact_default = "completed" if verify_result.get("label") else "partial"
-    propagation_status = verify_result.get("propagation_status")
-    fact_search_status = verify_result.get("fact_search_status")
+    propagation_status = payload.get("propagation_status")
+    fact_search_status = payload.get("fact_search_status")
     per_prop = {cid: ((propagation_status or {}).get(cid, prop_default)
                       if isinstance(propagation_status, dict) else prop_default)
-                for cid in claim_ids}
+                for cid in status_ids}
     per_fact = {cid: ((fact_search_status or {}).get(cid, fact_default)
                       if isinstance(fact_search_status, dict) else fact_default)
-                for cid in claim_ids}
+                for cid in status_ids}
     try:
         return compile_answer(
             original_text=original_text, claims=claims, evidence=evidence,
@@ -285,7 +312,7 @@ def _try_compile(original_text: str, verify_result: Dict[str, Any],
             independent_reviews=(verify_result.get("independent_reviews") or None),
             assessor_ids=assessor_ids,
             reviewer_ids=(verify_result.get("reviewer_ids") or None),
-            force_review_claim_ids=(verify_result.get("force_review_claim_ids") or ()))
+             force_review_claim_ids=(payload.get("force_review_claim_ids") or ()))
     except (ValueError, TypeError, KeyError):
         return None
 
@@ -361,7 +388,10 @@ def execute_claim_checking(text: str, *, deep: bool, verify_fn: VerifyFn,
     claim_answer: Dict[str, Any] = _legacy_answer(raw_text, verify_result, claim_ids, [])
 
     def _finalize() -> Dict[str, Any]:
-        out = dict(verify_result)
+        # Never expose fetched page bodies in tool output, dossier records, or
+        # logs.  They are compiler-only transient anchors; legacy result keys
+        # (including evidence_book, label, risk_score, verdict) remain intact.
+        out = _without_page_text(verify_result)
         out["plan"] = {**plan.to_dict(), "plan_id": plan_id}
         out["claim_answer"] = claim_answer
         out["propagation"] = _prop_summary(prop_status, prop_records, prop_dropped, prop_reason)

@@ -23,6 +23,7 @@ from mylocalai.assistant.registry import ToolRegistry, ValidationError, text_par
 from mylocalai.assistant.tools_guard import dossier_visible
 from mylocalai.assistant.workflow.claim import (
     _legacy_answer as _claim_legacy_answer,
+    _external_policy,
     execute_claim_checking as _execute_claim_plan,
 )
 from mylocalai.assistant.workflow.runner import aggregate_execution_status as _aggregate_statuses
@@ -227,9 +228,33 @@ def _wrap_verify_fn(services: Any) -> Callable:
             # 共享状态路径：进度回调由状态的创建方装配（执行器自建状态不带回调；
             # 波次 2 若在 loop 侧建 state，就在创建时传入 _progress_emitter），
             # 故这里不再把 on_component_done 传给服务（引擎签名无此参）。
-            return fn(str(text), bool(deep), state=state, cancel_check=cancel_check)
-        return fn(str(text), bool(deep), on_component_done=on_component_done,
-                  cancel_check=cancel_check)
+            legacy = fn(str(text), bool(deep), state=state, cancel_check=cancel_check)
+        else:
+            legacy = fn(str(text), bool(deep), on_component_done=on_component_done,
+                        cancel_check=cancel_check)
+        if not isinstance(legacy, dict):
+            return legacy
+        # The adapter is opt-in by service availability and fail-closed by the
+        # same public-search/public-web authorization gate as propagation.  Any
+        # adapter error leaves the legacy RumorAgent result untouched.
+        try:
+            services["evidence_skills"]
+            policy = _external_policy()
+            authorized = policy is not None and (
+                policy.external_allowed("public-search") and
+                policy.external_allowed("public-web"))
+            if authorized:
+                from mylocalai.assistant.workflow.claim_adapter import run_adapter
+                adapter = run_adapter(str(text), services, cancel_check=cancel_check,
+                                       authorized=True)
+                if isinstance(adapter, dict):
+                    enriched = dict(legacy)
+                    enriched["_claim_adapter"] = adapter
+                    enriched["claim_adapter_status"] = adapter.get("adapter_status", "partial")
+                    return enriched
+        except Exception:  # noqa: BLE001
+            pass
+        return legacy
 
     return _verify_fn
 
