@@ -30,7 +30,7 @@ import time
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
-from urllib.parse import urlsplit
+from urllib.parse import unquote_plus, urlsplit, urlunsplit
 
 from mylocalai.assistant.skills.collect_core import (
     RELATIONS,
@@ -107,6 +107,7 @@ DEFAULT_RESEARCH_RULES: Dict[str, Any] = {
     "dynamic_min_signals": 2,
     "query_fusion": "baseline",
     "rrf_k": 60,
+    "pcp_enabled": False,
 }
 
 # 数值安全区间（键名锁定；未列出的键按 defaults 类型校验，不夹取）
@@ -167,6 +168,9 @@ def _clamp_rules(rules: Mapping[str, Any]) -> Dict[str, Any]:
                         if str(value).strip().lower() in {"baseline", "rrf"}
                         else "baseline")
             continue
+        if key == "pcp_enabled":
+            out[key] = value if isinstance(value, bool) else default
+            continue
         if isinstance(default, bool):
             out[key] = value if isinstance(value, bool) else default
             continue
@@ -195,6 +199,75 @@ def _same_query(left: Any, right: Any) -> bool:
     return normalize_text(left).casefold() == normalize_text(right).casefold()
 
 
+_TRACKING_QUERY_KEYS = frozenset({"gclid", "fbclid", "dclid", "msclkid", "yclid"})
+
+
+def _research_url_key(url: Any) -> str:
+    """Return a conservative URL key for this pipeline only.
+
+    Fragments and an explicit allow-list of tracking parameters are ignored;
+    functional query parameters (for example ``id`` or ``resource``) remain.
+    Query pairs are sorted so harmless ordering differences deduplicate.  Bad
+    input is reduced to a stable, fragment-free string rather than raising.
+    """
+    raw = str(url or "").strip()
+    if not raw:
+        return ""
+    try:
+        parsed = urlsplit(raw)
+        if not parsed.hostname:
+            return raw.split("#", 1)[0]
+        kept_pairs = []
+        for index, raw_pair in enumerate(parsed.query.split("&") if parsed.query else []):
+            raw_key = raw_pair.partition("=")[0]
+            key = unquote_plus(raw_key)
+            lowered = key.casefold()
+            if lowered.startswith("utm_") or lowered in _TRACKING_QUERY_KEYS:
+                continue
+            # Sort distinct keys for deterministic matching, but preserve the
+            # original order and encoding of repeated keys (their order may
+            # have meaning to the receiving application).
+            kept_pairs.append((key, index, raw_pair))
+        kept_pairs.sort(key=lambda item: (item[0], item[1]))
+        query = "&".join(raw_pair for _, _, raw_pair in kept_pairs)
+        hostname = parsed.hostname.casefold()
+        if ":" in hostname and not hostname.startswith("["):
+            hostname = f"[{hostname}]"
+        userinfo = ""
+        if parsed.username is not None:
+            userinfo = parsed.username
+            if parsed.password is not None:
+                userinfo += f":{parsed.password}"
+            userinfo += "@"
+        netloc = userinfo + hostname
+        if parsed.port is not None:
+            netloc += f":{parsed.port}"
+        return urlunsplit((
+            parsed.scheme.casefold(),
+            netloc,
+            parsed.path or "/",
+            query,
+            "",
+        ))
+    except (TypeError, ValueError):
+        return raw.split("#", 1)[0]
+
+
+def _shorten_quote_at_boundary(body: str, quote: str, limit: int) -> Optional[str]:
+    """Keep the first complete sentence/clause within limit, without rewriting."""
+    if len(quote) <= limit:
+        return quote if quote and body.find(quote) >= 0 else None
+    prefix = quote[:max(0, int(limit))]
+    boundaries = "。！？!?；;\n"
+    candidates = [index + 1 for index, char in enumerate(prefix) if char in boundaries]
+    # Prefer a complete sentence/clause; never fall back to arbitrary slicing.
+    for end in candidates:
+        candidate = quote[:end].rstrip()
+        if candidate and body.find(candidate) >= 0:
+            return candidate
+    return None
+
+
 def _fuse_query_results(query_items: Sequence[Mapping[str, Any]],
                         method: Any = "baseline", rrf_k: Any = 60
                         ) -> List[Dict[str, Any]]:
@@ -221,7 +294,7 @@ def _fuse_query_results(query_items: Sequence[Mapping[str, Any]],
             if not isinstance(result, Mapping):
                 continue
             row = dict(result)
-            key = url_key(row.get("url") or "")
+            key = _research_url_key(row.get("url") or "")
             if not key:
                 # Existing candidate flow cannot read a URL-less result; drop it
                 # here so baseline and RRF have identical empty-result behavior.
@@ -402,6 +475,9 @@ class _RunState:
         self.query_tasks: List[Dict[str, Any]] = []
         self.query_seen: set = set()
         self.search_plan_truncated = 0
+        self.pcp_groups: set = set()
+        # Incremental, run-local evidence ledger; never exposed in ``data``.
+        self.evidence_ledger: Dict[str, Dict[str, Any]] = {}
         # 契约 §4.3 的 data 键在一次运行里始终存在（空出口也要有完整形状）
         self.data: Dict[str, Any] = {
             "topic": "", "scope": {}, "sub_questions": [], "key_findings": [],
@@ -523,6 +599,7 @@ class ResearchSkills:
                 break
             if round_no >= int(self.rules["max_followup_rounds"]):
                 break
+            self._schedule_pcp_probes(st)
             if not self._need_followup(st):
                 break
             st.gap("资料覆盖不足，进行了一轮补充检索（受预算约束）")
@@ -784,7 +861,8 @@ class ResearchSkills:
                                    self.rules.get("query_fusion", "baseline"),
                                    self.rules.get("rrf_k", 60))
 
-        candidates = dedupe_sources(rows, key=lambda row: url_key(row.get("url") or ""))
+        candidates = dedupe_sources(rows, key=lambda row: _research_url_key(
+            row.get("url") or ""))
         infos: List[Dict[str, Any]] = []
         seen_hosts: set = set()
         per_domain = int(self.rules["max_pages_per_domain"])
@@ -923,11 +1001,32 @@ class ResearchSkills:
     def _queries(self, st: _RunState, scope: Mapping[str, Any]) -> List[Dict[str, Any]]:
         """Compile bounded task queries with temporal/region constraints and ownership."""
         raw_queries: List[Dict[str, Any]] = []
+        # PCP is an atomic pair across rounds. If one side already has anchored
+        # relevant evidence, do not retry the other side in isolation and do
+        # not misreport the partial pair as a search-budget truncation.
+        pcp_task_groups: Dict[str, List[Dict[str, Any]]] = {}
+        for task in st.query_tasks:
+            if isinstance(task, dict) and task.get("_pcp_group"):
+                pcp_task_groups.setdefault(str(task["_pcp_group"]), []).append(task)
+        deferred_pcp_groups: set = set()
+        for group_id, group_tasks in pcp_task_groups.items():
+            if (len(group_tasks) != 2 or
+                    any(str(task.get("status") or "pending").lower() in
+                        {"covered", "complete", "done", "satisfied"}
+                        for task in group_tasks)):
+                deferred_pcp_groups.add(group_id)
+                for task in group_tasks:
+                    if str(task.get("status") or "pending").lower() not in {
+                            "covered", "complete", "done", "satisfied"}:
+                        task["status"] = "pcp_unresolved"
+                st.pcp_groups.add(group_id)
+                st.gap("PCP探针组仅部分完成，未单侧重跑；仍存在未解决冲突")
         for task in st.query_tasks:
             if not isinstance(task, Mapping):
                 continue
             status = str(task.get("status") or "pending").lower()
-            if status in {"covered", "complete", "done", "satisfied"}:
+            if (status in {"covered", "complete", "done", "satisfied", "pcp_unresolved"}
+                    or str(task.get("_pcp_group") or "") in deferred_pcp_groups):
                 continue
             raw_queries.append({"text": task.get("query"), "task": task,
                                 "sq_ids": list(task.get("sq_ids") or
@@ -959,14 +1058,29 @@ class ResearchSkills:
         legacy_sq = [item for item in raw_queries
                      if task_of(item).get("_coverage_mode") == "sq"]
         structured_facets = [item for item in raw_queries
-                             if task_of(item).get("_coverage_mode") == "task"]
+                             if task_of(item).get("_coverage_mode") == "task"
+                             and not task_of(item).get("_pcp_group")]
+        pcp_groups: Dict[str, List[Dict[str, Any]]] = {}
+        for item in raw_queries:
+            group = str(task_of(item).get("_pcp_group") or "")
+            if group:
+                pcp_groups.setdefault(group, []).append(item)
         required_global = [item for item in raw_queries
                            if task_of(item).get("_coverage_mode") == "global"
                            and task_of(item).get("required")]
         optional_global = [item for item in raw_queries
                            if task_of(item).get("_coverage_mode") == "global"
                            and not task_of(item).get("required")]
-        selected = (legacy_sq + sorted(structured_facets, key=priority) +
+        selected = (legacy_sq + sorted(structured_facets, key=priority))
+        for group_id in sorted(pcp_groups):
+            group_items = pcp_groups[group_id]
+            if len(group_items) != 2 or st.budget.remaining("max_searches") < 2:
+                st.search_plan_truncated += max(2, len(group_items))
+                st.gap("PCP 对照探针预算不足，整组未调度（不执行单边探针）")
+                continue
+            selected.extend(sorted(group_items, key=lambda item: int(
+                task_of(item).get("_pcp_pair_index", 0))))
+        selected += (
                     sorted(required_global, key=priority) +
                     sorted(optional_global, key=priority))
 
@@ -1004,14 +1118,47 @@ class ResearchSkills:
                     existing["task_ids"] + [v for v in item.get("task_ids") or [] if v]))
                 continue
             planned = {"query": query, "sq_ids": list(dict.fromkeys(sq_ids)),
-                       "task_ids": [v for v in item.get("task_ids") or [] if v]}
+                       "task_ids": [v for v in item.get("task_ids") or [] if v],
+                       "_pcp_group": str(task.get("_pcp_group") or "")}
             by_query[query] = planned
             out.append(planned)
             st.query_seen.add(query)
         remaining_searches = st.budget.remaining("max_searches")
-        if len(out) > remaining_searches:
-            st.search_plan_truncated = len(out) - remaining_searches
-            out = out[:remaining_searches]
+        selected_out: List[Dict[str, Any]] = []
+        index = 0
+        while index < len(out):
+            row = out[index]
+            group_id = str(row.get("_pcp_group") or "")
+            if group_id:
+                group_end = index
+                while (group_end < len(out) and
+                       str(out[group_end].get("_pcp_group") or "") == group_id):
+                    group_end += 1
+                group_rows = out[index:group_end]
+                if len(group_rows) != 2:
+                    st.gap("PCP 成对探针归并后结构不完整；未执行单侧查询，留待复核")
+                    for task in st.query_tasks:
+                        if str(task.get("_pcp_group") or "") == group_id and task.get("status") != "covered":
+                            task["status"] = "pcp_unresolved"
+                    st.pcp_groups.add(group_id)
+                    index = group_end
+                    continue
+                if len(selected_out) + 2 > remaining_searches:
+                    st.search_plan_truncated += 2
+                    st.gap("PCP 对照探针预算不足，整组未调度（不执行单边探针）")
+                    index = group_end
+                    continue
+                selected_out.extend(group_rows)
+                index = group_end
+                continue
+            if len(selected_out) < remaining_searches:
+                selected_out.append(row)
+            else:
+                st.search_plan_truncated += 1
+            index += 1
+        out = selected_out
+        if st.search_plan_truncated and not any("PCP" in gap for gap in st.gaps):
+            st.gap(f"{st.search_plan_truncated} 个检索任务因剩余检索预算不足未调度")
         if not out and not st.search_plan_truncated:
             st.gap("子问题脱敏后无可用检索词")
         return out
@@ -1047,7 +1194,9 @@ class ResearchSkills:
                 break
             if st.is_cancelled() or st.budget.blocked_reason:
                 break
-            if any(rec.get("url") == entry["url"] for rec in records):
+            entry_key = _research_url_key(entry.get("url") or "")
+            if any(_research_url_key(rec.get("url") or "") == entry_key
+                   for rec in records):
                 continue      # 该来源已摘录过：不重复扣模型预算、不重复产出
             page, _ = self._do_fetch(st, entry["url"], [entry["domain"]], "evidence", ctx)
             if page is None:
@@ -1115,10 +1264,11 @@ class ResearchSkills:
                 continue
             max_quote = int(self.rules["max_quote_chars"])
             if len(quote) > max_quote:
-                shortened = quote[:max_quote]
-                if normalize_text(body).find(shortened) < 0:
+                shortened = _shorten_quote_at_boundary(body, quote, max_quote)
+                if shortened is None:
                     st.error("evidence", "quote_too_long",
-                             f"引文超过 {max_quote} 字符且截断后仍无法定位，已丢弃")
+                             f"引文超过 {max_quote} 字符，且限制内没有可锚定的完整句/分句边界，已丢弃")
+                    st.gap("过长引文无法安全截短，相关页面未形成可用证据")
                     continue
                 quote = shortened
             span = anchor_quote(body, quote)
@@ -1225,6 +1375,18 @@ class ResearchSkills:
         for record in out:
             record["limitations"] = list(dict.fromkeys(record["limitations"]))
         st.data["evidence"] = out
+        # Rebuild a compact, run-local ledger after deduplication. Existing
+        # evidence IDs remain stable; only newly accepted evidence gets a new ID.
+        for record in out:
+            evidence_id = str(record.get("evidence_id") or "")
+            if not evidence_id:
+                continue
+            st.evidence_ledger[evidence_id] = {
+                "url_key": _research_url_key(record.get("url") or ""),
+                "quote_key": normalize_quote(record.get("quote")),
+                "task_ids": list(record.get("_task_ids") or []),
+                "sq_ids": list(record.get("sq_ids") or []),
+            }
 
     # -- 阶段 4：综述（digest/SKILL.md） -------------------------------------
 
@@ -1420,8 +1582,99 @@ class ResearchSkills:
         return any((bool(task.get("required")) or bool(task.get("sq_ids")) or
                     bool(task.get("sq_id"))) and
                    str(task.get("status") or "pending").lower()
-                   not in {"covered", "complete", "done", "satisfied"}
+                   not in {"covered", "complete", "done", "satisfied", "pcp_unresolved"}
                    for task in st.query_tasks)
+
+    def _schedule_pcp_probes(self, st: _RunState) -> int:
+        """Add one private, atomic two-query probe pair for anchored conflicts.
+
+        Probe direction is routing metadata only.  It never implies a relation,
+        verdict, or conclusion; missing search results remain execution states.
+        """
+        if not self.rules.get("pcp_enabled", False):
+            return 0
+        self._refresh_query_task_status(st)
+        evidence = {str(item.get("evidence_id")): item
+                    for item in st.data.get("evidence") or []
+                    if isinstance(item, Mapping) and item.get("evidence_id")}
+        eligible = []
+        for conflict in st.data.get("conflicts") or []:
+            if not isinstance(conflict, Mapping):
+                continue
+            evidence_ids = list(dict.fromkeys(str(value) for value in
+                                  (conflict.get("evidence_ids") or []) if str(value)))
+            if len(evidence_ids) < 2:
+                continue
+            left, right = evidence_ids[:2]
+            if left == right or left not in evidence or right not in evidence:
+                continue
+            anchors = [evidence[left], evidence[right]]
+            if all(str(item.get("quote") or "")
+                   and isinstance(item.get("quote_span"), Mapping)
+                   and isinstance(item["quote_span"].get("start"), int)
+                   and isinstance(item["quote_span"].get("end"), int)
+                   and item["quote_span"]["end"] > item["quote_span"]["start"]
+                   and item["quote_span"]["end"] - item["quote_span"]["start"]
+                   == len(normalize_text(item.get("quote")))
+                   for item in anchors):
+                eligible.append((left, right, anchors))
+        if not eligible:
+            return 0
+        # Minimal safe PCP pilot: schedule at most one pair per synthesis round.
+        eligible = eligible[:1]
+        if (st.is_cancelled() or st.budget.deadline_hit()
+                or st.budget.remaining("max_searches") < 2
+                or st.budget.remaining("max_pages") < 2
+                or st.budget.remaining("max_llm_calls") < 2):
+            st.gap("PCP 对照探针未启动：取消/死线或成对搜索、读页、模型预算不足")
+            return 0
+        pending_required = [task for task in st.query_tasks
+                            if not task.get("_pcp_group")
+                            and (bool(task.get("required")) or bool(task.get("sq_ids"))
+                                 or bool(task.get("sq_id")))
+                            and str(task.get("status") or "pending").lower()
+                            not in {"covered", "complete", "done", "satisfied"}]
+        if pending_required:
+            st.gap("PCP 对照探针延后：普通必需子问题/facet 尚未覆盖")
+            return 0
+        made = 0
+        for left, right, anchors in eligible:
+            snippets = [str(item["quote"])[:80] for item in anchors]
+            group_key = "|".join(sorted((left, right)))
+            if group_key in st.pcp_groups:
+                continue
+            pair = []
+            for pair_index, pair_role, direction, prefix, item, snippet in (
+                (0, "support", "support", "原始出处 核验", anchors[0], snippets[0]),
+                (1, "challenge", "challenge", "独立资料 对照", anchors[1], snippets[1]),
+            ):
+                task_id = f"PCP-{hashlib.sha256(group_key.encode('utf-8')).hexdigest()[:12]}-{pair_role[0].upper()}"
+                sq_ids = list(dict.fromkeys(str(value) for value in
+                              (item.get("sq_ids") or ([item.get("sq_id")] if item.get("sq_id") else []))
+                              if str(value)))
+                pair.append({
+                    "_task_id": task_id, "_coverage_mode": "task",
+                    "_pcp_group": group_key, "_pcp_pair_role": pair_role,
+                    "_pcp_pair_index": pair_index,
+                    "sq_id": sq_ids[0] if sq_ids else "", "sq_ids": sq_ids,
+                    "facet": "conflict_probe", "direction": direction,
+                    "query": f"{prefix} {snippet}",
+                    "time_window": st.data.get("scope", {}).get("time_window", ""),
+                    "region": st.data.get("scope", {}).get("region", ""),
+                    "priority": "high", "required": True, "status": "pending",
+                    "_refinement_count": 0,
+                })
+            # Queries are fixed-template derivations from two distinct anchored
+            # quotes.  Empty/identical content cannot produce a pair.
+            if pair[0]["query"] == pair[1]["query"] or not all(
+                    task["query"].strip() for task in pair):
+                continue
+            st.query_tasks.extend(pair)
+            st.pcp_groups.add(group_key)
+            made += 1
+        if made:
+            st.gap(f"发现 {made} 组已锚定证据分歧，安排成对 PCP 探针；检索方向不代表真假结论")
+        return made
 
     @staticmethod
     def _refresh_query_task_status(st: _RunState) -> None:
@@ -1437,14 +1690,43 @@ class ResearchSkills:
         for task in st.query_tasks:
             ids = task.get("sq_ids") or ([task.get("sq_id")] if task.get("sq_id") else [])
             ids = {str(value) for value in ids if str(value)}
+            prior_status = str(task.get("status") or "").lower()
             if task.get("_coverage_mode") == "task":
                 is_covered = str(task.get("_task_id") or "") in covered_tasks
+                # PCP completion is an atomic internal state. Keep an explicitly
+                # recorded covered side while the pair is being reconciled; its
+                # evidence may already have been merged/deduplicated without the
+                # probe task owner surviving as a separate public record.
+                if task.get("_pcp_group") and prior_status in {
+                        "covered", "complete", "done", "satisfied"}:
+                    is_covered = True
             else:
                 is_covered = bool(ids and ids & covered_sq)
             if is_covered:
                 task["status"] = "covered"
-            elif str(task.get("status") or "").lower() in {"covered", "complete", "done", "satisfied"}:
+            elif prior_status in {"covered", "complete", "done", "satisfied"}:
                 task["status"] = "pending"
+
+        # A PCP pair is a single unit of work. Once either side has completed,
+        # defer the other side instead of treating it as an ordinary required
+        # task (which would trigger a one-sided retry or a false budget status).
+        pcp_groups: Dict[str, List[Dict[str, Any]]] = {}
+        for task in st.query_tasks:
+            group_id = str(task.get("_pcp_group") or "")
+            if group_id:
+                pcp_groups.setdefault(group_id, []).append(task)
+        for group_id, group_tasks in pcp_groups.items():
+            complete_statuses = {"covered", "complete", "done", "satisfied"}
+            if len(group_tasks) == 2 and any(
+                    str(task.get("status") or "pending").lower() in complete_statuses
+                    for task in group_tasks) and not all(
+                        str(task.get("status") or "pending").lower() in complete_statuses
+                        for task in group_tasks):
+                for task in group_tasks:
+                    if str(task.get("status") or "pending").lower() not in complete_statuses:
+                        task["status"] = "pcp_unresolved"
+                st.pcp_groups.add(group_id)
+                st.gap("PCP探针组仅部分完成，未单侧重跑；仍存在未解决冲突")
 
     # -- 阶段 5：收尾 -------------------------------------------------------
 
@@ -1631,7 +1913,7 @@ class ResearchSkills:
                   stage: str, ctx: _RunContext) -> Tuple[Optional[Dict[str, Any]],
                                                          Optional[Dict[str, str]]]:
         """一次读页（带运行内缓存：同一地址不重复抓、不重复扣预算）。"""
-        key = url_key(url)
+        key = _research_url_key(url)
         if key in ctx.pages:
             return ctx.pages[key]
         fetch = self._fetch_callable()

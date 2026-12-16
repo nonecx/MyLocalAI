@@ -20,5 +20,6 @@
   "max_dynamic_domains": 4,
   "dynamic_min_signals": 2,
   "query_fusion": "baseline",
-  "rrf_k": 60
+  "rrf_k": 60,
+  "pcp_enabled": false
 }
