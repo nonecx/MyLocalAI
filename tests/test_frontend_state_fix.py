@@ -205,9 +205,13 @@ class PlatformRequestOrderingTest(_FrontendFiles):
         body = _function_body(self.platform, "renderFeed")
         self.assertTrue(body, "platform.js 缺少 renderFeed")
         guard = body.index("if (entries === FEED_STALE) return;")
-        cache_write = body.index("lastFeed = Array.isArray(entries)")
+        cache_write = body.index("lastFeed = Array.isArray(feedData.entries)")
         self.assertLess(guard, cache_write,
                         "FEED_STALE 判断必须在写 lastFeed 缓存之前，否则旧响应仍会污染缓存")
+        self.assertIn("const feedData = Array.isArray(entries)", body,
+                      "renderFeed 必须兼容旧扁平数组与新分组响应对象")
+        self.assertIn("Array.isArray(feedData.topics)", body,
+                      "renderFeed 必须消费按话题分组的 topics")
         # 旧写法（筛选点击直接 set 全局 + 不校验代号 renderFeed）不能再出现
         self.assertNotIn("feedRiskFilter = btn.dataset.risk", self.platform,
                          "筛选点击仍直接写全局筛选变量（没有走 applyFeedFilter 的代号校验）")
