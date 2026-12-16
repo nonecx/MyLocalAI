@@ -859,16 +859,19 @@ CRUD + run-now 防重入 + lifespan 调度线程、前端监测面板）；
     覆盖状态按取得的引文分别统计；内部查询计划按子问题/facet 记录方向、时间地域与优先级，并优先补搜尚未覆盖的子问题/必要任务；时间/地域限定只有锚定在用户原文中才会用于查询。跨查询 RRF 仅为可选实验（`skills/research/rules.json` 中 `query_fusion=rrf`，默认 `baseline`），只融合现有查询结果排序，不增加请求，也不代表跨 provider 融合或事实支持度。引文必须逐字定位已读正文；
      关键发现必须引用已存在 evidence_id 且来源不得是未核验；只引未核验证据的一律降级
      为"线索"单独成区；模型自由文本过真假判定词/URL 过滤（页面注入改不了简报）。
-     当前 `feature/research-advanced-strategies` 分支另有未提交的研究流水线加固：去重键
+      `feature/research-advanced-strategies` 分支已提交研究流水线加固（commit
+      `a2bb7b44c121c3853290c8bff9bb220cad0fd64f`，尚未合并）：去重键
      忽略 fragment 与明确白名单追踪参数（保留业务 query 参数），过长引文只在原文中能定位的
      完整句/分句边界安全截短，否则丢弃并记缺口；运行内私有 evidence ledger 记录证据 ID、
-     URL/引文 key 与任务归属，不进入公开 `data`。这些是分支中的实现，不代表已合并交付。
+      URL/引文 key 与任务归属，不进入公开 `data`。这些是指定分支中的实现，尚未合并到主线。
      PCP 成对探针的 partial-pair 状态逻辑已修复；两项针对性回归及研究流水线 68/68
      已由独立 agent 与 lead 在当前工作树实测通过。它仍是 `pcp_enabled` 默认 `false` 的实验，
-     并非默认可用能力；全仓 `compileall` 已完成，全量 unittest 仍在运行，结果待核验。
+      并非默认可用能力；全仓 `compileall` 已成功，全量 unittest 已结束但失败：Ran 3147，
+      FAILED（66 failures、48 errors、skipped 3）。
      `retrieval.search_all` 另提供可选 observer：实际 provider×query-variant 调用与缓存命中
      可发出隐私最小化事件（提供方标识、变体序号/哈希、状态、计数与耗时；不含原始查询、URL、结果摘要或异常详情）；
-     未授权时不通知，observer 关闭时不做计时。Bandit/策略学习和 Hedged Search 均未实现。
+      未授权时不通知，observer 关闭时不做计时。Bandit/策略学习和 Hedged Search 均未实现。
+      该分支 push 因网络 `Connection reset` 失败；未合并，改动留在用户指定分支。
    - **`verify_authority`**（text；"找权威资料证明或反驳/权威核验"）：五阶段，
     逐主张给 **balance**（supported/refuted/contested/insufficient/not_checkable）
     与 **lean**（倾向），conclusion 由代码按模板逐字生成。**"1+3"口径**：权威证据充分时
