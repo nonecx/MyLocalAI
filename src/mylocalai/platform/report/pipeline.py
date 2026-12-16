@@ -52,7 +52,8 @@ DEFAULT_REPORT_RULES: Dict[str, Any] = {
 _RISK_LEVELS = ("notice", "suspect", "high", "urgent")
 
 #: LLM 输出的关键键（缺全部 → unavailable；缺个别由代码兜底）
-_LLM_KEYS = ("title", "summary", "topic_notes", "analysis", "risks", "followups")
+_LLM_KEYS = ("title", "summary", "topic_notes", "analysis", "risks", "followups",
+             "topic_reports")
 
 #: 真假判定词（安全闸；与 assistant/skills/research/pipeline.py 的 _VERDICT_WORDS 同口径）
 _TRUTH_VERDICT_WORDS = ("是真的", "是假的", "属实", "谣言为真", "基本属实", "不实")
@@ -83,8 +84,12 @@ _SKILL_FALLBACK = ("你是监测平台的巡检报告技能：只依据传入的
 #: 机器契约（pipeline 拼在 SKILL.md 之后进 system；JSON 键名锁定）
 _MACHINE_CONTRACT = (
     '只输出 JSON：{"title":..,"summary":..,"topic_notes":[{"query","note"}],'
-    '"analysis":[{"point","entry_ids"}],"risks":..,"followups":[..]}；'
-    "entry_ids/query 只能来自传入清单；不得出现真假判定词与 URL；followups ≤5。"
+    '"analysis":[{"point","entry_ids"}],"risks":..,"followups":[..],'
+    '"topic_reports":[{"query","conclusion","key_findings","opinions",'
+    '"trends","comparisons","causes","impacts","problems","opportunities",'
+    '"entry_ids"}]}；'
+    "按输入话题分别写 topic_reports，不得跨话题合并；事实由代码从条目生成，模型只写观点/分析；"
+    "entry_ids/query 只能来自对应话题传入清单；不得出现真假判定词与 URL；followups ≤5。"
 )
 
 
@@ -664,6 +669,16 @@ class PatrolReport:
             "analysis": fields.get("analysis", []),
             "risks": fields.get("risks", "") or "",
             "followups": fields.get("followups", []),
+            # Additive field: legacy top-level payload keys remain unchanged. New
+            # consumers can render the six-part, topic-aligned report without
+            # attempting to infer associations from the old flat narrative.
+            "sections": self._sections(
+                scan_id=scan_id_v, as_of=as_of, scan_status=scan_status_v,
+                title=fields.get("title") or f"第 {scan_id_v} 轮巡检报告",
+                entries=entries_s, queries=queries_s, counts=counts,
+                topic_stats=agg["topic_stats"], changes=agg["changes"],
+                topic_reports=fields.get("topic_reports", []), gaps=gaps,
+                followups=fields.get("followups", [])),
             "gaps": gaps,
             "errors": errors,
         }
@@ -690,6 +705,13 @@ class PatrolReport:
             "analysis": [],
             "risks": "",
             "followups": [],
+            "sections": self._sections(
+                scan_id=scan_id_v, as_of=self._now(),
+                scan_status=str(scan_status or "").strip(),
+                title=f"第 {scan_id_v} 轮巡检报告", entries=[], queries=[],
+                counts=counts, topic_stats=[], changes={}, topic_reports=[], gaps=[
+                    f"报告生成遇到未预期异常（{type(exc).__name__}），仅输出代码汇总空壳"],
+                followups=[]),
             "gaps": [f"报告生成遇到未预期异常（{type(exc).__name__}），仅输出代码汇总空壳"],
             "errors": [{"stage": "report", "category": "unexpected_exception",
                         "detail": f"{type(exc).__name__}: {exc}"}],
@@ -712,6 +734,163 @@ class PatrolReport:
             "changes": _changes(counters, prev_scan),
             "gaps": _aggregate_gaps(counts),
             "growth_by_qid": growth_by_qid,
+        }
+
+    def _sections(self, *, scan_id: int, as_of: str, scan_status: str,
+                  title: str, entries: List[Dict[str, Any]],
+                  queries: List[Dict[str, Any]], counts: Dict[str, Any],
+                  topic_stats: List[Dict[str, Any]], changes: Dict[str, Any],
+                  topic_reports: List[Dict[str, Any]], gaps: List[str],
+                  followups: List[str]) -> Dict[str, Any]:
+        """Build the additive six-section report, keeping records topic-scoped.
+
+        Scope/method fields are deterministic and explicitly use 未提供 when the
+        runner did not supply evidence. Source facts are copied from feed rows and
+        clearly marked as source-reported, not independently verified.
+        """
+        query_names = [str(q.get("query") or "").strip() for q in queries
+                       if str(q.get("query") or "").strip()]
+        query_by_id = {_qkey(q.get("id")): str(q.get("query") or "").strip()
+                       for q in queries}
+        rows_by_topic: Dict[str, List[Dict[str, Any]]] = {}
+        for entry in entries:
+            query = query_by_id.get(_qkey(entry.get("query_id")), "")
+            if query:
+                rows_by_topic.setdefault(query, []).append(entry)
+
+        narratives = {str(row.get("query") or ""): row for row in topic_reports
+                      if str(row.get("query") or "") in query_names}
+        stats_by_query = {str(row.get("query") or ""): row for row in topic_stats
+                          if str(row.get("query") or "") in query_names}
+        topic_rows: List[Dict[str, Any]] = []
+        conclusions: List[Dict[str, Any]] = []
+        findings: List[Dict[str, Any]] = []
+        insights: List[Dict[str, Any]] = []
+        for query in query_names:
+            narrative = narratives.get(query, {})
+            topic_entries = rows_by_topic.get(query, [])
+            stat = stats_by_query.get(query, {})
+            query_row = next((q for q in queries
+                              if str(q.get("query") or "").strip() == query), {})
+            e_value = _as_float(query_row.get("e"))
+            growth = _as_float(query_row.get("growth"))
+            if growth is None:
+                for entry in topic_entries:
+                    e = _as_float(entry.get("e_score"))
+                    e_prev = _as_float(entry.get("e_prev"))
+                    if e is not None and e_prev not in (None, 0):
+                        growth = _growth_percent(e, e_prev)
+                        break
+            topic_risk = {level: 0 for level in _RISK_LEVELS}
+            for entry in topic_entries:
+                topic_risk[_risk_level_or_notice(entry.get("risk_level"))] += 1
+            metric_candidates = _as_int(query_row.get("candidates"), len(topic_entries))
+            metric_verified = sum(1 for entry in topic_entries
+                                  if str(entry.get("status") or "") == "verified")
+            facts = []
+            for entry in topic_entries:
+                facts.append({
+                    "entry_id": _as_int(entry.get("id"), None),
+                    "title": str(entry.get("title") or "未提供"),
+                    "source_domain": str(entry.get("domain") or "未提供"),
+                    "discovered_at": str(entry.get("discovered_at") or "未提供"),
+                    "snippet": _entry_snippet(entry) or "未提供",
+                    "deep_check_label": str(entry.get("verdict_label") or "未深查/未提供"),
+                    "risk_level": _risk_level_or_notice(entry.get("risk_level")),
+                    "source_note": "来源条目记录，非独立事实核验",
+                })
+            topic_rows.append({
+                "query": query,
+                "metrics": {
+                    "e": e_value if e_value is not None else "未提供",
+                    "growth_percent": growth if growth is not None else "未提供",
+                    "candidates": metric_candidates,
+                    "verified": metric_verified,
+                    "max_risk_level": (stat.get("max_risk_level")
+                                       or _max_risk_level(topic_entries)),
+                    "risk_distribution": topic_risk,
+                },
+                "facts": facts,
+                "opinions": narrative.get("opinions", []),
+            })
+            conclusion = narrative.get("conclusion")
+            if conclusion:
+                conclusions.append({"query": query, "text": conclusion,
+                                    "entry_ids": narrative.get("entry_ids", [])})
+            for text in narrative.get("key_findings", []):
+                findings.append({"query": query, "text": text,
+                                 "entry_ids": narrative.get("entry_ids", [])})
+            insights.append({"query": query, **{
+                key: narrative.get(key, []) for key in
+                ("trends", "comparisons", "causes", "impacts", "problems",
+                 "opportunities")}})
+
+        sources = sorted({str(e.get("domain") or "").strip() for e in entries
+                          if str(e.get("domain") or "").strip()})
+        timestamps = [str(e.get("discovered_at") or "").strip() for e in entries]
+        parsed_times: List[Tuple[datetime, str]] = []
+        time_issue = ""
+        if timestamps and all(timestamps):
+            try:
+                for stamp in timestamps:
+                    normalized = stamp[:-1] + "+00:00" if stamp.endswith("Z") else stamp
+                    parsed_times.append((datetime.fromisoformat(normalized), stamp))
+                awareness = {value.utcoffset() is not None for value, _ in parsed_times}
+                if len(awareness) != 1:
+                    raise ValueError("mixed timezone awareness")
+            except (TypeError, ValueError, OverflowError):
+                parsed_times = []
+                time_issue = "条目时间格式无效或时区口径不一致，时间范围未提供。"
+        elif entries:
+            time_issue = "部分条目时间缺失，完整时间范围未提供。"
+        if parsed_times:
+            start = min(parsed_times, key=lambda pair: pair[0])[1]
+            end = max(parsed_times, key=lambda pair: pair[0])[1]
+            time_range = {"start": start, "end": end}
+        else:
+            time_range = {"start": "未提供", "end": "未提供"}
+        risk = counts.get("risk") if isinstance(counts.get("risk"), dict) else {}
+        limitations = [
+            "样本范围仅为本轮巡检发现并纳入统计的候选，不代表总体信息分布。",
+            "风险分级描述传播风险，不判定内容真伪。",
+        ]
+        if not sources:
+            limitations.append("来源域名未提供，无法据此比较来源覆盖。")
+        if not timestamps:
+            limitations.append("条目时间未提供，无法给出有效时间范围或时间趋势。")
+        elif time_issue:
+            limitations.append(time_issue)
+        return {
+            "basic_info": {"title": title, "scan_id": scan_id, "as_of": as_of,
+                           "scan_status": scan_status, "topics": query_names},
+            "executive_summary": {"core_conclusions": conclusions,
+                                  "key_findings": findings,
+                                  "fallback_summary": _fallback_summary(counts)},
+            "scope_methodology": {
+                "sources": sources or ["未提供"], "time_range": time_range,
+                "business_scope": query_names or ["未提供"],
+                "sample_scope": {"candidate_rows": len(entries),
+                                 "verified": counts.get("verified", 0),
+                                 "deduped": counts.get("deduped", 0),
+                                 "degraded": counts.get("degraded", 0)},
+                "indicator_definitions": {
+                    "E": "话题热度代理估计值；不是事实可信度或概率。",
+                    "risk_level": "由代码按热度、变化、来源广度及可用深查信息分级。",
+                    "verified": "本轮完成深查的数量。",
+                },
+                "statistics_scope": "本轮巡检记录；跨轮去重项不计作本轮新候选。",
+            },
+            "core_information": {"topics": topic_rows,
+                                 "changes": dict(changes),
+                                 "fact_opinion_note": "facts 为来源条目所述/记录，非独立核验；opinions 为分析性观点。"},
+            "insights": {"topics": insights},
+            "risks_limitations": {
+                "risk_distribution": risk,
+                "data_gaps": list(gaps), "sample_bias": limitations[0],
+                "scope_limitations": limitations,
+                "uncertainty": "来源与样本覆盖受本轮监控词、可用来源、授权及降级状态影响。",
+                "followups": list(followups),
+            },
         }
 
     # ---- (2) 叙述：LLM 一次调用 ----
@@ -829,12 +1008,28 @@ class PatrolReport:
                      f"｜降级 {counts['degraded']}｜风险分布：关注 {risk['notice']}、"
                      f"疑似 {risk['suspect']}、高危 {risk['high']}、紧急 {risk['urgent']}")
         lines.append("")
-        lines.append("条目清单（[E数字] 即条目 id，可被 analysis 引用）：")
-        for idx, entry in enumerate(entries[:max_entries], 1):
-            lines.append(_entry_line(_entry_tag(entry, idx), entry,
-                                     _entry_growth(entry, growth_by_qid), max_chars))
-        if len(entries) > max_entries:
-            lines.append(f"（仅展示前 {max_entries} 条，共 {len(entries)} 条）")
+        lines.append("分话题条目清单（只允许在所属话题内归纳；不同话题不得合并）：")
+        by_qid: Dict[str, List[Dict[str, Any]]] = {}
+        for entry in entries:
+            by_qid.setdefault(_qkey(entry.get("query_id")), []).append(entry)
+        shown = 0
+        for query in queries:
+            qid = _qkey(query.get("id"))
+            group = by_qid.get(qid, [])
+            if not group:
+                continue
+            query_name = str(query.get("query") or "").strip() or "（未命名监控词）"
+            lines.append(f"【话题：{query_name}】")
+            for idx, entry in enumerate(group, 1):
+                if shown >= max_entries:
+                    break
+                lines.append(_entry_line(_entry_tag(entry, idx), entry,
+                                         _entry_growth(entry, growth_by_qid), max_chars))
+                shown += 1
+            if shown >= max_entries:
+                break
+        if len(entries) > shown:
+            lines.append(f"（仅展示前 {shown} 条，共 {len(entries)} 条；未展示条目不得推断）")
         return "\n".join(lines)
 
     # ---- (3) 代码校验：安全闸 + 截断 + 白名单 ----
@@ -855,7 +1050,70 @@ class PatrolReport:
                                                    query_texts, errors),
             "analysis": self._clean_analysis(obj.get("analysis"), whitelist, errors),
             "followups": self._clean_followups(obj.get("followups"), errors),
+            "topic_reports": self._clean_topic_reports(
+                obj.get("topic_reports"), queries, entries, errors),
         }
+
+    @staticmethod
+    def _clean_topic_reports(raw: Any, queries: List[Dict[str, Any]],
+                             entries: List[Dict[str, Any]],
+                             errors: List[Dict[str, str]]) -> List[Dict[str, Any]]:
+        """Validate per-topic narrative and enforce query-local entry references."""
+        rows = _as_rows(raw, "topic_reports", errors)
+        query_ids = {str(q.get("query") or "").strip(): _qkey(q.get("id"))
+                     for q in queries if str(q.get("query") or "").strip()}
+        ids_by_query: Dict[str, set] = {}
+        for entry in entries:
+            entry_id = _as_int(entry.get("id"), None)
+            if entry_id is None:
+                continue
+            query = next((name for name, qid in query_ids.items()
+                          if qid == _qkey(entry.get("query_id"))), None)
+            if query:
+                ids_by_query.setdefault(query, set()).add(entry_id)
+        text_fields = ("key_findings", "opinions", "trends", "comparisons",
+                       "causes", "impacts", "problems", "opportunities")
+        out = []
+        seen = set()
+        for row in rows:
+            query = str(row.get("query") or "").strip()
+            if query not in query_ids:
+                errors.append({"stage": "report", "category": "unknown_query",
+                               "detail": "topic_report 的 query 不在本轮清单内，整组丢弃"})
+                continue
+            if query in seen:
+                errors.append({"stage": "report", "category": "duplicate_topic",
+                               "detail": "topic_report 有重复话题，后续重复组已丢弃"})
+                continue
+            seen.add(query)
+            local_ids = ids_by_query.get(query, set())
+            cleaned: Dict[str, Any] = {"query": query}
+            conclusion = _guard_text(row.get("conclusion"), "point", errors)
+            cleaned["conclusion"] = conclusion or ""
+            for field in text_fields:
+                values = row.get(field)
+                if values is None:
+                    cleaned[field] = []
+                    continue
+                if not isinstance(values, list):
+                    errors.append({"stage": "report", "category": "bad_llm_field",
+                                   "detail": f"topic_reports.{field} 不是数组，已按空处理"})
+                    cleaned[field] = []
+                    continue
+                items = []
+                for value in values[:_HIGHLIGHTS]:
+                    if isinstance(value, dict):
+                        text = _guard_text(value.get("text"), "point", errors)
+                        ids = _filter_entry_ids(value.get("entry_ids"), local_ids, errors)
+                    else:
+                        text = _guard_text(value, "point", errors)
+                        ids = []
+                    if text:
+                        items.append({"text": text, "entry_ids": ids})
+                cleaned[field] = items
+            cleaned["entry_ids"] = _filter_entry_ids(row.get("entry_ids"), local_ids, errors)
+            out.append(cleaned)
+        return out
 
     @staticmethod
     def _clean_topic_notes(raw: Any, query_texts: set,

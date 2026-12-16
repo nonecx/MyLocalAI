@@ -203,6 +203,11 @@ class TestTwoStageFlow(_RunnerTestBase):
         self.assertEqual(summary["counters"]["verified"], 1)
         self.assertEqual(len(agent.calls), 1)            # 只深查热话题那条
         entries = {e["title"]: e for e in summary["entries"]}
+        # 多话题扫描时，候选必须保留发现它的监控词归属；不能只靠全局信息流
+        # 顺序猜话题。检查内存返回与持久化记录上的 query_id 一致。
+        query_ids = {q["query"]: q["id"] for q in summary["queries"]}
+        self.assertEqual(entries[hot.title]["query_id"], query_ids["热门话题"])
+        self.assertEqual(entries[cold.title]["query_id"], query_ids["冷门话题"])
         self.assertEqual(entries[hot.title]["status"], "verified")
         self.assertEqual(entries[hot.title]["verdict_label"], "疑似谣言")
         self.assertEqual(entries[hot.title]["deep_status"], "completed")
@@ -213,6 +218,9 @@ class TestTwoStageFlow(_RunnerTestBase):
         # 落库：条目、verdict、风险分级都在
         rows = runner.store.list_feed_entries(limit=10)
         self.assertEqual(len(rows), 2)
+        rows_by_title = {row["title"]: row for row in rows}
+        self.assertEqual(rows_by_title[hot.title]["query_id"], query_ids["热门话题"])
+        self.assertEqual(rows_by_title[cold.title]["query_id"], query_ids["冷门话题"])
         verified = [r for r in rows if r["status"] == "verified"]
         self.assertEqual(len(verified), 1)
         self.assertEqual(verified[0]["risk_score"], 62.0)

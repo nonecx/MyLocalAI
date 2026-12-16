@@ -79,6 +79,7 @@ def _print_report(report: Dict[str, Any]) -> None:
     if not isinstance(report, dict):
         return
     llm_status = str(report.get("llm_status") or "")
+    sections = report.get("sections")
     if llm_status != "ok":
         reason = _LLM_STATUS_TEXT.get(llm_status, llm_status or "状态未知")
         print(f"巡检报告：本轮未生成叙述性报告（{reason}），以下为代码汇总")
@@ -86,8 +87,11 @@ def _print_report(report: Dict[str, Any]) -> None:
         print("巡检报告：")
     print(f"  {str(report.get('title') or '').strip() or '（无标题）'}")
     summary_text = str(report.get("summary") or "").strip()
-    if summary_text:
+    if summary_text and not isinstance(sections, dict):
         print(f"  {summary_text}")
+    if isinstance(sections, dict):
+        _print_report_sections(sections, llm_status)
+        return
     if llm_status != "ok":
         return                      # 叙事四区在非 ok 时本就是空列表，不摆空标题
     for note in report.get("topic_notes") or []:
@@ -114,6 +118,81 @@ def _print_report(report: Dict[str, Any]) -> None:
         print("  后续跟进：")
         for text in followups:
             print(f"   - {text}")
+
+
+def _print_report_sections(sections: Dict[str, Any], llm_status: str) -> None:
+    """Print the additive six-part report without flattening topic associations."""
+    basic = sections.get("basic_info") or {}
+    executive = sections.get("executive_summary") or {}
+    scope = sections.get("scope_methodology") or {}
+    core = sections.get("core_information") or {}
+    insights = sections.get("insights") or {}
+    limits = sections.get("risks_limitations") or {}
+    print("  1. 标题与基本信息")
+    print(f"    轮次：{basic.get('scan_id', '未提供')} · 时间：{basic.get('as_of') or '未提供'}"
+          f" · 状态：{basic.get('scan_status') or '未提供'}")
+    print(f"    话题：{'、'.join(basic.get('topics') or []) or '未提供'}")
+
+    print("  2. 执行摘要：核心结论与关键发现")
+    if llm_status == "ok":
+        for label, key in (("核心结论", "core_conclusions"), ("关键发现", "key_findings")):
+            rows = executive.get(key) or []
+            for row in rows:
+                ids = ", ".join(str(i) for i in row.get("entry_ids", []))
+                suffix = f"（条目 {ids}）" if ids else ""
+                print(f"    [{row.get('query') or '未命名话题'}] {label}：{row.get('text', '')}{suffix}")
+    elif executive.get("fallback_summary"):
+        print(f"    {executive['fallback_summary']}")
+
+    print("  3. 数据来源与范围口径")
+    print(f"    来源域名：{'、'.join(scope.get('sources') or []) or '未提供'}")
+    time_range = scope.get("time_range") or {}
+    print(f"    时间范围：{time_range.get('start') or '未提供'} 至 {time_range.get('end') or '未提供'}")
+    print(f"    业务范围：{'、'.join(scope.get('business_scope') or []) or '未提供'}")
+    sample = scope.get("sample_scope") or {}
+    print(f"    样本：候选 {sample.get('candidate_rows', '未统计')} · 深查 {sample.get('verified', '未统计')}"
+          f" · 去重 {sample.get('deduped', '未统计')} · 降级 {sample.get('degraded', '未统计')}")
+    for key, value in (scope.get("indicator_definitions") or {}).items():
+        print(f"    指标 {key}：{value}")
+    print(f"    统计口径：{scope.get('statistics_scope') or '未提供'}")
+
+    print("  4. 核心信息总结：来源记录与观点分开")
+    for topic in core.get("topics") or []:
+        query = topic.get("query") or "未命名话题"
+        print(f"    【{query}】来源记录（非独立核验）：")
+        for fact in topic.get("facts") or []:
+            entry = f"E{fact['entry_id']}" if fact.get("entry_id") is not None else "未落库条目"
+            print(f"      {entry} · {fact.get('title') or '未提供'} · 来源 {fact.get('source_domain') or '未提供'}"
+                  f" · 时间 {fact.get('discovered_at') or '未提供'} · 深查 {fact.get('deep_check_label') or '未提供'}")
+        if llm_status == "ok":
+            for opinion in topic.get("opinions") or []:
+                ids = ", ".join(str(i) for i in opinion.get("entry_ids", []))
+                print(f"      观点：{opinion.get('text', '')}" + (f"（条目 {ids}）" if ids else ""))
+    if llm_status != "ok":
+        print(f"    本轮未生成叙述性观点（{_LLM_STATUS_TEXT.get(llm_status, llm_status or '状态未知')}）。")
+
+    print("  5. 分析洞察")
+    if llm_status == "ok":
+        for topic in insights.get("topics") or []:
+            print(f"    【{topic.get('query') or '未命名话题'}】")
+            for label, key in (("趋势", "trends"), ("对比", "comparisons"), ("原因", "causes"),
+                               ("影响", "impacts"), ("问题", "problems"), ("机会", "opportunities")):
+                for item in topic.get(key) or []:
+                    text = item.get("text", "") if isinstance(item, dict) else item
+                    ids = item.get("entry_ids", []) if isinstance(item, dict) else []
+                    suffix = f"（条目 {', '.join(str(i) for i in ids)}）" if ids else ""
+                    print(f"      {label}：{text}{suffix}")
+    else:
+        print("    叙述性洞察未生成；未提供的分析不作推断。")
+
+    print("  6. 风险与局限")
+    print(f"    风险分布：{limits.get('risk_distribution') or '未统计'}")
+    for label, key in (("数据缺口", "data_gaps"), ("口径限制", "scope_limitations"),
+                       ("后续跟踪", "followups")):
+        for item in limits.get(key) or []:
+            print(f"    {label}：{item}")
+    print(f"    样本偏差：{limits.get('sample_bias') or '未提供'}")
+    print(f"    不确定性：{limits.get('uncertainty') or '未提供'}")
 
 
 def _print_summary(summary: Dict[str, Any], as_json: bool) -> None:

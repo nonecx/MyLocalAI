@@ -174,11 +174,51 @@ def _feed_entry_with_deep_fields(entry: Dict[str, Any]) -> Dict[str, Any]:
     return item
 
 
+def _feed_topics(entries: List[Dict[str, Any]],
+                 query_labels: Dict[int, str]) -> List[Dict[str, Any]]:
+    """按 feed_entries.query_id 聚合信息流，保留条目原始倒序。
+
+    查询词映射由 watch_queries 提供；若历史/异常条目缺少映射，保留其 query_id
+    并给出明确占位，绝不把条目并入其他话题。
+    """
+    groups: Dict[Any, Dict[str, Any]] = {}
+    for entry in entries:
+        query_id = entry.get("query_id")
+        key = int(query_id) if query_id is not None else None
+        if key not in groups:
+            query = query_labels.get(key, "") if key is not None else ""
+            if not query:
+                query = (f"未知话题（监控词 #{key}）" if key is not None else "未归类")
+            groups[key] = {"query_id": key, "query": query, "entries": []}
+        groups[key]["entries"].append(entry)
+    return list(groups.values())
+
+
 @router.get("/feed")
 def platform_feed(risk: str = "", limit: int = 50) -> Dict[str, Any]:
-    """信息流（created_at 倒序）。risk 可传单档或逗号分隔多档过滤。"""
-    entries = get_store().list_feed_entries(risk=risk or None, limit=limit)
-    return {"entries": [_feed_entry_with_deep_fields(entry) for entry in entries],
+    """信息流（created_at 倒序），同时提供扁平兼容形状与按话题分组视图。
+
+    risk 可传单档或逗号分隔多档过滤。扁平 ``entries`` 每项保留 query_id 并补
+    ``query_text``；``topics`` 可供 UI 直接按监控词展示候选，避免多话题混排时
+    丢失话题上下文。旧客户端继续读取 entries 不受影响。
+    """
+    store = get_store()
+    entries = [_feed_entry_with_deep_fields(entry)
+               for entry in store.list_feed_entries(risk=risk or None, limit=limit)]
+    query_labels = {}
+    for query in store.list_watch_queries():
+        try:
+            query_labels[int(query["id"])] = str(query.get("query") or "")
+        except (KeyError, TypeError, ValueError):
+            continue
+    for entry in entries:
+        query_id = entry.get("query_id")
+        try:
+            entry["query_text"] = query_labels.get(int(query_id), "") if query_id is not None else ""
+        except (TypeError, ValueError):
+            entry["query_text"] = ""
+    return {"entries": entries,
+            "topics": _feed_topics(entries, query_labels),
             "external_authorized": _external_authorized()}
 
 
