@@ -30,9 +30,11 @@ sys.path.insert(0, str(ROOT))
 
 from mylocalai.assistant.skills.research import ResearchSkills, collect_research  # noqa: E402
 from mylocalai.assistant.skills.research.pipeline import (  # noqa: E402
-    DEFAULT_RESEARCH_RULES, _fuse_query_results, _freshness_status,
+    DEFAULT_RESEARCH_RULES, _RunState, _fuse_query_results, _freshness_status,
+    _research_url_key, _shorten_quote_at_boundary,
     load_rules, render_report)
-from mylocalai.assistant.skills.collect_core import SourceInfo  # noqa: E402
+from mylocalai.assistant.skills.collect_core import (  # noqa: E402
+    CollectBudget, SourceInfo)
 
 TOPIC = "2026年杭州余杭区自来水水质争议"
 
@@ -140,6 +142,11 @@ class TestRulesAndConstants(unittest.TestCase):
             self.assertTrue(hasattr(sys.modules["mylocalai.assistant.skills.research"], name)
                             or hasattr(sys.modules["mylocalai.assistant.skills.research.pipeline"], name))
 
+    def test_pcp_is_disabled_by_default_and_requires_bool(self):
+        self.assertFalse(load_rules()["pcp_enabled"])
+        self.assertFalse(load_rules({"pcp_enabled": "true"})["pcp_enabled"])
+        self.assertTrue(load_rules({"pcp_enabled": True})["pcp_enabled"])
+
     def test_query_fusion_rules_default_and_clamp(self):
         self.assertEqual(load_rules()["query_fusion"], "baseline")
         self.assertEqual(load_rules({"query_fusion": "rrf", "rrf_k": 0})["query_fusion"], "rrf")
@@ -176,6 +183,33 @@ class TestQueryFusion(unittest.TestCase):
         out = _fuse_query_results([{"results": [None, {}, self._row("")]},
                                    {"results": "bad"}], "rrf", "bad")
         self.assertEqual(out, [])
+
+
+class TestResearchUrlKeyAndQuoteShortening(unittest.TestCase):
+    def test_tracking_params_and_fragment_are_ignored_business_params_retained(self):
+        left = "https://EXAMPLE.test/item?utm_source=x&id=1&gclid=abc#top"
+        right = "https://example.test/item?id=1&fbclid=def&utm_campaign=y"
+        self.assertEqual(_research_url_key(left), _research_url_key(right))
+        self.assertNotEqual(_research_url_key(left), _research_url_key(
+            "https://example.test/item?id=2"))
+        self.assertNotEqual(_research_url_key("https://example.test/item?tag=a&tag=b"),
+                            _research_url_key("https://example.test/item?tag=b&tag=a"))
+        self.assertNotEqual(_research_url_key("https://example.test/item?q=a+b"),
+                            _research_url_key("https://example.test/item?q=a%20b"))
+        self.assertEqual(_research_url_key("https://example.test/item?z=2&a=1"),
+                         _research_url_key("https://example.test/item?a=1&z=2"))
+        self.assertEqual(_research_url_key("not a url#frag"), "not a url")
+        self.assertEqual(_research_url_key("https://EXAMPLE.test:443/p?ID=A%2fb"),
+                         "https://example.test:443/p?ID=A%2fb")
+
+    def test_shortening_uses_complete_verbatim_boundary_or_rejects(self):
+        body = "第一句完整。第二句完整！"
+        quote = body
+        shortened = _shorten_quote_at_boundary(body, quote, 7)
+        self.assertEqual(shortened, "第一句完整。")
+        self.assertEqual(body.find(shortened), 0)
+        self.assertIsNone(_shorten_quote_at_boundary("abcdefghi", "abcdefghi", 4))
+        self.assertIsNone(_shorten_quote_at_boundary("body", "unanchored。sentence", 8))
 
 
 class TestPrecheckAndScope(unittest.TestCase):
@@ -743,7 +777,211 @@ class TestSearchAndRead(unittest.TestCase):
         self.assertEqual(out["budget"]["used"]["max_pages"], seen["n"])
 
 
+class TestPCP(unittest.TestCase):
+    def test_partially_covered_pcp_pair_is_deferred_not_budget_exhausted(self):
+        group = "E1|E2"
+        rules = dict(DEFAULT_RESEARCH_RULES, max_searches=8, max_pages=8,
+                     max_llm_calls=8, pcp_enabled=True)
+        st = _RunState(CollectBudget(rules), clock=CLOCK)
+        st.query_tasks = [
+            {"_task_id": "PCP-1-S", "_coverage_mode": "task",
+             "_pcp_group": group, "_pcp_pair_index": 0,
+             "query": "原始出处 核验 来源A", "sq_ids": ["SQ1"],
+             "required": True, "status": "covered"},
+            {"_task_id": "PCP-1-C", "_coverage_mode": "task",
+             "_pcp_group": group, "_pcp_pair_index": 1,
+             "query": "独立资料 对照 来源B", "sq_ids": ["SQ1"],
+             "required": True, "status": "pending"},
+        ]
+        st.pcp_groups.add(group)
+        skills = ResearchSkills(rules=rules, search_fn=lambda q, k: _results())
+
+        queries = skills._queries(st, {})
+
+        self.assertEqual(queries, [])  # never retry only the uncovered side
+        self.assertEqual(st.search_plan_truncated, 0)
+        self.assertEqual(st.query_tasks[0]["status"], "covered")
+        self.assertEqual(st.query_tasks[1]["status"], "pcp_unresolved")
+        self.assertTrue(any("仅部分完成" in gap for gap in st.gaps))
+        self.assertEqual(st.budget.remaining("max_searches"), 8)
+        self.assertFalse(skills._need_followup(st))
+
+    def _run_conflict(self, *, enabled=False, max_searches=10, max_pages=10,
+                      max_llm_calls=16, missing_required=False, partial_probe=False):
+        scope = {
+            "state": "ok", "scope": "双来源记录的冲突",
+            "scope_basis": "水质争议", "time_window": "", "region": "",
+            "sub_questions": [{"text": "争议核查"},
+                              *([{"text": "未完成必要事项"}] if missing_required else [])],
+            "queries": [],
+            "query_tasks": [{"sq_id": "SQ1", "query": "争议核查",
+                             "facet": "来源记录", "required": True},
+                            *([{"sq_id": "SQ2", "query": "未完成必要事项",
+                                "facet": "必要核对", "required": True}]
+                              if missing_required else [])],
+        }
+        searches = []
+        pages = {
+            "https://source-a.test/a": dict(PAGE, url="https://source-a.test/a",
+                final_url="https://source-a.test/a", domain="source-a.test",
+                title="来源A记录", text="来源A记录：公告于2026年5月10日发布。"),
+            "https://source-b.test/b": dict(PAGE, url="https://source-b.test/b",
+                final_url="https://source-b.test/b", domain="source-b.test",
+                title="来源B记录", text="来源B记录：公告于2026年5月11日发布。"),
+            "https://probe.test/p": dict(PAGE, url="https://probe.test/p",
+                final_url="https://probe.test/p", domain="probe.test",
+                title="PCP探针资料", text="独立资料记录：日期为2026年5月10日。"),
+        }
+        quote_prompts = []
+        synth_calls = {"n": 0}
+
+        def search(query, k):
+            searches.append(query)
+            if query == "争议核查":
+                return _results(
+                    {"url": "https://source-a.test/a", "title": "来源A记录"},
+                    {"url": "https://source-b.test/b", "title": "来源B记录"})
+            if partial_probe and "原始出处 核验" in query:
+                return _results({"url": "https://probe.test/p", "title": "PCP探针资料"})
+            return _results()
+
+        def fetch(url, **kwargs):
+            return pages[url]
+
+        def llm(system, user):
+            if system.rstrip().endswith("不给数值分。") and '"state"' in system:
+                return scope, ""
+            if '"key_findings"' in system and system.rstrip().endswith("不得出现真假判定词。"):
+                synth_calls["n"] += 1
+                if synth_calls["n"] == 1:
+                    return {"key_findings": [], "leads": [],
+                            "conflicts": [{"summary": "两条记录日期不同",
+                                           "evidence_ids": ["E1", "E2"]}]}, ""
+                return {"key_findings": [], "leads": [], "conflicts": []}, ""
+            quote_prompts.append((system, user))
+            if "PCP探针资料" in user:
+                task_block = user.split("=== TASK_METADATA_JSON（仅任务元数据，非网页正文）===\n", 1)[1]
+                task_json = task_block.split("\n=== END TASK_METADATA_JSON ===", 1)[0]
+                task_id = json.loads(task_json)[0]["task_id"]
+                return {"items": [{"quote": "独立资料记录：日期为2026年5月10日。",
+                                   "summary": "探针页面记录的日期", "role": "context",
+                                   "task_matches": [{"task_id": task_id,
+                                                     "relevance": "relevant"}]}]}, ""
+            if "来源A记录" in user:
+                quote = "来源A记录：公告于2026年5月10日发布。"
+            else:
+                quote = "来源B记录：公告于2026年5月11日发布。"
+            return {"items": [{"quote": quote, "summary": "页面记录的日期",
+                                "role": "conflict",
+                                "task_matches": [{"task_id": "QT1",
+                                                  "relevance": "relevant"}]}]}, ""
+
+        out = ResearchSkills(
+            search_fn=search, fetch_fn=fetch, llm_fn=llm, clock=CLOCK,
+            rules={"pcp_enabled": enabled, "max_searches": max_searches,
+                   "max_pages": max_pages, "max_llm_calls": max_llm_calls,
+                   "max_followup_rounds": 1, "per_question_max_queries": 2},
+        ).run(TOPIC)
+        return out, searches, quote_prompts
+
+    def test_default_disabled_preserves_search_behavior(self):
+        default, default_searches, _ = self._run_conflict()
+        explicit_off, off_searches, _ = self._run_conflict(enabled=False)
+        self.assertEqual(default_searches, off_searches)
+        self.assertEqual(default["data"], explicit_off["data"])
+        self.assertFalse(any("原始出处 核验" in query or "独立资料 对照" in query
+                             for query in default_searches))
+
+    def test_enabled_conflict_creates_exactly_one_anchored_query_pair(self):
+        out, searches, _ = self._run_conflict(enabled=True)
+        probes = [query for query in searches
+                  if "原始出处 核验" in query or "独立资料 对照" in query]
+        self.assertEqual(len(probes), 2)
+        self.assertIn("原始出处 核验 来源A记录：公告于2026年5月10日发布。", probes)
+        self.assertIn("独立资料 对照 来源B记录：公告于2026年5月11日发布。", probes)
+        self.assertEqual(out["budget"]["used"]["max_searches"], len(searches))
+        self.assertFalse(any("pcp" in key.lower() or "probe" in key.lower()
+                             for key in out["data"]))
+        self.assertFalse(any("_pcp" in key.lower() or "_task" in key.lower()
+                             for evidence in out["data"]["evidence"] for key in evidence))
+
+    def test_search_budget_zero_or_one_suppresses_whole_pair(self):
+        for cap in (1, 2):  # one initial search leaves 0 or 1 slots
+            with self.subTest(max_searches=cap):
+                out, searches, _ = self._run_conflict(enabled=True, max_searches=cap)
+                self.assertFalse(any("原始出处 核验" in query or "独立资料 对照" in query
+                                     for query in searches))
+                self.assertTrue(any("PCP 对照探针未启动" in gap for gap in out["gaps"]))
+                self.assertNotEqual(out["status"], "failed")
+
+    def test_page_or_llm_budget_cannot_start_incomplete_pair(self):
+        cases = (("pages", {"max_pages": 2}),
+                 ("llm", {"max_llm_calls": 5}))
+        for label, limits in cases:
+            with self.subTest(budget=label):
+                out, searches, _ = self._run_conflict(enabled=True, **limits)
+                self.assertFalse(any("原始出处 核验" in query or "独立资料 对照" in query
+                                     for query in searches))
+                self.assertTrue(any("PCP 对照探针未启动" in gap for gap in out["gaps"]))
+
+    def test_empty_probe_results_never_create_counter_evidence(self):
+        out, searches, _ = self._run_conflict(enabled=True)
+        probes = [query for query in searches
+                  if "原始出处 核验" in query or "独立资料 对照" in query]
+        self.assertEqual(len(probes), 2)
+        # The fixture returns successful empty results for both probes. Only
+        # the two originally anchored records remain; absence is not refutation.
+        self.assertEqual(len(out["data"]["evidence"]), 2)
+        self.assertTrue(all(ev.get("role") == "conflict" for ev in out["data"]["evidence"]))
+        self.assertFalse(any("refut" in str(item).lower()
+                             for item in out["data"]["key_findings"]))
+
+    def test_partial_pcp_group_is_not_retried_as_single_probe_or_budget_error(self):
+        out, searches, _ = self._run_conflict(enabled=True, partial_probe=True)
+        probes = [query for query in searches
+                  if "原始出处 核验" in query or "独立资料 对照" in query]
+        self.assertEqual(len(probes), 2)
+        self.assertEqual(sum("原始出处 核验" in query for query in probes), 1)
+        self.assertEqual(sum("独立资料 对照" in query for query in probes), 1)
+        self.assertNotEqual(out["status"], "budget_exhausted")
+        self.assertTrue(any("PCP探针组仅部分完成，未单侧重跑" in gap
+                            for gap in out["gaps"]))
+        self.assertGreaterEqual(len(out["data"]["evidence"]), 3)
+        self.assertFalse(any("refut" in str(item).lower()
+                             for item in out["data"]["key_findings"]))
+
+    def test_pending_ordinary_required_task_defers_pcp(self):
+        out, searches, _ = self._run_conflict(enabled=True, missing_required=True)
+        self.assertFalse(any("原始出处 核验" in query or "独立资料 对照" in query
+                             for query in searches))
+        self.assertTrue(any("PCP 对照探针延后" in gap for gap in out["gaps"]))
+
+
 class TestExtractAndSynthesize(unittest.TestCase):
+    def test_long_quote_is_shortened_only_at_verbatim_sentence_boundary(self):
+        body = "第一句完整。第二句也完整。"
+        digest = {"items": [{"quote": body, "summary": "不能代替引文", "role": "fact"}]}
+        page = dict(PAGE, text=body)
+        out = make_skills(digest=digest, fetch=lambda url, **kw: page,
+                          rules={"max_quote_chars": 7,
+                                 "max_followup_rounds": 0}).run(TOPIC)
+        self.assertEqual(out["data"]["evidence"][0]["quote"], "第一句完整。")
+        quote = out["data"]["evidence"][0]["quote"]
+        span = out["data"]["evidence"][0]["quote_span"]
+        self.assertEqual(body[span["start"]:span["end"]], quote)
+        self.assertEqual(len(quote), 6)
+
+    def test_long_quote_without_safe_boundary_is_rejected_with_gap(self):
+        body = "abcdefghijk"
+        digest = {"items": [{"quote": body, "summary": "summary must not become quote",
+                             "role": "fact"}]}
+        out = make_skills(digest=digest, fetch=lambda url, **kw: dict(PAGE, text=body),
+                          rules={"max_quote_chars": 5,
+                                 "max_followup_rounds": 0}).run(TOPIC)
+        self.assertEqual(out["data"]["evidence"], [])
+        self.assertTrue(any(e["category"] == "quote_too_long" for e in out["errors"]))
+        self.assertTrue(any("无法安全截短" in gap for gap in out["gaps"]))
+
     def test_quote_not_anchored_dropped(self):
         digest = {"items": [{"quote": "正文里根本没有的一句话", "summary": "x", "role": "fact"}]}
         out = make_skills(digest=digest).run(TOPIC)
@@ -825,6 +1063,12 @@ class TestExtractAndSynthesize(unittest.TestCase):
         for finding in out["data"]["key_findings"]:
             for evidence_id in finding["evidence_ids"]:
                 self.assertIn(evidence_id, ids, "发现引用了不存在的证据（悬空引用）")
+
+        # The incremental ledger is private run state: IDs and ownership are
+        # stable/mergeable without leaking an internal index into public data.
+        self.assertTrue(out["data"]["evidence"])
+        self.assertTrue(all("_task_ids" not in ev for ev in out["data"]["evidence"]))
+        self.assertNotIn("evidence_ledger", out["data"])
 
     def test_duplicate_body_is_merged(self):
         """同正文哈希 → 合并为一条证据并记"不构成独立证据"局限。"""

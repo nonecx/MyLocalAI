@@ -56,6 +56,7 @@ from __future__ import annotations
 
 import copy
 import email.utils
+import hashlib
 import html as _html
 import ipaddress
 import json
@@ -1391,10 +1392,42 @@ def _query_cache_put(key: Tuple, payload: Dict[str, object]) -> None:
     _QUERY_CACHE[key] = (time.time() + ttl, copy.deepcopy(payload))
 
 
+def _notify_search_observer(observer: Optional[Callable[[Dict[str, object]], Any]],
+                            *, provider: str, variant: Optional[str],
+                            variant_index: Optional[int], duration_ms: float,
+                            result_count: int, state: str) -> None:
+    """Send a privacy-minimized event to an explicitly supplied observer.
+
+    Raw query/variant text, snippets, URLs, and provider exception details are
+    intentionally excluded. Observer failures must never affect search.
+    """
+    if observer is None:
+        return
+    digest = (hashlib.sha256(str(variant).encode("utf-8", "replace")).hexdigest()
+              if variant is not None else "")
+    event: Dict[str, object] = {
+        "provider": str(provider or "unknown")[:80],
+        "variant_index": variant_index,
+        "variant_hash": digest,
+        "duration_ms": max(0.0, float(duration_ms)),
+        "attempt_count": 1 if variant_index is not None else 0,
+        "retry_count": None,
+        "result_count": max(0, int(result_count)),
+        "state": state if state in {"ok", "error", "blocked", "skipped", "cache_hit"}
+                 else "error",
+    }
+    try:
+        observer(event)
+    except Exception:  # noqa: BLE001  optional telemetry cannot break search
+        pass
+
+
 def search_all(query: str, k: int = 6,
                providers: Optional[List[object]] = None,
                *, authorized: Optional[bool] = None,
-               domains: Optional[List[str]] = None) -> Dict[str, object]:
+               domains: Optional[List[str]] = None,
+               observer: Optional[Callable[[Dict[str, object]], Any]] = None
+               ) -> Dict[str, object]:
     """多后端搜索 + 按 URL 去重合并（跨源融合）。返回 {query, results, engines}，绝不抛异常。
 
     providers 缺省时用 default_providers()（环境变量可插拔专用 API，外加
@@ -1459,6 +1492,10 @@ def search_all(query: str, k: int = 6,
                      tuple(_provider_sig(p) for p in provs))
         cached = _query_cache_get(cache_key)
         if cached is not None:
+            _notify_search_observer(observer, provider="__cache__", variant=None,
+                                    variant_index=None, duration_ms=0.0,
+                                    result_count=len(cached.get("results") or []),
+                                    state="cache_hit")
             return cached
     summary = _source_summary(provs)
     engines: Dict[str, Dict[str, object]] = {}
@@ -1514,7 +1551,9 @@ def search_all(query: str, k: int = 6,
             slot["reason"] = (f"反爬冷却中（{cooling.get('reason')}，"
                               f"剩余 {int(cooling.get('remaining_s', 0) or 0)} 秒）")
             continue
-        for variant in queries:
+        for variant_index, variant in enumerate(queries):
+            # Telemetry is opt-in: avoid even clock reads on the default path.
+            started = time.perf_counter() if observer is not None else None
             try:
                 results, err = p.search(variant, k)
             except Exception as exc:  # noqa: BLE001  解析器 bug 不应炸掉整个检索
@@ -1530,8 +1569,18 @@ def search_all(query: str, k: int = 6,
                     slot["blocked"] = True
                     slot["reason"] = (f"反爬拦截（{state.get('reason')}，"
                                       f"剩余 {int(state.get('remaining_s', 0) or 0)} 秒）")
+                    telemetry_state = "blocked"
+                else:
+                    telemetry_state = "error"
             else:
                 slot["ok"] = True
+                telemetry_state = "ok"
+            if observer is not None and started is not None:
+                _notify_search_observer(
+                    observer, provider=str(key), variant=variant,
+                    variant_index=variant_index,
+                    duration_ms=(time.perf_counter() - started) * 1000.0,
+                    result_count=len(results or []), state=telemetry_state)
             for r in results or []:
                 dedup_key = _dedup_url(r.url)
                 if dedup_key in seen:

@@ -487,7 +487,7 @@ scripts\ci.cmd
 .venv/Scripts/python.exe tests/rumor_agent_e2e.py --out .tmp/verify/out
 ```
 
-离线套件共 3130 个用例（unittest discover 全量；新增模型设置自定义提供方恢复提示回归测试，2026-12-15 实测；2026-12-14 主张适配/资料收集覆盖回归分支实测
+离线套件共 3147 个用例（unittest discover 全量；2026-12-16 实测；本轮包含 `tests/test_search_telemetry.py` 4 个 observer 专项用例及研究流水线 68/68 定向通过；全量运行结果见下方说明；此前 3130 为旧计数）。新增模型设置自定义提供方恢复提示回归测试于 2026-12-15 实测；2026-12-14 主张适配/资料收集覆盖回归分支实测
 （该 3069 项基线已含 +17 例：批次降级聚合、监测 0 结果 quality、started_at、证据 domain 双兜底）；2026-12-07 第三轮体验修复后实测
 （+22 例：`tests/test_ux_round2_health_fix.py` 健康可达性、`test_ux_round2_small_fixes.py`
 隐私中文 400 与模型配置 GET→PUT 回环、`test_ux_round2_data_fixes.py` 批次 as_of/监测 0 结果解释/
@@ -619,6 +619,10 @@ CRUD + run-now 防重入 + lifespan 调度线程、前端监测面板）；
   与跨工作区 404、前端改名接线自洽）。
 另有 `tests/run_module_tests.py`（12 条内置用例全模块跑一遍并落盘）、
 `tests/smoke_api.py`（配置自检 + 连通性）。
+
+**当前全量运行状态（2026-12-16）：**`unittest discover` 共 Ran 3147，FAILED（66 failures、48 errors、skipped 3）。
+`compileall` 已成功；研究流水线定向测试 68/68、observer telemetry 专项 4/4 通过。
+本次环境诊断中，失败项的一个可能共同因素是测试夹具未显式允许结果保存、raw input 或 external processing；隐私设置默认 fail-closed，可能导致 `dossier_id=None`、会话字段空串等级联。尚未做基线对比，不能断言这些属于既有故障或全部失败均由此造成；归因待逐项核验，不能将本次定向通过扩大为全量通过。
 
 ## 能力使用率审计（2026-11-25）
 
@@ -853,9 +857,19 @@ CRUD + run-now 防重入 + lifespan 调度线程、前端监测面板）；
     主动调研四阶段（确定范围 → 检索资料 → 阅读摘录 → 整理简报）。主题过宽/范围依据
     不足先追问（needs_clarification，不带着模糊输入检索）；检索结果保留其所属子问题 ID，
     覆盖状态按取得的引文分别统计；内部查询计划按子问题/facet 记录方向、时间地域与优先级，并优先补搜尚未覆盖的子问题/必要任务；时间/地域限定只有锚定在用户原文中才会用于查询。跨查询 RRF 仅为可选实验（`skills/research/rules.json` 中 `query_fusion=rrf`，默认 `baseline`），只融合现有查询结果排序，不增加请求，也不代表跨 provider 融合或事实支持度。引文必须逐字定位已读正文；
-    关键发现必须引用已存在 evidence_id 且来源不得是未核验；只引未核验证据的一律降级
-    为"线索"单独成区；模型自由文本过真假判定词/URL 过滤（页面注入改不了简报）。
-  - **`verify_authority`**（text；"找权威资料证明或反驳/权威核验"）：五阶段，
+     关键发现必须引用已存在 evidence_id 且来源不得是未核验；只引未核验证据的一律降级
+     为"线索"单独成区；模型自由文本过真假判定词/URL 过滤（页面注入改不了简报）。
+     当前 `feature/research-advanced-strategies` 分支另有未提交的研究流水线加固：去重键
+     忽略 fragment 与明确白名单追踪参数（保留业务 query 参数），过长引文只在原文中能定位的
+     完整句/分句边界安全截短，否则丢弃并记缺口；运行内私有 evidence ledger 记录证据 ID、
+     URL/引文 key 与任务归属，不进入公开 `data`。这些是分支中的实现，不代表已合并交付。
+     PCP 成对探针的 partial-pair 状态逻辑已修复；两项针对性回归及研究流水线 68/68
+     已由独立 agent 与 lead 在当前工作树实测通过。它仍是 `pcp_enabled` 默认 `false` 的实验，
+     并非默认可用能力；全仓 `compileall` 已完成，全量 unittest 仍在运行，结果待核验。
+     `retrieval.search_all` 另提供可选 observer：实际 provider×query-variant 调用与缓存命中
+     可发出隐私最小化事件（提供方标识、变体序号/哈希、状态、计数与耗时；不含原始查询、URL、结果摘要或异常详情）；
+     未授权时不通知，observer 关闭时不做计时。Bandit/策略学习和 Hedged Search 均未实现。
+   - **`verify_authority`**（text；"找权威资料证明或反驳/权威核验"）：五阶段，
     逐主张给 **balance**（supported/refuted/contested/insufficient/not_checkable）
     与 **lean**（倾向），conclusion 由代码按模板逐字生成。**"1+3"口径**：权威证据充分时
     才写"权威资料可以证明/可以直接反驳"，否则只能说"不能据此证明/反驳"或"没有找到"；
