@@ -487,7 +487,7 @@ scripts\ci.cmd
 .venv/Scripts/python.exe tests/rumor_agent_e2e.py --out .tmp/verify/out
 ```
 
-离线套件共 3147 个用例（unittest discover 全量；2026-12-16 实测；本轮包含 `tests/test_search_telemetry.py` 4 个 observer 专项用例及研究流水线 68/68 定向通过；全量运行结果见下方说明；此前 3130 为旧计数）。新增模型设置自定义提供方恢复提示回归测试于 2026-12-15 实测；2026-12-14 主张适配/资料收集覆盖回归分支实测
+离线套件共 3154 个用例（unittest discover 全量；2026-12-16 实测；本轮包含 `tests/test_search_telemetry.py` 4 个 observer 专项用例及研究流水线 68/68 定向通过；全量运行结果见下方说明；此前 3130 为旧计数）。新增模型设置自定义提供方恢复提示回归测试于 2026-12-15 实测；2026-12-14 主张适配/资料收集覆盖回归分支实测
 （该 3069 项基线已含 +17 例：批次降级聚合、监测 0 结果 quality、started_at、证据 domain 双兜底）；2026-12-07 第三轮体验修复后实测
 （+22 例：`tests/test_ux_round2_health_fix.py` 健康可达性、`test_ux_round2_small_fixes.py`
 隐私中文 400 与模型配置 GET→PUT 回环、`test_ux_round2_data_fixes.py` 批次 as_of/监测 0 结果解释/
@@ -620,7 +620,7 @@ CRUD + run-now 防重入 + lifespan 调度线程、前端监测面板）；
 另有 `tests/run_module_tests.py`（12 条内置用例全模块跑一遍并落盘）、
 `tests/smoke_api.py`（配置自检 + 连通性）。
 
-**当前全量运行状态（2026-12-16）：**`unittest discover` 共 Ran 3147，FAILED（66 failures、48 errors、skipped 3）。
+**当前全量运行状态（2026-12-16）：**`unittest discover` 共 Ran 3154，FAILED（66 failures、48 errors、skipped 3）。
 `compileall` 已成功；研究流水线定向测试 68/68、observer telemetry 专项 4/4 通过。
 本次环境诊断中，失败项的一个可能共同因素是测试夹具未显式允许结果保存、raw input 或 external processing；隐私设置默认 fail-closed，可能导致 `dossier_id=None`、会话字段空串等级联。尚未做基线对比，不能断言这些属于既有故障或全部失败均由此造成；归因待逐项核验，不能将本次定向通过扩大为全量通过。
 
@@ -866,7 +866,7 @@ CRUD + run-now 防重入 + lifespan 调度线程、前端监测面板）；
       URL/引文 key 与任务归属，不进入公开 `data`。这些是指定分支中的实现，尚未合并到主线。
      PCP 成对探针的 partial-pair 状态逻辑已修复；两项针对性回归及研究流水线 68/68
      已由独立 agent 与 lead 在当前工作树实测通过。它仍是 `pcp_enabled` 默认 `false` 的实验，
-      并非默认可用能力；全仓 `compileall` 已成功，全量 unittest 已结束但失败：Ran 3147，
+      并非默认可用能力；全仓 `compileall` 已成功，全量 unittest 已结束但失败：Ran 3154，
       FAILED（66 failures、48 errors、skipped 3）。
      `retrieval.search_all` 另提供可选 observer：实际 provider×query-variant 调用与缓存命中
      可发出隐私最小化事件（提供方标识、变体序号/哈希、状态、计数与耗时；不含原始查询、URL、结果摘要或异常详情）；
@@ -1220,17 +1220,22 @@ CLI + 计划任务是另一通道），隐私 fail-closed（外部检索未授�
 字段为空或状态未知，平台页保留原徽章并标明“历史原因未知”。具体原因码、触发口径见
 `docs/监测平台规格-2026-11-20.md` 的“信息流深查状态字段”章节。
 
+信息流 API 同时保留兼容的扁平 `entries`，并新增按 `query_id` 分组的 `topics` 与每条目的
+`query_text`。平台页卡片显示监控话题标签，防止多话题条目在列表中失去归属；旧 API 没有
+话题字段时仍显示原信息流内容。
+
 ### 巡检报告（2026-11-24，schema v12：scan_reports；当前总 schema v14）
 
 巡检收尾（status 定稿后、`scan_runs` 落账前）由 `platform/report` 技能生成一份
-结构化报告：代码汇总（计数/分布/环比，零 LLM）+ LLM 一次调用（只做语言组织与
-逻辑判断）+ 代码校验器（安全闸/截断/白名单）。**四个出口共用同一份 payload**，
+结构化六模块报告：代码汇总（计数/分布/环比，零 LLM）+ LLM 一次调用（只做语言组织与
+逻辑判断）+ 代码校验器（安全闸/截断/白名单）。条目输入按监控话题分块；报告摘要、发现、
+事实记录与洞察均按话题归组，来源条目事实和模型观点分别呈现。**四个出口共用同一份 payload**，
 各出口只做呈现裁剪、不改写不补造：
 
 | 出口 | 入口 | 说明 |
 |---|---|---|
-| 平台页 | `#platformReport` 报告卡（数据 `GET /api/platform/reports?limit=1`） | 徽章「巡检报告」+ 标题 + 摘要 + 分话题观察 + 分析前 3 + 风险综述 + 后续跟进 + 计数/as_of/口径行；`llm_status≠ok` 时叙事区整体不渲染并注明原因；加载失败与"没有报告"分开呈现 |
-| CLI | `python -m mylocalai.platform --once` | 计数行后出报告段；非 ok 先如实说明「本轮未生成叙述性报告（中文原因），以下为代码汇总」，再打印代码兜底的标题/摘要与计数汇总；`--json` 路径不变 |
+| 平台页 | `#platformReport` 报告卡（数据 `GET /api/platform/reports?limit=1`） | 展示六模块：标题与基本信息、执行摘要、数据来源与范围口径、核心信息总结（来源记录/观点分开）、分析洞察、风险与局限；摘要/发现/事实/观点/洞察按话题分组。`llm_status≠ok` 时仍展示代码汇总、来源记录与局限并注明叙述未生成；旧 payload 回退旧渲染；加载失败与"没有报告"分开呈现 |
+| CLI | `python -m mylocalai.platform --once` | 打印六模块和话题分组；非 ok 仍展示代码汇总、来源记录与局限并说明叙述未生成；旧 payload 回退旧输出；`--json` 路径不变 |
 | REST | `GET /api/platform/reports?limit=10`（limit 夹取 1–50，空库合法输出）、`GET /api/platform/reports/{scan_id}`（404「巡检报告不存在: {id}」） | 只读 `scan_reports`，本模块不重组、不改写 |
 | 对话 | 助手工具 `platform_feed` kind=`report`（零 LLM 只读）+ `cards.js renderPlatformReport` | 轻量卡；空库合法空卡（「暂无巡检报告」）；坏库诚实降级 |
 
@@ -1238,6 +1243,15 @@ CLI + 计划任务是另一通道），隐私 fail-closed（外部检索未授�
   人能读的报告、连起点与点之间的逻辑关系）；**真假判断不给**（命中"是真的/是假的/
   属实"等真假判定词或"证明/无疑是"等过度断言词即整条丢弃）；**打分/分级/计数/选站
   也不给**（E、环比、风险档位、深查结论全部代码算，模型只原样转述，不补数值/URL）。
+- **六模块与分话题**：payload 新增可忽略的 `sections` 字段，原 16 个顶层字段保持不变，
+  旧 API/客户端继续兼容。模块顺序为：①标题与基本信息；②执行摘要（核心结论、关键发现）；
+  ③数据来源与范围口径（来源、时间/业务/样本范围、指标定义、统计口径）；④核心信息总结
+  （代码列来源条目记录，LLM 观点单列）；⑤分析洞察（趋势、对比、原因、影响、问题与机会）；
+  ⑥风险与局限（缺口、样本偏差、口径限制、不确定性、后续跟踪）。数据缺失写“未提供/未统计”，
+  不由模型补造；分话题条目与引用 ID 在代码校验中分别限定。
+- **核心数据与主要变化**：第 4 模块 `core_information.topics[]` 按话题展示代码计算的 E、
+  环比、候选/深查数、最高风险档与风险分布；有上一轮基准时显示候选/深查/降级变化，
+  无基准显示“未提供上一轮基准”。E 或环比缺乏依据时写“未提供”，不把缺失值冒充为 0。
 - **enabled 开关**：`platform_rules.json` 的 `report.enabled`（默认 `true`）——
   `false` 时完全不调 LLM，报告只有代码汇总；`llm_status` 七态封闭集
   （ok/disabled/unavailable/budget_exhausted/cancelled/skipped_empty/error）如实记账，
@@ -1247,9 +1261,7 @@ CLI + 计划任务是另一通道），隐私 fail-closed（外部检索未授�
   返回绝不被拖累；`skipped`（未授权/无监控词）两条早退路径没有可汇总的一轮，不产报告。
 - 平台内部技能 `patrol-report`（`platform/report/SKILL.md`）**不占十三项用户能力
   枚举**、不新开对话 action；对话侧只经既有只读工具 `platform_feed` 触达。
-- 测试：`tests/test_platform_report.py`（58 例：聚合/叙述/安全闸/截断/七态降级/
-  坏输入/payload 键冻结），外加 `test_platform_store` / `test_platform_runner` /
-  `test_platform_api` / `test_platform_tool` / `test_platform_scheduler` 的 v12 增补。
+- 测试：`tests/test_platform_report.py`（64 例：聚合/分话题隔离/六模块与时间范围/叙述/安全闸/截断/七态降级/坏输入/payload 兼容），`tests/test_platform_scheduler.py` 覆盖 CLI 六模块输出；另有 `test_platform_store` / `test_platform_runner` / `test_platform_api` / `test_platform_tool` 的既有接线与持久化回归。
 
 ## 移动端快捷入口（2026-11-24，PWA 添加到桌面 + 小屏适配）
 

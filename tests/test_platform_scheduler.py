@@ -323,6 +323,51 @@ class TestCli(unittest.TestCase):
         self.assertIn("存在传播风险", out)
         self.assertIn("继续观察", out)
 
+    def test_once_prints_six_report_sections_by_topic(self):
+        report = {
+            "title": "多话题巡检报告", "summary": "本轮完成代码汇总。", "llm_status": "ok",
+            "sections": {
+                "basic_info": {"scan_id": 9, "as_of": "2026-12-16T10:00:00+08:00",
+                               "scan_status": "completed", "topics": ["话题A", "话题B"]},
+                "executive_summary": {
+                    "core_conclusions": [{"query": "话题A", "text": "A结论", "entry_ids": [11]}],
+                    "key_findings": [{"query": "话题B", "text": "B发现", "entry_ids": [22]}]},
+                "scope_methodology": {"sources": ["a.example"],
+                    "time_range": {"start": "未提供", "end": "未提供"},
+                    "business_scope": ["话题A", "话题B"], "sample_scope": {"candidate_rows": 2},
+                    "indicator_definitions": {"E": "代理估计值"},
+                    "statistics_scope": "本轮"},
+                "core_information": {"topics": [
+                    {"query": "话题A", "facts": [{"entry_id": 11, "title": "A来源记录",
+                        "source_domain": "a.example", "discovered_at": "未提供",
+                        "deep_check_label": "未深查"}], "opinions": [{"text": "A观点", "entry_ids": [11]}]},
+                    {"query": "话题B", "facts": [{"entry_id": 22, "title": "B来源记录",
+                        "source_domain": "b.example", "discovered_at": "未提供",
+                        "deep_check_label": "已深查"}], "opinions": []}]},
+                "insights": {"topics": [{"query": "话题A", "trends": [{"text": "A趋势"}],
+                    "comparisons": [], "causes": [], "impacts": [], "problems": [], "opportunities": []},
+                    {"query": "话题B", "trends": [], "comparisons": [], "causes": [],
+                     "impacts": [], "problems": [{"text": "B问题"}], "opportunities": []}]},
+                "risks_limitations": {"risk_distribution": {}, "data_gaps": ["日期未提供"],
+                    "sample_bias": "候选样本", "scope_limitations": ["仅本轮"],
+                    "uncertainty": "来源覆盖有限", "followups": ["继续观察"]},
+            },
+        }
+        code, out = self._run_cli(["--once"], runner=StubRunner(summary=dict(
+            OK_SUMMARY, report=report)))
+        self.assertEqual(code, 0)
+        for section in ("1. 标题与基本信息", "2. 执行摘要", "3. 数据来源与范围口径",
+                        "4. 核心信息总结", "5. 分析洞察", "6. 风险与局限"):
+            self.assertIn(section, out)
+        self.assertIn("[话题A] 核心结论：A结论", out)
+        self.assertIn("[话题B] 关键发现：B发现", out)
+        self.assertIn("A来源记录", out)
+        self.assertIn("B来源记录", out)
+        self.assertIn("观点：A观点", out)
+        self.assertIn("趋势：A趋势", out)
+        self.assertIn("问题：B问题", out)
+        self.assertIn("数据缺口：日期未提供", out)
+
     def test_once_prints_report_degraded_reason(self):
         """llm_status 非 ok：先如实打印未生成叙述性报告的原因，再打印代码
         兜底的标题/摘要；叙事区（analysis 等）不打印。"""

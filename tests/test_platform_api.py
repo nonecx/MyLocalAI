@@ -146,6 +146,7 @@ class TestPlatformEndpoints(PlatformApiTestBase):
         resp = self.client.get("/api/platform/feed?limit=10")
         self.assertEqual(resp.status_code, 200)
         self.assertEqual(resp.json()["entries"], [])
+        self.assertEqual(resp.json()["topics"], [])
         qid = self.store.add_watch_query("话题")
         eid = self.store.add_feed_entry(query_id=qid, title="t",
                                         url="https://a.example.com/1",
@@ -168,6 +169,30 @@ class TestPlatformEndpoints(PlatformApiTestBase):
         self.assertEqual(warnings[0]["risk_level"], "high")
         self.assertEqual(self.client.get(
             "/api/platform/feed?risk=notice").json()["entries"], [])
+
+    def test_feed_exposes_topic_labels_and_groups_entries(self):
+        """多话题信息流为每条候选补监控词，并按 query_id 分组。"""
+        qid_a = self.store.add_watch_query("话题甲")
+        qid_b = self.store.add_watch_query("话题乙")
+        self.store.add_feed_entry(query_id=qid_a, title="甲的候选",
+                                  url="https://a.example.com/1")
+        self.store.add_feed_entry(query_id=qid_b, title="乙的候选",
+                                  url="https://b.example.com/1")
+
+        data = self.client.get("/api/platform/feed").json()
+        entries = {entry["title"]: entry for entry in data["entries"]}
+        self.assertEqual(entries["甲的候选"]["query_id"], qid_a)
+        self.assertEqual(entries["甲的候选"]["query_text"], "话题甲")
+        self.assertEqual(entries["乙的候选"]["query_id"], qid_b)
+        self.assertEqual(entries["乙的候选"]["query_text"], "话题乙")
+
+        topics = {topic["query_id"]: topic for topic in data["topics"]}
+        self.assertEqual(topics[qid_a]["query"], "话题甲")
+        self.assertEqual([entry["title"] for entry in topics[qid_a]["entries"]],
+                         ["甲的候选"])
+        self.assertEqual(topics[qid_b]["query"], "话题乙")
+        self.assertEqual([entry["title"] for entry in topics[qid_b]["entries"]],
+                         ["乙的候选"])
 
     def test_watch_crud(self):
         created = self.client.post("/api/platform/watch",
@@ -631,6 +656,47 @@ class TestPlatformFrontendConsistency(unittest.TestCase):
             self.assertIn(loader, block.group(1),
                           f"refreshAll 的并行加载少了 {loader}（单路失败静默）")
         self.assertIn("Promise.all(", block.group(1))
+
+    def test_topic_feed_and_six_section_report_renderer_wired(self):
+        """信息流话题标签与六模块报告的静态 renderer 接线不可回退。"""
+        # 新 feed API 可直接给 topics 分组，也给扁平条目 query_text；JS 两路
+        # 都接入，并通过 query_id 关联分组，保证旧/新 API 形状可兼容。
+        self.assertIn("data && data.topics", self.js)
+        self.assertIn("row.query_text", self.js)
+        self.assertIn("query_text:", self.js)
+        self.assertIn("topicById.get(String(row.query_id))", self.js)
+        self.assertIn('e.query_text || e.query_label || e.query', self.js)
+        self.assertIn('Array.isArray(feedData.topics)', self.js)
+        self.assertIn('groups.map((group)', self.js)
+        self.assertIn('class="patrol-feed-topic-group"', self.js)
+        self.assertIn('group.entries.map((entry) => feedEntryHtml(entry, false))', self.js)
+
+        # 六模块报告实际渲染到 platformReportSections，而不是仅有 prompt 文案。
+        self.assertIn('sections.id = "platformReportSections"', self.js)
+        self.assertIn('const root = $("#platformReportSections")', self.js)
+        headings = (
+            "1. 标题与基本信息",
+            "2. 执行摘要：核心结论与关键发现",
+            "3. 数据来源与范围口径",
+            "4. 核心信息总结：事实与观点分开",
+            "5. 分析洞察",
+            "6. 风险与局限",
+        )
+        for heading in headings:
+            self.assertIn(f'reportSection(root, "{heading}")', self.js,
+                          f"platform.js 缺少报告模块标题：{heading}")
+
+        # 核心事实与洞察都要按 topic 分块；摘要结论/发现需按 query 同话题聚合。
+        self.assertIn("(Array.isArray(core.topics) ? core.topics : []).forEach((topic)",
+                      self.js)
+        self.assertIn("(Array.isArray(insight.topics) ? insight.topics : []).forEach((topic)",
+                      self.js)
+        self.assertIn("conclusions.filter((x) => x.query === query)", self.js)
+        self.assertIn("findings.filter((x) => x.query === query)", self.js)
+        self.assertIn('const changes = core.changes && typeof core.changes === "object"', self.js)
+        self.assertIn('const metrics = topic.metrics && typeof topic.metrics === "object"', self.js)
+        self.assertIn('reportLine(block, "核心数据"', self.js)
+        self.assertIn('reportLine(s4, "与上一轮主要变化"', self.js)
 
     def test_cards_platform_classes_have_css(self):
         """cards.js 的 renderPlatform（对话里的平台卡）用的 platform-* 类必须

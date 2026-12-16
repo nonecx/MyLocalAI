@@ -206,7 +206,30 @@
       if (!resp.ok) return null;
       const data = await resp.json();
       if (seq !== feedLoadSeq || filter !== feedRiskFilter) return FEED_STALE;
-      return (data && data.entries) || [];
+      const rows = (data && data.entries) || [];
+      if (!Array.isArray(rows)) return [];
+      /* 新 API 同时提供分组 topics 和兼容的扁平 entries；优先用 item.query_text，
+         再按 query_id 从 topics 关联，旧服务端无这些字段时仍可照常显示。 */
+      const topicById = new Map();
+      (Array.isArray(data && data.topics) ? data.topics : []).forEach((topic) => {
+        if (topic && topic.query_id !== undefined && topic.query) {
+          topicById.set(String(topic.query_id), String(topic.query));
+        }
+      });
+      const enriched = rows.map((entry) => {
+        const row = (entry && typeof entry === "object") ? entry : {};
+        return {...row, query_text: row.query_text || row.query_label || row.query
+          || topicById.get(String(row.query_id)) || ""};
+      });
+      const topics = Array.isArray(data && data.topics) ? data.topics.map((topic) => ({
+        query_id: topic.query_id,
+        query: String(topic.query || `未知话题（监控词 #${topic.query_id}）`),
+        entries: Array.isArray(topic.entries) ? topic.entries.map((entry) => {
+          const row = (entry && typeof entry === "object") ? entry : {};
+          return {...row, query_text: row.query_text || topic.query || ""};
+        }) : [],
+      })) : [];
+      return {entries: enriched, topics};
     } catch (e) {
       return (seq !== feedLoadSeq || filter !== feedRiskFilter) ? FEED_STALE : null;
     }
@@ -679,7 +702,7 @@
     };
   }
 
-  function feedEntryHtml(e) {
+  function feedEntryHtml(e, showTopicLabel = true) {
     const level = RISK_LEVELS[e.risk_level] || RISK_LEVELS.notice;
     const riskCls = e.risk_level === "high" ? " platform-risk-high"
       : e.risk_level === "urgent" ? " platform-risk-urgent" : "";
@@ -695,10 +718,12 @@
     const hasDossier = e.dossier_id !== null && e.dossier_id !== undefined
       && e.dossier_id !== "";
     const dossierId = hasDossier ? Number(e.dossier_id) : 0;
+    const queryText = String(e.query_text || e.query_label || e.query || "").trim();
     return `<li class="platform-feed-item${riskCls}" data-eid="${Number(e.id)}"
       tabindex="0" role="button" aria-expanded="false">
       <div class="platform-feed-head">
         <span class="badge ${level.cls}">${escapeHtml(level.label)}</span>
+        ${showTopicLabel && queryText ? `<span class="patrol-feed-query">${escapeHtml(queryText)}</span>` : ""}
         ${feedDomainBadgeHtml(e.topic_domain, e.topic_domain_source)}
         <span class="platform-feed-title">${clipped(e.title, 60)}</span>
         ${statusBadge}
@@ -745,7 +770,9 @@
     /* BUG-18：旧筛选/旧视图的响应（哨兵）直接丢弃——不写 lastFeed、不动 DOM、不出空态。
        必须在任何缓存赋值之前判断，否则迟到的旧筛选仍会覆盖当前筛选。 */
     if (entries === FEED_STALE) return;
-    lastFeed = Array.isArray(entries) ? entries : [];
+    const feedData = Array.isArray(entries) ? {entries, topics: []}
+      : ((entries && typeof entries === "object") ? entries : {entries: [], topics: []});
+    lastFeed = Array.isArray(feedData.entries) ? feedData.entries : [];
     const list = $("#platformFeed");
     if (!list) return;
     if (entries === null) {
@@ -765,7 +792,25 @@
     }
     const box = $("#platformEmpty");
     if (box) box.classList.add("hidden");
-    list.innerHTML = lastFeed.map(feedEntryHtml).join("");
+    let groups = Array.isArray(feedData.topics) ? feedData.topics.filter((group) =>
+      group && Array.isArray(group.entries) && group.entries.length) : [];
+    if (!groups.length) {
+      const grouped = new Map();
+      lastFeed.forEach((entry) => {
+        const key = entry.query_id == null ? `query:${entry.query_text || "未归类"}`
+          : `id:${entry.query_id}`;
+        if (!grouped.has(key)) grouped.set(key, {query_id: entry.query_id,
+          query: entry.query_text || "未归类", entries: []});
+        grouped.get(key).entries.push(entry);
+      });
+      groups = [...grouped.values()];
+    }
+    list.innerHTML = groups.map((group) => {
+      const title = String(group.query || "未归类");
+      return `<li class="patrol-feed-topic-group"><div class="patrol-feed-topic-heading">`
+        + `<strong>${escapeHtml(title)}</strong><span>${group.entries.length} 条</span></div>`
+        + `<ul>${group.entries.map((entry) => feedEntryHtml(entry, false)).join("")}</ul></li>`;
+    }).join("");
     /* 点击卡片展开/收起详情（点原文链接放行：照常开新窗口，不误切详情）；
        键盘同权：条目 tabindex=0 role=button，Enter/Space 展开/收起（Space
        拦掉默认滚动），aria-expanded 跟随，读屏器能感知展开态 */
@@ -1008,7 +1053,16 @@
      不摆一张内容被抹空的卡给用户。 */
   function ensureReportSkeleton() {
     const sec = $("#platformReport");
-    if (!sec || $("#platformReportTitle")) return;   // 骨架完好：直接用
+    if (!sec) return;
+    if ($("#platformReportTitle")) {
+      if (!$("#platformReportSections")) {
+        const sections = document.createElement("div");
+        sections.id = "platformReportSections";
+        sections.className = "patrol-report-sections";
+        sec.appendChild(sections);
+      }
+      return;
+    }
     const head = document.createElement("div");
     head.className = "platform-report-head";
     const badge = document.createElement("span");
@@ -1036,7 +1090,150 @@
     const meta = document.createElement("div");
     meta.className = "platform-report-meta";
     meta.id = "platformReportMeta";
-    sec.replaceChildren(head, summary, topics, analysis, risks, followups, meta);
+    const sections = document.createElement("div");
+    sections.id = "platformReportSections";
+    sections.className = "patrol-report-sections";
+    sec.replaceChildren(head, summary, topics, analysis, risks, followups, meta, sections);
+  }
+
+  function reportSection(root, title) {
+    const section = document.createElement("section");
+    section.className = "patrol-report-section";
+    const heading = document.createElement("h3");
+    heading.textContent = title;
+    section.appendChild(heading);
+    root.appendChild(section);
+    return section;
+  }
+
+  function reportLine(parent, label, value) {
+    const p = document.createElement("p");
+    const strong = document.createElement("strong");
+    strong.textContent = `${label}：`;
+    const missing = value === null || value === undefined || value === "";
+    p.append(strong, document.createTextNode(missing ? "未提供" : String(value)));
+    parent.appendChild(p);
+  }
+
+  function reportList(parent, label, items, formatter) {
+    const heading = document.createElement("h4");
+    heading.textContent = label;
+    parent.appendChild(heading);
+    const ul = document.createElement("ul");
+    (Array.isArray(items) ? items : []).forEach((item) => {
+      const li = document.createElement("li");
+      li.textContent = formatter ? formatter(item) : String(item || "");
+      if (li.textContent) ul.appendChild(li);
+    });
+    if (ul.childElementCount) parent.appendChild(ul);
+  }
+
+  function renderReportSections(payload, llmStatus, statusText) {
+    const root = $("#platformReportSections");
+    if (!root) return false;
+    const sections = payload.sections;
+    if (!sections || typeof sections !== "object") return false;
+    root.replaceChildren();
+    const basic = sections.basic_info || {};
+    const exec = sections.executive_summary || {};
+    const scope = sections.scope_methodology || {};
+    const core = sections.core_information || {};
+    const insight = sections.insights || {};
+    const limits = sections.risks_limitations || {};
+
+    const s1 = reportSection(root, "1. 标题与基本信息");
+    reportLine(s1, "标题", basic.title || payload.title);
+    reportLine(s1, "轮次", basic.scan_id);
+    reportLine(s1, "生成时间", basic.as_of || payload.as_of);
+    reportLine(s1, "巡检状态", basic.scan_status || payload.scan_status);
+    reportLine(s1, "话题", (basic.topics || []).join("、") || "未提供");
+
+    const s2 = reportSection(root, "2. 执行摘要：核心结论与关键发现");
+    reportLine(s2, "总体摘要", exec.fallback_summary || payload.summary);
+    if (llmStatus === "ok") {
+      const conclusions = Array.isArray(exec.core_conclusions) ? exec.core_conclusions : [];
+      const findings = Array.isArray(exec.key_findings) ? exec.key_findings : [];
+      [...new Set([...conclusions, ...findings].map((x) => String(x.query || "")))].forEach((query) => {
+        const block = document.createElement("div");
+        const h = document.createElement("h4"); h.textContent = query || "未命名话题";
+        block.appendChild(h);
+        [...conclusions.filter((x) => x.query === query),
+          ...findings.filter((x) => x.query === query)].forEach((x) => {
+          const p = document.createElement("p");
+          const ids = Array.isArray(x.entry_ids) && x.entry_ids.length
+            ? `（条目 ${x.entry_ids.join("、")}）` : "";
+          p.textContent = `${x.text || ""}${ids}`;
+          block.appendChild(p);
+        });
+        s2.appendChild(block);
+      });
+    } else reportLine(s2, "叙述状态", `本轮未生成叙述性内容（${statusText}）`);
+
+    const s3 = reportSection(root, "3. 数据来源与范围口径");
+    reportLine(s3, "信息来源（域名）", (scope.sources || []).join("、") || "未提供");
+    const timeRange = scope.time_range || {};
+    reportLine(s3, "时间范围", `${timeRange.start || "未提供"} 至 ${timeRange.end || "未提供"}`);
+    reportLine(s3, "业务范围", (scope.business_scope || []).join("、") || "未提供");
+    const sample = scope.sample_scope || {};
+    reportLine(s3, "样本范围", `候选条目 ${sample.candidate_rows ?? "未统计"}；深查 ${sample.verified ?? "未统计"}；去重 ${sample.deduped ?? "未统计"}；降级 ${sample.degraded ?? "未统计"}`);
+    const defs = scope.indicator_definitions || {};
+    Object.keys(defs).forEach((key) => reportLine(s3, `指标 ${key}`, defs[key]));
+    reportLine(s3, "统计口径", scope.statistics_scope);
+
+    const s4 = reportSection(root, "4. 核心信息总结：事实与观点分开");
+    reportLine(s4, "事实说明", core.fact_opinion_note);
+    const changes = core.changes && typeof core.changes === "object" ? core.changes : {};
+    if (Object.keys(changes).length) {
+      reportLine(s4, "与上一轮主要变化",
+        `基准轮次 ${changes.prev_scan_id ?? "未提供"}；候选 ${changes.candidates_delta ?? "未统计"}；`
+        + `深查 ${changes.verified_delta ?? "未统计"}；降级 ${changes.degraded_delta ?? "未统计"}`);
+    } else {
+      reportLine(s4, "与上一轮主要变化", "未提供上一轮基准");
+    }
+    (Array.isArray(core.topics) ? core.topics : []).forEach((topic) => {
+      const block = document.createElement("div");
+      const h = document.createElement("h4"); h.textContent = topic.query || "未命名话题";
+      block.appendChild(h);
+      const metrics = topic.metrics && typeof topic.metrics === "object" ? topic.metrics : {};
+      const riskLabels = {notice: "关注", suspect: "疑似", high: "高危", urgent: "紧急"};
+      const risk = riskLabels[metrics.max_risk_level] || metrics.max_risk_level || "未提供";
+      reportLine(block, "核心数据",
+        `E=${metrics.e ?? "未提供"}；环比=${metrics.growth_percent === "未提供"
+          ? "未提供" : `${metrics.growth_percent ?? "未提供"}%`}；候选 ${metrics.candidates ?? "未统计"} 条；`
+        + `深查 ${metrics.verified ?? "未统计"} 条；最高风险 ${risk}；`+
+        `风险分布 ${JSON.stringify(metrics.risk_distribution || {})}`);
+      reportList(block, "来源记录（非独立核验）", topic.facts, (fact) => {
+        const f = fact || {};
+        return `${f.entry_id == null ? "未落库条目" : `E${f.entry_id}`}｜${f.title || "未提供"}｜${f.source_domain || "未提供"}｜${f.discovered_at || "未提供"}｜${f.snippet || "未提供"}｜深查：${f.deep_check_label || "未提供"}`;
+      });
+      reportList(block, "观点/解释", llmStatus === "ok" ? topic.opinions : [],
+        (x) => `${x.text || ""}${x.entry_ids && x.entry_ids.length ? `（条目 ${x.entry_ids.join("、")}）` : ""}`);
+      s4.appendChild(block);
+    });
+    if (llmStatus !== "ok") reportLine(s4, "观点/解释", `本轮未生成叙述性内容（${statusText}）`);
+
+    const s5 = reportSection(root, "5. 分析洞察");
+    (Array.isArray(insight.topics) ? insight.topics : []).forEach((topic) => {
+      const block = document.createElement("div");
+      const h = document.createElement("h4"); h.textContent = topic.query || "未命名话题";
+      block.appendChild(h);
+      if (llmStatus === "ok") {
+        [["趋势", "trends"], ["对比", "comparisons"], ["原因", "causes"],
+          ["影响", "impacts"], ["问题", "problems"], ["机会", "opportunities"]]
+          .forEach(([label, key]) => reportList(block, label, topic[key],
+            (x) => `${x.text || ""}${x.entry_ids && x.entry_ids.length ? `（条目 ${x.entry_ids.join("、")}）` : ""}`));
+      } else reportLine(block, "分析状态", `本轮未生成叙述性内容（${statusText}）`);
+      s5.appendChild(block);
+    });
+
+    const s6 = reportSection(root, "6. 风险与局限");
+    reportLine(s6, "风险分布", JSON.stringify(limits.risk_distribution || {}));
+    reportList(s6, "数据缺口", limits.data_gaps);
+    reportLine(s6, "样本偏差", limits.sample_bias);
+    reportList(s6, "口径限制", limits.scope_limitations);
+    reportLine(s6, "不确定性", limits.uncertainty);
+    reportList(s6, "后续跟踪事项", limits.followups || payload.followups);
+    return true;
   }
 
   /* 报告加载失败：在 #platformReport 位置出失败行（renderLoadErrorRow 同款，
@@ -1069,6 +1266,7 @@
     const llmStatus = String(report.llm_status || "");
     const narrativeOk = llmStatus === "ok";    // 非 ok：叙事四区强制隐藏
     const statusText = LLM_STATUS_TEXT[llmStatus] || llmStatus || "状态未知";
+    const hasSections = renderReportSections(payload, llmStatus, statusText);
 
     /* 标题 / 摘要：代码兜底字段，llm_status 非 ok 也照显 */
     const titleEl = $("#platformReportTitle");
@@ -1077,8 +1275,15 @@
     const summaryText = String(payload.summary || "").trim();
     if (summaryEl) {
       summaryEl.textContent = summaryText;
-      summaryEl.classList.toggle("hidden", !summaryText);
+      summaryEl.classList.toggle("hidden", hasSections || !summaryText);
     }
+    /* 旧的平铺字段保留兼容；若有六模块 sections，则以话题分组的新结构为主，
+       隐藏旧平铺渲染，避免把不同话题的分析重新混在一起。 */
+    ["#platformReportTopics", "#platformReportAnalysis", "#platformReportRisks",
+      "#platformReportFollowups"].forEach((selector) => {
+      const el = $(selector);
+      if (el) el.classList.toggle("hidden", hasSections);
+    });
 
     /* 话题要点：每个监控词一条 LLM 整理note；非 ok 或无内容 → 整区隐藏 */
     const topicsBox = $("#platformReportTopics");

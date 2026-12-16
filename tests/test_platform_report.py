@@ -25,7 +25,7 @@ from mylocalai.platform.report.pipeline import (  # noqa: E402
 #: payload 冻结键（契约）
 PAYLOAD_KEYS = {"scan_id", "as_of", "scan_status", "llm_status", "title", "summary",
                 "counts", "topic_stats", "highlights", "changes", "topic_notes",
-                "analysis", "risks", "followups", "gaps", "errors"}
+                "analysis", "risks", "followups", "gaps", "errors", "sections"}
 
 #: 一份合法的 LLM 返回（键名锁定契约）
 GOOD_LLM = {
@@ -37,6 +37,13 @@ GOOD_LLM = {
                   "entry_ids": [101, 102]}],
     "risks": "高危与紧急条目集中在技术领域，建议持续观察档位变化。",
     "followups": ["继续观察话题A的热度变化", "补充权威信源交叉验证"],
+    "topic_reports": [{
+        "query": "话题A", "conclusion": "话题A出现多条候选，需继续观察。",
+        "key_findings": [{"text": "多条条目涉及同一监控话题", "entry_ids": [101, 102]}],
+        "opinions": [{"text": "当前样本可用于继续观察", "entry_ids": [101]}],
+        "trends": ["热度环比上升"], "comparisons": [], "causes": [],
+        "impacts": [], "problems": [], "opportunities": [], "entry_ids": [101, 102],
+    }],
 }
 
 #: runner 记账（六条候选、四条已深查、一条跨轮去重、零降级）
@@ -230,12 +237,24 @@ class TestNarrateOk(unittest.TestCase):
         self.assertEqual(len(stub.calls), 1)
         system, user = stub.calls[0]
         self.assertIn("patrol-report", system)
-        self.assertIn("entry_ids/query 只能来自传入清单", system)
+        self.assertIn("entry_ids 只能来自对应话题传入条目", system)
         self.assertIn("监控词清单：", user)
         self.assertIn("计数：", user)
         self.assertIn("条目清单", user)
         self.assertIn("[E101]", user)
         self.assertIn("深查：存疑待核实(42)", user)
+        self.assertIn("【话题：话题A】", user)
+        sections = payload["sections"]
+        self.assertEqual(set(sections), {"basic_info", "executive_summary",
+                                         "scope_methodology", "core_information",
+                                         "insights", "risks_limitations"})
+        self.assertEqual(sections["basic_info"]["topics"], ["话题A"])
+        self.assertEqual(sections["core_information"]["topics"][0]["query"], "话题A")
+        self.assertIn("来源条目记录", sections["core_information"]["topics"][0]["facts"][0]["source_note"])
+        self.assertEqual(sections["core_information"]["topics"][0]["opinions"][0]["text"],
+                         "当前样本可用于继续观察")
+        self.assertEqual(sections["insights"]["topics"][0]["trends"][0]["text"],
+                         "热度环比上升")
 
     def test_unknown_entry_id_removed_with_error(self):
         obj = dict(GOOD_LLM)
@@ -253,6 +272,83 @@ class TestNarrateOk(unittest.TestCase):
         self.assertEqual(payload["topic_notes"], [])
         self.assertTrue(any(e["category"] == "unknown_query"
                             for e in payload["errors"]))
+
+    def test_topic_reports_separate_topics_and_scope_entry_ids(self):
+        queries = [_query(id=1, query="话题A"),
+                   _query(id=2, query="话题B", e=21, growth=8.5, candidates=1)]
+        entries = [_entry(id=101, query_id=1, title="A信息", domain="a.example"),
+                   _entry(id=202, query_id=2, title="B信息", domain="b.example",
+                          risk_level="urgent")]
+        obj = dict(GOOD_LLM)
+        obj["topic_reports"] = [
+            {"query": "话题A", "conclusion": "A观察", "entry_ids": [101, 202],
+             "key_findings": [{"text": "A发现", "entry_ids": [101, 202]}]},
+            {"query": "话题B", "conclusion": "B观察", "entry_ids": [202],
+             "key_findings": [{"text": "B发现", "entry_ids": [202]}]},
+        ]
+        payload, stub = _run(entries=entries, queries=queries, llm=StubLLM(obj=obj),
+                             prev_scan={"id": 6, "candidates": 1,
+                                        "verified": 0, "degraded": 1})
+        sections = payload["sections"]
+        core = sections["core_information"]["topics"]
+        self.assertEqual([t["query"] for t in core], ["话题A", "话题B"])
+        self.assertEqual([f["title"] for f in core[0]["facts"]], ["A信息"])
+        self.assertEqual([f["title"] for f in core[1]["facts"]], ["B信息"])
+        self.assertEqual(core[0]["metrics"], {
+            "e": 55.0, "growth_percent": 25.0, "candidates": 6, "verified": 1,
+            "max_risk_level": "suspect",
+            "risk_distribution": {"notice": 0, "suspect": 1, "high": 0, "urgent": 0},
+        })
+        self.assertEqual(core[1]["metrics"]["growth_percent"], 8.5)
+        self.assertEqual(core[1]["metrics"]["max_risk_level"], "urgent")
+        self.assertEqual(sections["core_information"]["changes"], {
+            "prev_scan_id": 6, "candidates_delta": 5,
+            "verified_delta": 4, "degraded_delta": -1,
+        })
+        self.assertEqual(sections["executive_summary"]["core_conclusions"], [
+            {"query": "话题A", "text": "A观察", "entry_ids": [101]},
+            {"query": "话题B", "text": "B观察", "entry_ids": [202]},
+        ])
+        self.assertTrue(any(e["category"] == "unknown_entry_id" for e in payload["errors"]))
+        user = stub.calls[0][1]
+        self.assertLess(user.index("【话题：话题A】"), user.index("[E101]"))
+        self.assertLess(user.index("【话题：话题B】"), user.index("[E202]"))
+
+    def test_report_sections_missing_scope_is_explicit(self):
+        payload, _ = _run(entries=[_entry(id=1, domain="", discovered_at="",
+                                          e_score=None, e_prev=None)],
+                          queries=[_query(e=None, growth=None, candidates=None)],
+                          llm=StubLLM(obj=None, err="model unavailable"))
+        sections = payload["sections"]
+        self.assertEqual(sections["scope_methodology"]["sources"], ["未提供"])
+        self.assertEqual(sections["scope_methodology"]["time_range"],
+                         {"start": "未提供", "end": "未提供"})
+        self.assertIn("未提供", " ".join(sections["risks_limitations"]["scope_limitations"]))
+        metrics = sections["core_information"]["topics"][0]["metrics"]
+        self.assertEqual(metrics["e"], "未提供")
+        self.assertEqual(metrics["growth_percent"], "未提供")
+        self.assertEqual(payload["llm_status"], "unavailable")
+
+    def test_time_range_uses_iso_instants_not_lexical_order(self):
+        entries = [_entry(id=1, discovered_at="2026-01-01T10:00:00+05:00"),
+                   _entry(id=2, discovered_at="2026-01-01T06:00:00Z")]
+        payload, _ = _run(entries=entries)
+        self.assertEqual(payload["sections"]["scope_methodology"]["time_range"],
+                         {"start": "2026-01-01T10:00:00+05:00",
+                          "end": "2026-01-01T06:00:00Z"})
+
+    def test_time_range_invalid_or_mixed_timezone_is_unavailable(self):
+        for timestamps in (("not-a-date", "2026-01-01T06:00:00Z"),
+                           ("2026-01-01T06:00:00", "2026-01-01T06:00:00Z")):
+            with self.subTest(timestamps=timestamps):
+                entries = [_entry(id=i + 1, discovered_at=stamp)
+                           for i, stamp in enumerate(timestamps)]
+                payload, _ = _run(entries=entries)
+                sections = payload["sections"]
+                self.assertEqual(sections["scope_methodology"]["time_range"],
+                                 {"start": "未提供", "end": "未提供"})
+                self.assertTrue(any("时间范围未提供" in item
+                                    for item in sections["risks_limitations"]["scope_limitations"]))
 
     def test_entry_without_id_placeholder_not_whitelisted(self):
         entries = [_entry(id=101, title="落库条目"), _entry(title="未落库条目")]
@@ -439,7 +535,7 @@ class TestUserTextCaps(unittest.TestCase):
         self.assertEqual(len(entry_lines), 2)
         for line in entry_lines:
             self.assertLessEqual(len(line), 60)
-        self.assertIn("（仅展示前 2 条，共 6 条）", user)
+        self.assertIn("（仅展示前 2 条，共 6 条；未展示条目不得推断）", user)
 
 
 class TestBadInputs(unittest.TestCase):
@@ -482,6 +578,8 @@ class TestBadInputs(unittest.TestCase):
     def test_bad_prev_scan(self):
         payload, _ = _run(prev_scan="上一轮")
         self.assertEqual(payload["changes"], {})
+        self.assertIn("sections", payload)
+        self.assertEqual(payload["sections"]["basic_info"]["topics"], ["话题A"])
         self.assertTrue(any(e["category"] == "bad_prev_scan" for e in payload["errors"]))
 
     def test_warnings_merged_into_gaps(self):
