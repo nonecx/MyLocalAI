@@ -11,7 +11,7 @@
        推理等级档位 + 排序）+ 添加模型 / 保存模型目录 / 获取可用模型 / 恢复默认模型；
        规格 §8.4：**新建提供方那一屏也要有模型目录**——表单 + 模型目录 + 发现结果
        一起渲染，模型草稿先留在 state.models，保存提供方时才逐条落盘；
-     - 隐私与授权：外部处理总开关 + 提供方勾选清单 + 保存（PUT
+     - 隐私与授权：外部处理总开关 + 内置联网服务/模型提供方授权清单 + 保存（PUT
        /api/privacy/preferences 完整载荷，save_enabled / retention_days 按
        GET 到的原值回传），保存后立即生效、无需重启服务；
      - 所有 HTTP 路径集中在 SETTINGS_API，与 web/models_api.py 逐条对应，
@@ -61,6 +61,15 @@
     external_cache: "外部缓存",
     results: "分析结果",
   };
+
+  /* 联网检索与网页读取不是模型提供方，但分别有独立的外发授权闸。
+     把它们显式列在隐私面板中，避免「功能报未授权、设置里却找不到」的死路。 */
+  const BUILTIN_EXTERNAL_SERVICES = [
+    { id: "public-search", display_name: "公开网页搜索",
+      description: "允许将检索词发送到公开搜索服务。" },
+    { id: "public-web", display_name: "公开网页读取",
+      description: "允许读取搜索结果中的公开网页正文。" },
+  ];
 
   /* HTTP 状态码 → 中文动作说明：具体原因由后端 detail 原文补充，这里只说"哪一步失败了" */
   const STATUS_LEAD = {
@@ -1487,8 +1496,8 @@
     const section = el("section", "settings-section");
     section.appendChild(el("h3", null, "隐私与授权"));
     section.appendChild(el("p", "settings-hint",
-      "「获取可用模型」会真的向提供方发一次 HTTP 请求，因此受隐私偏好里的「外部处理授权」约束："
-      + "被拒绝时后端直接回 403 且不发出请求；localhost / 127.0.0.1 / ::1 视为本地、自动放行。"));
+      "联网检索、读取公开网页和「获取可用模型」都会产生外发请求，分别按下方服务授权控制；"
+      + "被拒绝时后端不会发出请求。localhost / 127.0.0.1 / ::1 的模型提供方视为本地、自动放行。"));
     const link = el("a", "settings-link", "查看当前隐私偏好（JSON，只读）");
     link.href = SETTINGS_API.privacyPreferences;
     link.target = "_blank";
@@ -1540,22 +1549,15 @@
     toggleGroup.appendChild(toggleLabel);
     section.appendChild(toggleGroup);
     section.appendChild(el("p", "settings-hint",
-      "总开关关闭时下方提供方全部禁用并清空勾选（后端不允许「开关关着还授权提供方」）；"
-      + "打开并勾选后，该提供方的「获取可用模型」等外发请求才被放行。"));
+      "总开关关闭时下方授权全部禁用并清空勾选（后端不允许「开关关着还授权提供方」）；"
+      + "打开后，请只勾选你愿意使用的外发服务。"));
 
-    /* ② 提供方勾选清单（display_name + id；总开关关闭时禁用并清空） */
-    section.appendChild(el("div", "settings-field-label", "允许外发的提供方"));
-    const list = el("ul", "settings-discover-list");
+    /* ② 内置联网能力与模型提供方分别列出；后端用这些固定 ID 做独立授权检查。 */
     const boxes = [];
-    const providers = state.data && Array.isArray(state.data.providers) ? state.data.providers : [];
-    if (!providers.length) {
-      list.appendChild(el("li", "settings-empty", "还没有提供方：请先在「模型」页添加提供方，再回来勾选。"));
-    }
-    providers.forEach((provider) => {
+    const appendConsentOption = (provider, list) => {
       const item = el("li", "settings-discover-item");
       const cb = checkboxInput(draft.providers.indexOf(String(provider.id)) >= 0);
       cb.disabled = !draft.enabled;
-      boxes.push(cb);
       cb.addEventListener("change", () => {
         const pid = String(provider.id);
         if (cb.checked) {
@@ -1569,9 +1571,30 @@
       label.appendChild(el("span", "settings-discover-id", provider.display_name || provider.id || "未知"));
       label.appendChild(el("span", "settings-discover-owner", provider.id || "未知"));
       item.appendChild(label);
+      if (provider.description) {
+        item.appendChild(el("p", "settings-hint", provider.description));
+      }
       list.appendChild(item);
+      return cb;
+    };
+
+    section.appendChild(el("div", "settings-field-label", "内置联网服务"));
+    const servicesList = el("ul", "settings-discover-list");
+    BUILTIN_EXTERNAL_SERVICES.forEach((service) => {
+      boxes.push(appendConsentOption(service, servicesList));
     });
-    section.appendChild(list);
+    section.appendChild(servicesList);
+
+    section.appendChild(el("div", "settings-field-label", "模型提供方"));
+    const providerList = el("ul", "settings-discover-list");
+    const modelProviders = state.data && Array.isArray(state.data.providers) ? state.data.providers : [];
+    if (!modelProviders.length) {
+      providerList.appendChild(el("li", "settings-empty", "还没有模型提供方：请先在「模型」页添加提供方，再回来勾选。"));
+    }
+    modelProviders.forEach((provider) => {
+      boxes.push(appendConsentOption(provider, providerList));
+    });
+    section.appendChild(providerList);
 
     toggle.addEventListener("change", () => {
       draft.enabled = toggle.checked;

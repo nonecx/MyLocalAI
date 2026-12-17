@@ -139,9 +139,11 @@ cp .env.example .env        # Windows PowerShell: Copy-Item .env.example .env
 
 # 2b. 首次运行授权（默认 fail-closed，不授权就不落盘、不外发）
 #     保存三类数据 + 授权外部提供方，均在 data/privacy_preferences.json（不入库，见下）
-#     网页端：顶栏「设置」→「隐私与授权」→ 开「允许外部处理」总开关、勾选提供方
-#     →「保存隐私授权」；保存后立即生效、无需重启服务；localhost / 127.0.0.1 / ::1
-#     的提供方视为本地、自动放行；数据保留三项本期不在面板里改（保存时原值回传）
+#     网页端：顶栏「设置」→「隐私与授权」→ 开「允许外部处理」总开关；在「内置联网服务」
+#     中分别授权「公开网页搜索」(public-search) 和「公开网页读取」(public-web)，需要外部模型时
+#     再在「模型提供方」中勾选对应项 →「保存隐私授权」；保存后立即生效、无需重启服务；
+#     localhost / 127.0.0.1 / ::1 的提供方视为本地、自动放行；数据保留三项本期不在面板里改
+#     （保存时原值回传）
 #     GET  /api/privacy/preferences   查看当前授权
 #     PUT  /api/privacy/preferences   设置（面板保存走这条；也可 curl 直调）
 #     数据保存三类开关（results / raw_input / external_cache）与保留天数在同一个 JSON 里：
@@ -487,7 +489,7 @@ scripts\ci.cmd
 .venv/Scripts/python.exe tests/rumor_agent_e2e.py --out .tmp/verify/out
 ```
 
-离线套件共 3154 个用例（unittest discover 全量；2026-12-16 实测；本轮包含 `tests/test_search_telemetry.py` 4 个 observer 专项用例及研究流水线 68/68 定向通过；全量运行结果见下方说明；此前 3130 为旧计数）。新增模型设置自定义提供方恢复提示回归测试于 2026-12-15 实测；2026-12-14 主张适配/资料收集覆盖回归分支实测
+离线套件共 3155 个用例（unittest discover 全量；2026-12-17 实测；本轮包含 `tests/test_search_telemetry.py` 4 个 observer 专项用例及研究流水线 68/68 定向通过；全量运行结果见下方说明；此前 3130 为旧计数）。新增模型设置自定义提供方恢复提示回归测试于 2026-12-15 实测；2026-12-14 主张适配/资料收集覆盖回归分支实测
 （该 3069 项基线已含 +17 例：批次降级聚合、监测 0 结果 quality、started_at、证据 domain 双兜底）；2026-12-07 第三轮体验修复后实测
 （+22 例：`tests/test_ux_round2_health_fix.py` 健康可达性、`test_ux_round2_small_fixes.py`
 隐私中文 400 与模型配置 GET→PUT 回环、`test_ux_round2_data_fixes.py` 批次 as_of/监测 0 结果解释/

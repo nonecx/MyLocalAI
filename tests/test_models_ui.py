@@ -878,6 +878,20 @@ class SettingsPrivacyPanelTest(unittest.TestCase):
         self.assertTrue(_has(joined, "checkboxInput("),
                         "隐私面板没有任何可勾选控件：说明仍然只是只读说明页")
 
+    def test_privacy_panel_exposes_builtin_search_and_page_read_consents(self):
+        """内置联网服务必须可在面板单独授权，不能只显示模型提供方。"""
+        body = _function_body(self.js, "buildPrivacyPane")
+        self.assertTrue(body, "settings.js 里没有 buildPrivacyPane")
+        for service_id in ("public-search", "public-web"):
+            self.assertIn(service_id, self.js,
+                          f"隐私面板缺少内置联网授权项：{service_id}")
+        self.assertIn("公开网页搜索", self.js)
+        self.assertIn("公开网页读取", self.js)
+        self.assertIn("内置联网服务", body)
+        self.assertIn("模型提供方", body)
+        self.assertIn("boxes.push(appendConsentOption(service, servicesList))", body,
+                      "内置服务授权项没有接入统一开关和保存状态")
+
     def test_privacy_pane_is_operable(self):
         """「隐私与授权」面板可操作：总开关 + 提供方勾选 + 保存（PUT 完整载荷）。
 
@@ -895,8 +909,8 @@ class SettingsPrivacyPanelTest(unittest.TestCase):
                       "隐私面板应 GET /api/privacy/preferences 取当前偏好")
         self.assertIn("state.privacy = null;", js, "打开弹层应重置缓存以重新拉取偏好")
         # ② 控件特征：总开关 / 提供方清单 / 保存按钮
-        for text in ("允许外部处理（外发请求）", "允许外发的提供方", "保存隐私授权",
-                     "正在载入隐私偏好…", "还没有提供方：请先在「模型」页添加提供方"):
+        for text in ("允许外部处理（外发请求）", "内置联网服务", "模型提供方", "保存隐私授权",
+                     "正在载入隐私偏好…", "还没有模型提供方：请先在「模型」页添加提供方"):
             self.assertIn(text, js, f"隐私面板缺少控件/提示文案：{text}")
         self.assertIn('toggle.id = "settingsPrivacyExternalToggle"', js)
         self.assertIn("cb.disabled = !draft.enabled;", js, "总开关关闭时提供方勾选框应禁用")
