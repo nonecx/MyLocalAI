@@ -98,6 +98,7 @@ DEFAULT_MAX_CHARS = 4000
 _CANCEL_POLL_S = 0.1
 
 _CANCEL_REASON = "分析已取消（用户中断）"
+_DEADLINE_UNSET = object()
 
 
 def _cancelled(cancel_check: Optional[Callable[[], bool]]) -> bool:
@@ -211,8 +212,9 @@ class RumorAgent:
 
     # ------------------------------------------------------------------ #
     def _run_with_deadline(self, state: AnalysisState,
-                           cancel_check: Optional[Callable[[], bool]] = None,
-                           usage_totals: Optional[Dict[str, int]] = None):
+                            cancel_check: Optional[Callable[[], bool]] = None,
+                            usage_totals: Optional[Dict[str, int]] = None,
+                            deadline_s: Optional[float] = DEFAULT_DEADLINE_S):
         """在后台线程里跑 Agent，主线程最多等 deadline_s 秒。
 
         超时时：
@@ -246,19 +248,23 @@ class RumorAgent:
         thread = threading.Thread(target=lambda: (worker(), done.set()),
                                   name="rumor-agent", daemon=True)
         thread.start()
-        if cancel_check is None:
-            if not done.wait(timeout=self.deadline_s):
-                state.cancel(f"Agent 超过总时限 {self.deadline_s:g}s")
-                return None, "timeout", f"Agent 超过总时限 {self.deadline_s:g}s"
+        if deadline_s is None and cancel_check is None:
+            done.wait()
+        elif cancel_check is None:
+            if not done.wait(timeout=deadline_s):
+                state.cancel(f"Agent 超过总时限 {deadline_s:g}s")
+                return None, "timeout", f"Agent 超过总时限 {deadline_s:g}s"
         else:
-            deadline_at = time.monotonic() + self.deadline_s
-            while not done.wait(timeout=min(_CANCEL_POLL_S, max(self.deadline_s, 0.001))):
+            deadline_at = (time.monotonic() + deadline_s
+                           if deadline_s is not None else None)
+            while not done.wait(timeout=_CANCEL_POLL_S if deadline_s is None else
+                                min(_CANCEL_POLL_S, max(deadline_s, 0.001))):
                 if _cancelled(cancel_check):
                     state.cancel(_CANCEL_REASON)
                     return None, "cancelled", _CANCEL_REASON
-                if time.monotonic() >= deadline_at:
-                    state.cancel(f"Agent 超过总时限 {self.deadline_s:g}s")
-                    return None, "timeout", f"Agent 超过总时限 {self.deadline_s:g}s"
+                if deadline_at is not None and time.monotonic() >= deadline_at:
+                    state.cancel(f"Agent 超过总时限 {deadline_s:g}s")
+                    return None, "timeout", f"Agent 超过总时限 {deadline_s:g}s"
         if box.get("error"):
             return None, "pipeline", box["error"]
         return box.get("trace"), "agent", ""
@@ -266,7 +272,8 @@ class RumorAgent:
     # ------------------------------------------------------------------ #
     def analyze(self, text: str,
                 cancel_check: Optional[Callable[[], bool]] = None,
-                state: Optional[AnalysisState] = None) -> Dict[str, Any]:
+                state: Optional[AnalysisState] = None,
+                deadline_override: Any = _DEADLINE_UNSET) -> Dict[str, Any]:
         """全链路分析。cancel_check（可选，§5.3 协作取消）：分析期间被轮询，命中即
         停止开算新组件并提前收尾——返回已完成组件的降级结论（mode="cancelled"）。
         不传时行为与无此参数时逐位一致。
@@ -299,7 +306,11 @@ class RumorAgent:
 
         # 整个分析（含 Agent 调度与补算）共用一个总预算：下游每次 LLM 调用都遵守它，
         # 上游挂掉时不会一轮轮等满超时（原实现单次 /api/analyze 最差 515.8s）。
-        with llm_cache.deadline_scope(self.deadline_s):
+        deadline_s = (self.deadline_s if deadline_override is _DEADLINE_UNSET
+                      else deadline_override)
+        if deadline_s is not None:
+            deadline_s = max(0.0, float(deadline_s))
+        with llm_cache.deadline_scope(deadline_s):
             # N10：本线程的用量累积器就是"这次分析"的账。Agent 主线程与组件补算线程
             # 都是子线程，会 attach 到它上面，保证一次分析里所有 llm_client 调用都
             # 记回发起回合（否则子线程的调用丢账，批次/工具段成本会显示 0）。
@@ -312,7 +323,7 @@ class RumorAgent:
                 mode, agent_error = "pipeline", "大模型不可用（未配置密钥或未安装 langchain-openai）"
             else:
                 result, mode, agent_error = self._run_with_deadline(
-                    state, cancel_check, usage_totals)
+                    state, cancel_check, usage_totals, deadline_s)
                 if result is not None:
                     trace = result
 

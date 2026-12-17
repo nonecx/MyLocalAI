@@ -25,6 +25,7 @@ from mylocalai.dossier.service import DossierService  # noqa: E402
 from mylocalai.dossier.store import DossierStore  # noqa: E402
 from mylocalai.llm import llm_client, model_registry  # noqa: E402  测试隔离用（见 setUp）
 from mylocalai.platform.candidates import FeedCandidate  # noqa: E402
+from mylocalai.platform import runner as runner_mod  # noqa: E402
 from mylocalai.platform.runner import PlatformRunner  # noqa: E402
 from mylocalai.platform.sources import (PatrolSourceProvider,  # noqa: E402
                                         ProviderResult)
@@ -33,6 +34,7 @@ from mylocalai.platform.store import PlatformStore  # noqa: E402
 TEST_RULES = {
     "enabled": True,
     "scan_interval_s": 900,
+    "scan_deadline_s": 300,
     "max_queries_per_scan": 5,
     "max_candidates_per_query": 8,
     "screen": {"heat_screen_e": 40},
@@ -338,6 +340,46 @@ class TestTwoStageFlow(_RunnerTestBase):
 
 
 class TestDegradeAndCancel(_RunnerTestBase):
+    def test_scan_deadline_stops_after_current_provider_and_marks_partial(self):
+        """fake monotonic clock: provider finishing past budget blocks further work."""
+        class Clock:
+            now = 10.0
+
+            @classmethod
+            def monotonic(cls):
+                return cls.now
+
+            @staticmethod
+            def perf_counter():
+                return 0.0
+
+        class FastProvider(StubProvider):
+            def discover(self, query, k, query_id=None):
+                self.calls += 1
+                return ProviderResult(candidates=[_cand(
+                    "巡查预算内候选", "https://news.example.com/first"), _cand(
+                    "预算后不应处理", "https://news.example.com/second")])
+
+        provider = FastProvider()
+        runner = self._runner(providers=[provider])
+        runner.rules["scan_deadline_s"] = 1.0
+        original_process = runner._process_candidate
+
+        def process_then_advance(*args, **kwargs):
+            original_process(*args, **kwargs)
+            Clock.now += 2.0
+
+        with mock.patch.object(runner_mod, "time", new=Clock):
+            with mock.patch.object(runner, "_process_candidate",
+                                   side_effect=process_then_advance):
+                summary = runner.scan(queries=["话题"])
+        self.assertEqual(provider.calls, 1)
+        self.assertEqual(summary["status"], "partial")
+        self.assertEqual(len(summary["entries"]), 1)  # 已完成项保留
+        self.assertTrue(summary["entries"][0]["url"].endswith("/first"))
+        self.assertIn({"stage": "scan", "code": "scan_deadline_exhausted"},
+                      summary["failures"])
+
     def test_agent_failure_marks_verify_failed_without_verdict(self):
         provider = StubProvider([_cand("热门话题", "https://news.example.com/1",
                                        snippet="阅读量 1200万")])
@@ -347,6 +389,9 @@ class TestDegradeAndCancel(_RunnerTestBase):
         self.assertEqual(entry["status"], "verify_failed")
         self.assertEqual(entry["deep_status"], "failed")
         self.assertEqual(entry["deep_reason"], "analysis_exception")
+        self.assertEqual(summary["status"], "partial")
+        self.assertIn({"stage": "verification", "code": "analysis_exception"},
+                      summary["failures"])
         self.assertEqual(entry["verdict_label"], "")     # 不编 verdict
         self.assertNotIn("引擎炸了", " ".join(summary["warnings"]))
         self.assertGreaterEqual(summary["counters"]["degraded"], 1)
@@ -377,6 +422,26 @@ class TestDegradeAndCancel(_RunnerTestBase):
         self.assertEqual(entry["deep_status"], "degraded")
         self.assertEqual(entry["deep_reason"], "analysis_degraded")
 
+    def test_cancel_check_reaches_agent_analysis_during_unlimited_scan(self):
+        provider = StubProvider([_cand("热门话题", "https://news.example.com/cancel",
+                                       snippet="阅读量 1200万")])
+        runner = self._runner(providers=[provider], agent=StubAgent())
+        check = lambda: False
+        seen = []
+        original = runner_mod._analyze_with_optional_unlimited_deadline
+
+        def capture(agent, text, **kwargs):
+            seen.append(kwargs.get("cancel_check"))
+            return original(agent, text, **kwargs)
+
+        with mock.patch.object(runner_mod,
+                               "_analyze_with_optional_unlimited_deadline",
+                               side_effect=capture):
+            summary = runner.scan(queries=["热门"], cancel_check=check,
+                                 unlimited_deep_verify=True)
+        self.assertEqual(summary["counters"]["verified"], 1)
+        self.assertEqual(seen, [check])
+
     def test_agent_error_without_verdict_marks_failed(self):
         provider = StubProvider([_cand("热门话题", "https://news.example.com/1",
                                        snippet="阅读量 1200万")])
@@ -397,6 +462,30 @@ class TestDegradeAndCancel(_RunnerTestBase):
         summary = runner.scan(queries=["话题"])
         self.assertGreaterEqual(summary["counters"]["degraded"], 1)
         self.assertTrue(any("降级" in w for w in summary["warnings"]))
+        self.assertEqual(summary["status"], "partial")
+        self.assertIn({"stage": "provider", "code": "captcha", "query_id": 1,
+                       "provider": "stub"}, summary["failures"])
+
+    def test_provider_degradation_with_candidates_is_partial(self):
+        """来源仍有候选但部分失败：可保留结果，同时不能报完整成功。"""
+        provider = StubProvider([_cand("一般话题", "https://news.example.com/1")],
+                                degraded=True, error="source_timeout: https://private.invalid")
+        runner = self._runner(providers=[provider])
+        summary = runner.scan(queries=["话题"])
+        self.assertEqual(len(summary["entries"]), 1)
+        self.assertEqual(summary["status"], "partial")
+        self.assertIn({"stage": "provider", "code": "source_timeout", "query_id": 1,
+                       "provider": "stub"}, summary["failures"])
+        self.assertNotIn("private.invalid", str(summary["failures"]))
+
+    def test_query_exception_is_classified_and_partial(self):
+        provider = StubProvider()
+        provider.discover = mock.Mock(side_effect=RuntimeError("sensitive detail"))
+        runner = self._runner(providers=[provider])
+        summary = runner.scan(queries=["话题"])
+        self.assertEqual(summary["status"], "partial")
+        self.assertEqual(summary["failures"], [
+            {"stage": "query", "code": "query_processing_failed", "query_id": 1}])
 
     def test_cancel_stops_and_keeps_completed(self):
         cands = [_cand(f"热门 {i}", f"https://news.example.com/{i}") for i in range(3)]

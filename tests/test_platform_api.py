@@ -93,13 +93,16 @@ class StubScheduler:
         self._started = started
         self.triggers = 0
         self.query_ids = []
+        self.unlimited_seen = []
 
     def status(self):
         return dict(self._status)
 
-    def trigger_async(self, queries=None, query_ids=None):
+    def trigger_async(self, queries=None, query_ids=None,
+                      unlimited_deep_verify=False):
         self.triggers += 1
         self.query_ids.append(list(query_ids) if query_ids is not None else None)
+        self.unlimited_seen.append(bool(unlimited_deep_verify))
         return self._started
 
 

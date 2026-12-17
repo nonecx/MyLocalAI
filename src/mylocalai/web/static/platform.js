@@ -1546,12 +1546,17 @@
   }
 
   async function triggerScan() {
+    const unlimitedDeepVerify = !!$("#platformUnlimitedDeepVerify")?.checked;
     let resp;
     const selectedTopic = $("#platformScanTopic")?.value || "";
     const scanOptions = { method: "POST" };
-    if (selectedTopic) {
+    const payload = { unlimited_deep_verify: unlimitedDeepVerify };
+    if (selectedTopic) payload.query_id = Number(selectedTopic);
+    if (selectedTopic || unlimitedDeepVerify) {
       scanOptions.headers = { "Content-Type": "application/json" };
-      scanOptions.body = JSON.stringify({ query_id: Number(selectedTopic) });
+      scanOptions.body = (selectedTopic && !unlimitedDeepVerify)
+        ? JSON.stringify({ query_id: Number(selectedTopic) })
+        : JSON.stringify(payload);
     }
     try {
       resp = await fetch(PLATFORM_API.scan, scanOptions);

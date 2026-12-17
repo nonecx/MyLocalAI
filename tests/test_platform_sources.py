@@ -16,6 +16,7 @@ sys.path.insert(0, str(ROOT))
 from mylocalai.platform.sources import (PatrolSourceProvider,  # noqa: E402
                                         RssDiscoveryProvider,
                                         SearchDiscoveryProvider,
+                                        discovery_deadline,
                                         build_providers)
 from mylocalai.platform.store import PlatformStore  # noqa: E402
 
@@ -220,13 +221,48 @@ class TestSearchProviderAuthGate(unittest.TestCase):
         self.assertEqual(res.candidates, [])
         self.assertTrue(res.degraded)
 
+    def test_search_all_bad_shape_returns_stable_degraded_result(self):
+        """检索适配器返回非对象时转为稳定降级，不让 AttributeError 穿透。"""
+        self._write_prefs(True)
+        with mock.patch.dict("os.environ",
+                             {"MYLOCALAI_PRIVACY_PREFERENCES_PATH": str(self.prefs)}):
+            for bad_shape in (None, [], "unexpected"):
+                with self.subTest(value=bad_shape):
+                    with mock.patch("mylocalai.retrieval.search.search_all",
+                                    return_value=bad_shape):
+                        res = SearchDiscoveryProvider().discover("q", 5)
+                    self.assertEqual(res.candidates, [])
+                    self.assertTrue(res.degraded)
+                    self.assertEqual(res.error, "search_bad_shape")
+
 
 class TestRssProvider(_AuthorizedFetchMixin):
     def _provider(self, feeds=None):
         return RssDiscoveryProvider(feeds if feeds is not None
                                     else [{"name": "测试源",
                                            "url": "https://feed.example.com/rss",
-                                           "enabled": True}])
+                                            "enabled": True}])
+
+    def test_fetch_timeout_is_clamped_to_scan_budget(self):
+        provider = self._provider()
+        outcome = type("FetchResult", (), {"ok": False, "error": "test",
+                                             "body": b"", "url": "https://feed.example.com/rss"})()
+        with mock.patch("mylocalai.platform.sources.time.monotonic", return_value=100.0):
+            with mock.patch("mylocalai.retrieval.search._safe_fetch",
+                            return_value=outcome) as fetch:
+                with discovery_deadline(101.25):
+                    _items, error = provider._fetch_feed("https://feed.example.com/rss")
+        self.assertEqual(error, "test")
+        self.assertEqual(fetch.call_args.kwargs["timeout"], 1.25)
+
+    def test_expired_scan_budget_prevents_network_fetch(self):
+        provider = self._provider()
+        with mock.patch("mylocalai.platform.sources.time.monotonic", return_value=100.0):
+            with mock.patch("mylocalai.retrieval.search._safe_fetch") as fetch:
+                with discovery_deadline(99.0):
+                    _items, error = provider._fetch_feed("https://feed.example.com/rss")
+        self.assertEqual(error, "scan_deadline_exhausted")
+        fetch.assert_not_called()
 
     def test_parse_rss_and_filter_by_query(self):
         with _public_host(), mock.patch("requests.get", return_value=_FakeResp(

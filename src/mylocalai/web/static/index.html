@@ -324,8 +324,12 @@
               <option value="3600" selected>1 小时</option>
               <option value="21600">6 小时</option>
               <option value="86400">24 小时</option>
-            </select>
-          </label>
+           </select>
+         </label>
+        <label class="platform-unlimited-option" title="本轮不受本地深查额度与时限上限约束">
+          <input id="platformUnlimitedDeepVerify" type="checkbox">
+          深查/报告不限预算与时限
+        </label>
           <p id="monError" class="chat-monitor-error hidden" role="alert"></p>
           <div class="chat-monitor-actions">
             <button id="monCreateSubmit" class="btn-primary chat-monitor-submit" type="submit">新建订阅</button>

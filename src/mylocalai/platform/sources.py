@@ -31,7 +31,10 @@
 from __future__ import annotations
 
 import re
+import threading
+import time
 import xml.etree.ElementTree as ET
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -54,6 +57,32 @@ _RSS_MIN_TEXT = 20            # 标题+摘要短于此的条目丢弃（导航/�
 #: 页面抓取上限（page 类巡检源：HTML 带脚本样式，比 RSS 宽一点仍刻意收紧）。
 _PAGE_MAX_BYTES = 600_000
 _PAGE_TIMEOUT = 10
+
+# 当前巡查调用线程的绝对截止时刻。采用 thread-local，避免并行测试或其他
+# provider 调用互相覆盖预算。只能约束本模块负责的 RSS/page 同步 fetch。
+_DISCOVERY_DEADLINE = threading.local()
+
+
+@contextmanager
+def discovery_deadline(deadline_at: Optional[float]):
+    """为当前线程内置 RSS/page 请求设置巡查 deadline（monotonic 秒）。"""
+    previous = getattr(_DISCOVERY_DEADLINE, "at", None)
+    _DISCOVERY_DEADLINE.at = deadline_at
+    try:
+        yield
+    finally:
+        _DISCOVERY_DEADLINE.at = previous
+
+
+def _bounded_timeout(configured: float) -> float:
+    """源 timeout 夹到巡查剩余预算；预算已耗尽时不发请求。"""
+    deadline_at = getattr(_DISCOVERY_DEADLINE, "at", None)
+    if deadline_at is None:
+        return float(configured)
+    remaining = float(deadline_at) - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("scan_deadline_exhausted")
+    return max(0.001, min(float(configured), remaining))
 
 
 def _external_gate(provider_id: str = SEARCH_PROVIDER_ID) -> Tuple[bool, str]:
@@ -120,6 +149,9 @@ class SearchDiscoveryProvider(DiscoveryProvider):
             out = search_all(query, k=max(1, int(k)))
         except Exception as exc:  # noqa: BLE001  检索层自身承诺不抛，双保险
             return ProviderResult(degraded=True, error=f"search_failed: {type(exc).__name__}")
+        if not isinstance(out, dict):
+            # 检索适配器/插件协议漂移不能穿透 provider 并被误记成 query 崩溃。
+            return ProviderResult(degraded=True, error="search_bad_shape")
         if out.get("blocked"):
             return ProviderResult(degraded=True,
                                   error=str(out.get("error") or "external_processing_not_authorized"))
@@ -209,7 +241,7 @@ class RssDiscoveryProvider(DiscoveryProvider):
         try:
             from mylocalai.retrieval.search import _safe_fetch
             outcome = _safe_fetch(
-                url, timeout=_RSS_TIMEOUT, max_bytes=_RSS_MAX_BYTES,
+                url, timeout=_bounded_timeout(_RSS_TIMEOUT), max_bytes=_RSS_MAX_BYTES,
                 headers={"User-Agent": "Mozilla/5.0 (compatible; MyLocalAI-Platform/1.0)",
                          "Accept": "application/rss+xml,application/xml,text/xml,*/*"})
             if not outcome.ok:
@@ -217,6 +249,8 @@ class RssDiscoveryProvider(DiscoveryProvider):
             raw = outcome.body or b""
             text = _decode_xml(raw)
             return self._parse_feed(text, outcome.url or url)
+        except TimeoutError:
+            return [], "scan_deadline_exhausted"
         except Exception as exc:  # noqa: BLE001  单源失败不拖垮整个发现
             return [], f"{type(exc).__name__}"
 
@@ -410,7 +444,7 @@ class PatrolSourceProvider(DiscoveryProvider):
         try:
             from mylocalai.retrieval.search import _decode_html, _safe_fetch
             outcome = _safe_fetch(
-                url, timeout=_PAGE_TIMEOUT, max_bytes=_PAGE_MAX_BYTES,
+                url, timeout=_bounded_timeout(_PAGE_TIMEOUT), max_bytes=_PAGE_MAX_BYTES,
                 headers={"User-Agent": "Mozilla/5.0 (compatible; MyLocalAI-Platform/1.0)",
                          "Accept": "text/html,application/xhtml+xml,*/*"})
             if not outcome.ok:
@@ -449,6 +483,8 @@ class PatrolSourceProvider(DiscoveryProvider):
             if not out:
                 return [], "no_matching_links"
             return out, ""
+        except TimeoutError:
+            return [], "scan_deadline_exhausted"
         except Exception as exc:  # noqa: BLE001  单源失败不拖垮整个发现
             return [], f"{type(exc).__name__}"
 

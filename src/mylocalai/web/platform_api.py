@@ -156,9 +156,10 @@ class SourceTestIn(BaseModel):
 
 
 class ScanIn(BaseModel):
-    """POST /api/platform/scan 的可选单话题筛选；省略 body 即巡查全部。"""
+    """POST /api/platform/scan 的可选话题筛选与单轮预算选项。"""
 
     query_id: Optional[int] = None
+    unlimited_deep_verify: bool = False
 
     class Config:
         # Never silently interpret a misspelled scope key as a full scan.
@@ -437,6 +438,7 @@ def platform_scan_trigger(body: Optional[ScanIn] = None) -> Dict[str, Any]:
     400，已停用返回 409，避免 runner 的文本兼容入口重新创建监控词。
     """
     selected_id = body.query_id if body is not None else None
+    unlimited = bool(body.unlimited_deep_verify) if body is not None else False
     if selected_id is not None:
         try:
             selected_id = int(selected_id)
@@ -449,10 +451,12 @@ def platform_scan_trigger(body: Optional[ScanIn] = None) -> Dict[str, Any]:
             raise HTTPException(status_code=400, detail=f"话题不存在: {selected_id}")
         if not bool(row.get("enabled")):
             raise HTTPException(status_code=409, detail=f"话题已停用: {selected_id}")
-        started = get_scheduler().trigger_async(query_ids=[selected_id])
+        started = get_scheduler().trigger_async(
+            query_ids=[selected_id], unlimited_deep_verify=unlimited)
     else:
-        started = get_scheduler().trigger_async()
-    return {"started": started}
+        started = get_scheduler().trigger_async(
+            unlimited_deep_verify=unlimited)
+    return {"started": started, "unlimited_deep_verify": unlimited}
 
 
 @router.get("/scans")

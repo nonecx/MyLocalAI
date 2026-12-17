@@ -280,6 +280,19 @@ class TestAgentWiring(unittest.TestCase):
         self.assertNotIn("**", r["explanation"])
         self._assert_parallel(r)
 
+    def test_per_call_deadline_override_finite_and_unlimited(self):
+        agent = self._agent(ScriptedModel(script=[honest_final]))
+        seen = []
+
+        def run(state, cancel_check=None, usage_totals=None, deadline_s=None):
+            seen.append(deadline_s)
+            return None, "pipeline", "stubbed"
+
+        with mock.patch.object(agent, "_run_with_deadline", side_effect=run):
+            agent.analyze(RUMOR_TEXT, deadline_override=0.25)
+            agent.analyze(RUMOR_TEXT, deadline_override=None)
+        self.assertEqual(seen, [0.25, None])
+
     def _assert_parallel(self, r):
         """断言"组件确实是并行跑的"，不再用 analyze() 的端到端墙钟。
 

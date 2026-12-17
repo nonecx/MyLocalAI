@@ -44,10 +44,13 @@ class StubRunner:
         self.calls = []
         self.query_id_calls = []
         self.cancel_seen = []
+        self.unlimited_seen = []
 
-    def scan(self, *, queries=None, query_ids=None, cancel_check=None):
+    def scan(self, *, queries=None, query_ids=None, cancel_check=None,
+             unlimited_deep_verify=False):
         self.calls.append(queries)
         self.query_id_calls.append(query_ids)
+        self.unlimited_seen.append(bool(unlimited_deep_verify))
         if self.gate is not None:
             self.gate.wait(2.0)
         self.cancel_seen.append(bool(cancel_check and cancel_check()))
