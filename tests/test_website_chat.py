@@ -517,6 +517,36 @@ class TestChatFrontendConsistency(unittest.TestCase):
                          ".chat-session-rename:focus-visible"):
             self.assertIn(selector, css, f"chat.css 缺少 {selector}")
 
+    def test_session_history_responses_are_scoped_to_current_selection(self):
+        """快速切会话/档案后，迟到的 messages 与 reminders 不得污染当前 DOM。"""
+        self.assertIn("let sessionGeneration = 0", self.chat_js)
+        self.assertIn("const sessionGen = ++sessionGeneration", self.chat_js)
+        self.assertIn("function isCurrentSessionRequest(sid, profileGen, sessionGen)",
+                      self.chat_js)
+
+        body = self.chat_js.split("async function selectSession(sid)", 1)[1]
+        body = body.split("function renderHistoryMessage", 1)[0]
+        self.assertGreaterEqual(body.count("isCurrentSessionRequest(sid, profileGen, sessionGen)"), 3)
+        self.assertIn("loadSessionReminders(sid, profileGen, sessionGen)", body)
+
+        reminder_body = self.chat_js.split("async function loadSessionReminders(sid, profileGen, sessionGen)", 1)[1]
+        reminder_body = reminder_body.split("function renderHistoryMessage", 1)[0]
+        self.assertIn("isCurrentSessionRequest(sid, profileGen, sessionGen)", reminder_body)
+        self.assertIn("if (!isCurrent()) return;", reminder_body)
+
+    def test_session_history_load_failure_has_retry_and_stale_errors_are_ignored(self):
+        """当前会话加载失败须显示重试；旧会话失败不得覆盖新会话状态。"""
+        body = self.chat_js.split("async function selectSession(sid)", 1)[1]
+        body = body.split("function renderHistoryMessage", 1)[0]
+        self.assertIn("if (!resp.ok) throw new Error(`HTTP ${resp.status}`)", body)
+        self.assertIn("if (!isCurrentSessionRequest(sid, profileGen, sessionGen)) return;\n      showSessionLoadError",
+                      body)
+        self.assertIn("function showSessionLoadError(sid, message)", self.chat_js)
+        self.assertIn("历史会话加载失败", self.chat_js)
+        self.assertIn('retry.textContent = "重试"', self.chat_js)
+        self.assertIn("retry.addEventListener(\"click\", () => selectSession(Number(sid)))",
+                      self.chat_js)
+
     def test_session_messages_and_reminders_drop_stale_session_responses(self):
         """同档案切会话也必须丢弃迟到消息/提醒，包括 A→B→A 的旧 A 响应。"""
         js = self.chat_js
