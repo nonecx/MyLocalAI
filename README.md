@@ -1211,6 +1211,10 @@ CLI + 计划任务是另一通道），隐私 fail-closed（外部检索未授�
 - **偏好现取**：平台与订阅链路的每个外发决策点读 `core.privacy.current_preferences()`
   （按文件签名缓存、PUT 后立即失效），隐私面板保存后下一请求即生效、无需重启。
   守护测试：`tests/test_outbound_guard_fix.py`、`tests/test_privacy_freshness_fix.py`。
+- **巡查时限与手动深查豁免**：`platform_rules.json` 的 `scan_deadline_s` 默认 **300 秒**，设为
+  `0` 表示扫描阶段不限时。手动巡查可选“深查/报告不限预算与时限”，只豁免本地深查额度及
+  深查/报告 deadline；不保证外部模型、检索服务、网络或供应商自身请求超时/故障成功。自动巡查
+  不启用此选项；取消信号、隐私授权、外发安全门和结果保存策略仍照常生效。
 
 信息流 `GET /api/platform/feed` 在原 `status`（发现/深查结论状态）之外透出
 `deep_status` 与 `deep_reason`，不改变旧 `status` 的含义。深查状态闭合集合为

@@ -43,9 +43,12 @@ class StubRunner:
         self.gate = gate
         self.calls = []
         self.cancel_seen = []
+        self.unlimited_seen = []
 
-    def scan(self, *, queries=None, cancel_check=None):
+    def scan(self, *, queries=None, cancel_check=None,
+             unlimited_deep_verify=False):
         self.calls.append(queries)
+        self.unlimited_seen.append(bool(unlimited_deep_verify))
         if self.gate is not None:
             self.gate.wait(2.0)
         self.cancel_seen.append(bool(cancel_check and cancel_check()))
@@ -63,6 +66,16 @@ def _wait_for(predicate, timeout=2.0):
 
 
 class TestSchedulerLifecycle(unittest.TestCase):
+    def test_manual_unlimited_option_is_forwarded_and_defaults_false(self):
+        runner = StubRunner()
+        sched = PlatformScheduler(runner=runner, rules_loader=lambda: RULES_OFF)
+        self.assertTrue(sched.trigger_async())
+        self.assertTrue(_wait_for(lambda: len(runner.unlimited_seen) == 1))
+        self.assertFalse(runner.unlimited_seen[-1])
+        self.assertTrue(sched.trigger_async(unlimited_deep_verify=True))
+        self.assertTrue(_wait_for(lambda: len(runner.unlimited_seen) == 2))
+        self.assertTrue(runner.unlimited_seen[-1])
+
     def test_start_disabled_is_noop(self):
         runner = StubRunner()
         sched = PlatformScheduler(runner=runner, rules_loader=lambda: RULES_OFF)

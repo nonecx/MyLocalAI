@@ -33,6 +33,9 @@ RULES_PATH: Path = Path(__file__).resolve().parent / "platform_rules.json"
 DEFAULT_RULES: Dict[str, Any] = {
     "enabled": False,
     "scan_interval_s": 900,
+    # 整轮巡查墙钟预算；0 表示不限制。只约束新阶段/新请求，不可硬中断
+    # 已经进入的同步搜索调用。
+    "scan_deadline_s": 300,
     "max_queries_per_scan": 5,
     "max_candidates_per_query": 8,
     "screen": {"heat_screen_e": 40},
@@ -254,6 +257,8 @@ def _normalize(data: Any) -> Tuple[Dict[str, Any], List[str]]:
     rules["enabled"] = bool(data.get("enabled", DEFAULT_RULES["enabled"]))
     rules["scan_interval_s"] = _pos_int(
         data.get("scan_interval_s"), DEFAULT_RULES["scan_interval_s"], minimum=10)
+    rules["scan_deadline_s"] = _num(
+        data.get("scan_deadline_s"), DEFAULT_RULES["scan_deadline_s"], minimum=0.0)
     rules["max_queries_per_scan"] = _pos_int(
         data.get("max_queries_per_scan"), DEFAULT_RULES["max_queries_per_scan"], minimum=1)
     rules["max_candidates_per_query"] = _pos_int(

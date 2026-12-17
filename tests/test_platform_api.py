@@ -92,12 +92,14 @@ class StubScheduler:
         }
         self._started = started
         self.triggers = 0
+        self.unlimited_seen = []
 
     def status(self):
         return dict(self._status)
 
-    def trigger_async(self, queries=None):
+    def trigger_async(self, queries=None, unlimited_deep_verify=False):
         self.triggers += 1
+        self.unlimited_seen.append(bool(unlimited_deep_verify))
         return self._started
 
 
@@ -222,6 +224,14 @@ class TestPlatformEndpoints(PlatformApiTestBase):
         self.assertEqual(resp.status_code, 200)
         self.assertTrue(resp.json()["started"])
         self.assertEqual(self.scheduler.triggers, 1)
+        self.assertFalse(resp.json()["unlimited_deep_verify"])
+        self.assertEqual(self.scheduler.unlimited_seen, [False])
+
+    def test_scan_trigger_unlimited_flag(self):
+        resp = self.client.post("/api/platform/scan", json={"unlimited_deep_verify": True})
+        self.assertEqual(resp.status_code, 200)
+        self.assertTrue(resp.json()["unlimited_deep_verify"])
+        self.assertEqual(self.scheduler.unlimited_seen, [True])
 
     def test_scan_trigger_busy(self):
         self.scheduler._started = False
@@ -656,6 +666,13 @@ class TestPlatformFrontendConsistency(unittest.TestCase):
             self.assertIn(loader, block.group(1),
                           f"refreshAll 的并行加载少了 {loader}（单路失败静默）")
         self.assertIn("Promise.all(", block.group(1))
+
+    def test_unlimited_deep_verify_is_single_run_opt_in(self):
+        self.assertIn('id="platformUnlimitedDeepVerify" type="checkbox"', self.html)
+        self.assertIn("外部模型或网络服务仍可能失败并降级", self.html)
+        self.assertIn('$("#platformUnlimitedDeepVerify")?.checked', self.js)
+        self.assertIn('JSON.stringify({ unlimited_deep_verify: unlimitedDeepVerify })', self.js)
+        self.assertNotRegex(self.html, r'id="platformUnlimitedDeepVerify"[^>]*checked')
 
     def test_topic_feed_and_six_section_report_renderer_wired(self):
         """信息流话题标签与六模块报告的静态 renderer 接线不可回退。"""

@@ -1500,9 +1500,14 @@
   }
 
   async function triggerScan() {
+    const unlimitedDeepVerify = !!$("#platformUnlimitedDeepVerify")?.checked;
     let resp;
     try {
-      resp = await fetch(PLATFORM_API.scan, { method: "POST" });
+      resp = await fetch(PLATFORM_API.scan, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ unlimited_deep_verify: unlimitedDeepVerify }),
+      });
     } catch (e) {
       scanHint(`触发失败：${(e && e.message) || e}`, true);
       return;

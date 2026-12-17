@@ -231,14 +231,20 @@ class PlatformRunner:
     # ---- 主流程 ----
 
     def scan(self, *, queries: Optional[List[str]] = None,
-             cancel_check: Optional[Callable[[], bool]] = None) -> Dict[str, Any]:
+             cancel_check: Optional[Callable[[], bool]] = None,
+             unlimited_deep_verify: bool = False) -> Dict[str, Any]:
         """跑一次巡检。**绝不抛异常**：任何失败都落成 scan 状态与 summary 字段。"""
         started = time.perf_counter()
+        scan_deadline_s = _nonnegative_float(
+            self.rules.get("scan_deadline_s", 300), 300)
+        scan_deadline_at = (time.monotonic() + scan_deadline_s
+                            if scan_deadline_s > 0 else None)
         summary: Dict[str, Any] = {
             "scan_id": None, "status": "failed", "queries": [],
             "counters": {"queries": 0, "candidates": 0, "verified": 0,
                          "deduped": 0, "degraded": 0},
-            "entries": [], "error": "", "warnings": list(self.rule_warnings),
+            "entries": [], "failures": [], "error": "",
+            "warnings": list(self.rule_warnings),
         }
         scan_id: Optional[int] = None
         try:
@@ -279,18 +285,29 @@ class PlatformRunner:
             return summary
         summary["counters"]["queries"] = len(resolved)
 
-        # 深查总预算：整次巡检一个 deadline scope（下游 LLM 调用经 deadline_at()
-        # 自动继承，与 JUDGE_DEADLINE_S/CHAT_TURN_DEADLINE_S 同一机制）；<=0 不限。
+        # 整轮巡查使用单调时钟截止点，0 表示不限制。它能阻止启动新的 query、
+        # provider、candidate 与深查，并夹紧本模块 RSS/page 的 socket timeout；
+        # 已经进入的 search_all/任意自定义同步 provider 不能被 Python 强行中断。
         state = {"verify_left": max(0, int(self.rules.get("deep_verify", {})
-                                           .get("max_per_scan", 3)))}
+                                            .get("max_per_scan", 3))),
+                 "deadline_at": scan_deadline_at,
+                 "deadline_exhausted": False,
+                 "unlimited_deep_verify": bool(unlimited_deep_verify)}
         cancelled = False
         revoked = False
-        scope_s = float(self.rules.get("deep_verify", {}).get("deadline_s", 120) or 0)
+        scope_s = (0.0 if unlimited_deep_verify else _nonnegative_float(
+            self.rules.get("deep_verify", {}).get("deadline_s", 120), 120))
+        if scan_deadline_at is not None and not unlimited_deep_verify:
+            scan_left = max(0.0, scan_deadline_at - time.monotonic())
+            scope_s = min(scope_s, scan_left) if scope_s > 0 else scan_left
         from mylocalai.llm import llm_cache
         with llm_cache.deadline_scope(scope_s if scope_s > 0 else None):
             for query_id, query in resolved:
                 if _cancelled(cancel_check):
                     cancelled = True
+                    break
+                if _deadline_expired(state) and not unlimited_deep_verify:
+                    state["deadline_exhausted"] = True
                     break
                 try:
                     if self._scan_query(query_id, query, summary, persist, state,
@@ -303,7 +320,13 @@ class PlatformRunner:
                     break
                 except Exception:  # noqa: BLE001  单条监控词失败不拖垮整次巡检
                     summary["counters"]["degraded"] += 1
-                    summary["warnings"].append("监控词处理失败（analysis_degraded）")
+                    _record_failure(summary, "query", "query_processing_failed",
+                                    query_id=query_id)
+                if state.get("deadline_exhausted"):
+                    break
+
+        if state.get("deadline_exhausted"):
+            _record_failure(summary, "scan", "scan_deadline_exhausted")
 
         if revoked:
             summary["status"] = "partial" if summary["entries"] else "skipped"
@@ -312,13 +335,18 @@ class PlatformRunner:
         elif cancelled:
             summary["status"] = "cancelled"
             summary["error"] = "已取消（用户中断）"
-        elif summary["counters"]["degraded"] and not summary["entries"]:
+        elif state.get("deadline_exhausted") or summary["counters"]["degraded"] or any(
+                entry.get("status") == "verify_failed"
+                or entry.get("deep_status") in ("degraded", "deadline_exhausted")
+                for entry in summary["entries"]):
+            # completed 表示完整成功；已有可用条目不应掩盖任一阶段的降级。
             summary["status"] = "partial"
         else:
             summary["status"] = "completed"
         # 报告阶段：status 定稿后才生成（scan_status 要如实进 payload）。
         # 增益面——任何失败只落 warning，不影响下面落账与返回。
-        self._build_report(summary, scan_id, persist, cancel_check)
+        self._build_report(summary, scan_id, persist, cancel_check,
+                           unlimited_deadline=bool(unlimited_deep_verify))
         self._finish(scan_id, summary, started)
         return summary
 
@@ -335,15 +363,31 @@ class PlatformRunner:
         domain, domain_source = self._resolve_domain(query, row, summary)
         raw: List[FeedCandidate] = []
         for provider in self.providers:
+            if _deadline_expired(state):
+                state["deadline_exhausted"] = True
+                break
             # 实际外发前复核（BUG-04）：每轮/每个 provider 前现取授权；
             # 撤权后不再开新请求，已完成的条目保留。
             if not self._external_authorized_now():
                 raise _ExternalProcessingRevoked()
-            res = provider.discover(query, k, query_id=query_id)
+            from contextlib import nullcontext
+            try:
+                from mylocalai.platform.sources import discovery_deadline
+                provider_scope = discovery_deadline(state.get("deadline_at"))
+            except Exception:  # pragma: no cover - defensive import fallback
+                provider_scope = nullcontext()
+            with provider_scope:
+                res = provider.discover(query, k, query_id=query_id)
             if res.degraded:
                 summary["counters"]["degraded"] += 1
-                summary["warnings"].append("来源降级（evidence_search_status）")
+                _record_failure(summary, "provider",
+                                _stable_error_code(res.error, "provider_degraded"),
+                                query_id=query_id,
+                                provider=str(getattr(provider, "name", "provider")))
             raw.extend(res.candidates or [])
+            if _deadline_expired(state):
+                state["deadline_exhausted"] = True
+                break
         batch = dedup_candidates(raw)
         # 批内指纹去重：同一事件多家转载只保留第一条（检索排序优先）
         kept: List[FeedCandidate] = []
@@ -374,6 +418,9 @@ class PlatformRunner:
         for cand in kept:
             if _cancelled(cancel_check):
                 return True
+            if _deadline_expired(state) and not state.get("unlimited_deep_verify"):
+                state["deadline_exhausted"] = True
+                return False
             # 巡检中途监控词可能被删（其下条目会级联消失）：诚实跳过其余候选，
             # 记 degraded——不让外键冲突伪装成"去重"（冒烟测试抓到的真实 race）。
             if persist and not self.store.watch_query_exists(query_id):
@@ -382,7 +429,7 @@ class PlatformRunner:
                 return False
             self._process_candidate(query_id, cand, summary, persist, e_score,
                                     e_prev, growth, breadth, screen_e, state,
-                                    domain, domain_source)
+                                    domain, domain_source, cancel_check)
         return False
 
     def _watch_query_row(self, query_id: int) -> Optional[Dict[str, Any]]:
@@ -422,9 +469,10 @@ class PlatformRunner:
     def _process_candidate(self, query_id: int, cand: FeedCandidate,
                            summary: Dict[str, Any], persist: bool,
                            e_score: Optional[float], e_prev: Optional[float],
-                           growth: float, breadth: Dict[str, int], screen_e: float,
-                           state: Dict[str, int], domain: str = "",
-                           domain_source: str = "") -> None:
+                            growth: float, breadth: Dict[str, int], screen_e: float,
+                            state: Dict[str, int], domain: str = "",
+                            domain_source: str = "",
+                            cancel_check: Optional[Callable[[], bool]] = None) -> None:
         entry_id: Optional[int] = None
         if persist:
             topic_kwargs: Dict[str, Any] = {}
@@ -454,16 +502,20 @@ class PlatformRunner:
             # 深查会发起检索/LLM 外发：开跑前再核验一次实时授权（BUG-04）。
             if not self._external_authorized_now():
                 raise _ExternalProcessingRevoked()
-            if state["verify_left"] <= 0:
+            if state["verify_left"] <= 0 and not state.get("unlimited_deep_verify"):
                 deep_status = "budget_exhausted"
                 deep_reason = "verification_budget_exhausted"
-            elif _deadline_left() <= 0:
+            elif _deadline_left() <= 0 and not state.get("unlimited_deep_verify"):
                 deep_status = "deadline_exhausted"
                 deep_reason = "deadline_exhausted"
             else:
                 trigger_reason = "marker_triggered" if markers.get("risk_hits") else "heat_threshold_met"
                 status, rumor, deep_status, deep_reason = self._deep_verify(
-                    cand, summary, state, domain, trigger_reason, markers)
+                    cand, summary, state, domain, trigger_reason, markers,
+                    cancel_check)
+            if deep_status in ("degraded", "deadline_exhausted"):
+                _record_failure(summary, "verification", deep_reason or deep_status,
+                                query_id=query_id)
 
         risk = assess_spread_risk(
             heat=e_score if e_score is not None else 0.0,
@@ -492,9 +544,10 @@ class PlatformRunner:
         summary["entries"].append(entry)
 
     def _deep_verify(self, cand: FeedCandidate, summary: Dict[str, Any],
-                     state: Dict[str, int], domain: str = "",
-                     trigger_reason: str = "completed",
-                     marker_result: Optional[Dict[str, Any]] = None
+                      state: Dict[str, int], domain: str = "",
+                      trigger_reason: str = "completed",
+                      marker_result: Optional[Dict[str, Any]] = None,
+                      cancel_check: Optional[Callable[[], bool]] = None
                      ) -> Tuple[str, Optional[Dict[str, Any]], str, str]:
         """阶段二：RumorAgent 全链路 + 建档。失败降级不抛，不编 verdict。
 
@@ -518,19 +571,27 @@ class PlatformRunner:
             except (TypeError, ValueError):
                 supports_state = False
             if supports_state:
-                result = agent.analyze(text, state=analysis_state)
+                result = _analyze_with_optional_unlimited_deadline(
+                    agent, text, state=analysis_state,
+                    unlimited=bool(state.get("unlimited_deep_verify")),
+                    cancel_check=cancel_check)
             else:
                 # 老桩/兼容 Agent 可能还没有 state 参数；真实 RumorAgent 支持共享状态。
                 # 仍传 domain_hints，保持此前领域检索行为。
-                result = agent.analyze(text, domain_hints=hints)
+                result = _analyze_with_optional_unlimited_deadline(
+                    agent, text, domain_hints=hints,
+                    unlimited=bool(state.get("unlimited_deep_verify")),
+                    cancel_check=cancel_check)
         except Exception as exc:  # noqa: BLE001  引擎异常 → 候选保留、状态如实
             summary["counters"]["degraded"] += 1
             # 报告会持久化 warnings；只暴露稳定原因码，不把异常文本、URL、密钥
             # 或可能包含提示词的模型错误串写入报告 payload。
             summary["warnings"].append("深查失败（analysis_exception）")
+            _record_failure(summary, "verification", "analysis_exception")
             return "verify_failed", None, "failed", "analysis_exception"
         if not isinstance(result, dict) or not result.get("label"):
             summary["counters"]["degraded"] += 1
+            _record_failure(summary, "verification", "agent_error")
             return "verify_failed", None, "failed", "agent_error"
         degraded = bool(result.get("degraded_components") or result.get("agent_error"))
         evidence = result.get("evidence_book")
@@ -570,7 +631,8 @@ class PlatformRunner:
 
     def _build_report(self, summary: Dict[str, Any], scan_id: Optional[int],
                       persist: bool,
-                      cancel_check: Optional[Callable[[], bool]]) -> Optional[Dict[str, Any]]:
+                      cancel_check: Optional[Callable[[], bool]],
+                      unlimited_deadline: bool = False) -> Optional[Dict[str, Any]]:
         """生成一轮巡检报告（platform.report.PatrolReport）并挂进 summary。
 
         位置：scan() 里 status 定稿后、_finish 前——报告要读到定稿的
@@ -604,10 +666,13 @@ class PlatformRunner:
                     summary["warnings"].append("上一轮巡检读取失败，报告不含环比")
             # 报告 LLM 调用有独立预算面（rules["report"]["deadline_s"]，默认
             # 60s；<=0 不限）——与深查的 deadline scope 同一机制、互不占用。
-            try:
-                scope_s = float((self.rules.get("report") or {}).get("deadline_s", 60) or 0)
-            except (TypeError, ValueError):
+            if unlimited_deadline:
                 scope_s = 0.0
+            else:
+                try:
+                    scope_s = float((self.rules.get("report") or {}).get("deadline_s", 60) or 0)
+                except (TypeError, ValueError):
+                    scope_s = 0.0
             from mylocalai.llm import llm_cache
             with llm_cache.deadline_scope(scope_s if scope_s > 0 else None):
                 report = report_skill.build(
@@ -663,6 +728,45 @@ def _now_iso() -> str:
     return datetime.now().astimezone().isoformat(timespec="seconds")
 
 
+def _stable_error_code(error: Any, default: str) -> str:
+    """从 provider 错误提取稳定码；不把 URL、异常文本等写入报告。"""
+    import re
+    match = re.match(r"\s*([A-Za-z][A-Za-z0-9_]{0,63})", str(error or ""))
+    return match.group(1) if match else default
+
+
+def _nonnegative_float(value: Any, default: float) -> float:
+    """规则数值读取器：坏值或负值回退，0 明确代表不限。"""
+    try:
+        out = float(value)
+    except (TypeError, ValueError):
+        return float(default)
+    return out if out >= 0 else float(default)
+
+
+def _deadline_expired(state: Dict[str, Any]) -> bool:
+    """巡查级绝对截止检查；缺失 deadline 表示 unlimited。"""
+    deadline_at = state.get("deadline_at")
+    if deadline_at is None:
+        return False
+    return time.monotonic() >= float(deadline_at)
+
+
+def _record_failure(summary: Dict[str, Any], stage: str, code: str,
+                    *, query_id: Optional[int] = None,
+                    provider: Optional[str] = None) -> None:
+    """记入稳定、可聚合的阶段错误码，同时兼容既有中文 warning 展示。"""
+    failure: Dict[str, Any] = {"stage": str(stage), "code": _stable_error_code(code, "unknown_error")}
+    if query_id is not None:
+        failure["query_id"] = int(query_id)
+    if provider:
+        # provider 是内部源标识，不接受自由错误串；限制长度避免异常配置污染摘要。
+        failure["provider"] = str(provider)[:64]
+    summary.setdefault("failures", []).append(failure)
+    summary.setdefault("warnings", []).append(
+        f"巡查阶段降级（{failure['stage']}:{failure['code']}）")
+
+
 def _feed_store_supports_topic_domain(store: Any) -> bool:
     """store.add_feed_entry 是否已收 topic_domain 参数（数据层 v7 落地检测）。
     未落地时不传该字段、巡检其余流程不变；落地后自动带上（并行集成过渡用）。"""
@@ -681,6 +785,19 @@ def _lazy(module_path: str, attr: str) -> Callable[..., Any]:
         mod = importlib.import_module(module_path)
         return getattr(mod, attr)(*args, **kwargs)
     return _call
+
+
+def _analyze_with_optional_unlimited_deadline(agent: Any, text: str,
+                                              *, unlimited: bool,
+                                              **kwargs: Any) -> Any:
+    """Apply per-call unlimited wait only to RumorAgent; keep legacy stubs intact."""
+    from mylocalai.rumor.agent import RumorAgent
+    if unlimited:
+        if isinstance(agent, RumorAgent):
+            kwargs["deadline_override"] = None
+    if not isinstance(agent, RumorAgent):
+        kwargs.pop("cancel_check", None)
+    return agent.analyze(text, **kwargs)
 
 
 def _cancelled(cancel_check: Optional[Callable[[], bool]]) -> bool:

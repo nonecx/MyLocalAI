@@ -155,6 +155,12 @@ class SourceTestIn(BaseModel):
     query: str = ""
 
 
+class ScanTriggerIn(BaseModel):
+    """POST /api/platform/scan 的单轮选项；默认保留常规预算。"""
+
+    unlimited_deep_verify: bool = False
+
+
 @router.get("/status")
 def platform_status() -> Dict[str, Any]:
     """调度器状态 + 最近巡检摘要 + 外部授权态（前端据此出引导卡）。"""
@@ -419,10 +425,11 @@ def platform_source_test_alias(source_id: int,
 
 
 @router.post("/scan")
-def platform_scan_trigger() -> Dict[str, Any]:
-    """触发一次巡检（后台线程执行）。已有巡检在跑 → started=false（单飞）。"""
-    started = get_scheduler().trigger_async()
-    return {"started": started}
+def platform_scan_trigger(body: Optional[ScanTriggerIn] = None) -> Dict[str, Any]:
+    """触发一次巡检。单轮选项不写全局配置，缺省按常规预算执行。"""
+    unlimited = bool(body.unlimited_deep_verify) if body is not None else False
+    started = get_scheduler().trigger_async(unlimited_deep_verify=unlimited)
+    return {"started": started, "unlimited_deep_verify": unlimited}
 
 
 @router.get("/scans")

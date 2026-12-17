@@ -90,7 +90,8 @@ class PlatformScheduler:
 
     # ---- 手动触发（web POST /api/platform/scan 用）----
 
-    def trigger_async(self, queries: Optional[List[str]] = None) -> bool:
+    def trigger_async(self, queries: Optional[List[str]] = None,
+                      unlimited_deep_verify: bool = False) -> bool:
         """后台线程跑一次扫描。已有扫描在跑/已占位 → False（单飞，不排队不叠加）。
 
         BUG-11：在起线程**之前**用 ``_scan_lock.acquire(blocking=False)`` 原子占位，
@@ -100,7 +101,8 @@ class PlatformScheduler:
         """
         if not self._scan_lock.acquire(blocking=False):
             return False
-        thread = threading.Thread(target=self._trigger_worker, args=(queries,),
+        thread = threading.Thread(target=self._trigger_worker,
+                                  args=(queries, bool(unlimited_deep_verify)),
                                   name="platform-scan-manual", daemon=True)
         try:
             thread.start()
@@ -176,20 +178,36 @@ class PlatformScheduler:
         with self._scan_lock:
             return self._run_scan_locked(queries)
 
-    def _trigger_worker(self, queries: Optional[List[str]]) -> None:
+    def _trigger_worker(self, queries: Optional[List[str]],
+                        unlimited_deep_verify: bool = False) -> None:
         """手动触发线程体：锁已在 trigger_async 起线程前占好，这里只管跑与释放。"""
         try:
-            self._run_scan_locked(queries)
+            self._run_scan_locked(queries, unlimited_deep_verify)
         except BaseException:  # noqa: BLE001  线程内绝不外抛；锁必须归还
             pass
         finally:
             self._scan_lock.release()
 
-    def _run_scan_locked(self, queries: Optional[List[str]]) -> Dict[str, Any]:
+    def _run_scan_locked(self, queries: Optional[List[str]],
+                         unlimited_deep_verify: bool = False) -> Dict[str, Any]:
         """已持锁状态下跑一次扫描；异常收成 failed 摘要（调用方负责持锁语义）。"""
         try:
-            summary = self.runner.scan(
-                queries=queries, cancel_check=self._stop_event.is_set)
+            # 保持与旧版/测试替身 Runner 的兼容：新开关只在 scan 明确支持时透传，
+            # 避免兼容桩因 unexpected keyword 立即退出并过早释放单飞锁。
+            import inspect
+            try:
+                params = inspect.signature(self.runner.scan).parameters
+                accepts_kwargs = any(p.kind == inspect.Parameter.VAR_KEYWORD
+                                     for p in params.values())
+            except (TypeError, ValueError):
+                params, accepts_kwargs = {}, False
+            kwargs: Dict[str, Any] = {
+                "queries": queries,
+                "cancel_check": self._stop_event.is_set,
+            }
+            if accepts_kwargs or "unlimited_deep_verify" in params:
+                kwargs["unlimited_deep_verify"] = bool(unlimited_deep_verify)
+            summary = self.runner.scan(**kwargs)
         except Exception as exc:  # noqa: BLE001  调度器永不允许因巡检崩掉
             summary = {"scan_id": None, "status": "failed",
                        "counters": {"queries": 0, "candidates": 0, "verified": 0,

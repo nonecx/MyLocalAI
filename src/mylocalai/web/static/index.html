@@ -444,10 +444,15 @@
       <span class="platform-statusdot" id="platformStatusDot"></span>
       <span class="platform-summary" id="platformSummary">加载中…</span>
       <div class="platform-statusbar-actions">
+        <label class="platform-unlimited-option" title="本轮不受本地深查额度与时限上限约束">
+          <input id="platformUnlimitedDeepVerify" type="checkbox">
+          深查/报告不限预算与时限
+        </label>
         <button id="platformScanBtn" class="btn-primary" type="button">立即巡检</button>
         <button id="platformManageBtn" class="btn-ghost" type="button">管理</button>
       </div>
     </section>
+    <p class="platform-unlimited-note">仅移除本地预算/时限上限；外部模型或网络服务仍可能失败并降级。</p>
     <div id="platformScanHint" class="platform-scan-hint hidden" role="status"></div>
 
     <!-- 巡检报告卡（platformReport）：报告 = 巡检结束时代码汇总 + LLM 整理，
