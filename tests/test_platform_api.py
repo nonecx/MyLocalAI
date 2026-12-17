@@ -46,7 +46,7 @@ PLATFORM_CORE_IDS = (
     # 平台视图容器 + 状态摘要条
     "platformView", "platformStatusBar", "platformStatusDot", "platformSummary",
     # 摘要条动作 + 巡检提示行
-    "platformScanBtn", "platformManageBtn", "platformScanHint",
+    "platformScanBtn", "platformScanTopic", "platformManageBtn", "platformScanHint",
     # 筛选 chips 行 + 信息流
     "platformFilterRow", "platformFeed",
     # 巡检报告卡（v12：platform.js renderReport 按 id 填充；GET /reports）
@@ -92,12 +92,14 @@ class StubScheduler:
         }
         self._started = started
         self.triggers = 0
+        self.query_ids = []
 
     def status(self):
         return dict(self._status)
 
-    def trigger_async(self, queries=None):
+    def trigger_async(self, queries=None, query_ids=None):
         self.triggers += 1
+        self.query_ids.append(list(query_ids) if query_ids is not None else None)
         return self._started
 
 
@@ -227,6 +229,31 @@ class TestPlatformEndpoints(PlatformApiTestBase):
         self.scheduler._started = False
         resp = self.client.post("/api/platform/scan")
         self.assertFalse(resp.json()["started"])     # 单飞：不叠加，如实告知
+
+    def test_scan_trigger_selected_topic_id(self):
+        query_id = self.store.add_watch_query("指定话题")
+        response = self.client.post("/api/platform/scan",
+                                    json={"query_id": query_id})
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.json()["started"])
+        self.assertEqual(self.scheduler.query_ids[-1], [query_id])
+
+    def test_scan_trigger_selected_disabled_or_missing_topic_rejected(self):
+        disabled_id = self.store.add_watch_query("已停用话题")
+        self.assertTrue(self.store.set_watch_query_enabled(disabled_id, False))
+        disabled = self.client.post("/api/platform/scan",
+                                    json={"query_id": disabled_id})
+        self.assertEqual(disabled.status_code, 409)
+        missing = self.client.post("/api/platform/scan",
+                                   json={"query_id": 999999})
+        self.assertEqual(missing.status_code, 400)
+        self.assertEqual(self.scheduler.triggers, 0)
+
+    def test_scan_trigger_rejects_unknown_scope_key(self):
+        response = self.client.post("/api/platform/scan",
+                                    json={"topic_id": 123})
+        self.assertEqual(response.status_code, 422)
+        self.assertEqual(self.scheduler.triggers, 0)
 
     def test_scans_list_and_detail(self):
         sid = self.store.start_scan_run()
@@ -669,7 +696,10 @@ class TestPlatformFrontendConsistency(unittest.TestCase):
         self.assertIn('Array.isArray(feedData.topics)', self.js)
         self.assertIn('groups.map((group)', self.js)
         self.assertIn('class="patrol-feed-topic-group"', self.js)
+        self.assertIn('class="patrol-topic-accordion"', self.js)
         self.assertIn('group.entries.map((entry) => feedEntryHtml(entry, false))', self.js)
+        self.assertIn('className = "patrol-report-topic-accordion"', self.js)
+        self.assertIn('JSON.stringify({ query_id: Number(selectedTopic) })', self.js)
 
         # 六模块报告实际渲染到 platformReportSections，而不是仅有 prompt 文案。
         self.assertIn('sections.id = "platformReportSections"', self.js)

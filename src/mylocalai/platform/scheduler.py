@@ -90,7 +90,8 @@ class PlatformScheduler:
 
     # ---- 手动触发（web POST /api/platform/scan 用）----
 
-    def trigger_async(self, queries: Optional[List[str]] = None) -> bool:
+    def trigger_async(self, queries: Optional[List[str]] = None,
+                      query_ids: Optional[List[int]] = None) -> bool:
         """后台线程跑一次扫描。已有扫描在跑/已占位 → False（单飞，不排队不叠加）。
 
         BUG-11：在起线程**之前**用 ``_scan_lock.acquire(blocking=False)`` 原子占位，
@@ -100,7 +101,8 @@ class PlatformScheduler:
         """
         if not self._scan_lock.acquire(blocking=False):
             return False
-        thread = threading.Thread(target=self._trigger_worker, args=(queries,),
+        thread = threading.Thread(target=self._trigger_worker,
+                                  args=(queries, query_ids),
                                   name="platform-scan-manual", daemon=True)
         try:
             thread.start()
@@ -171,25 +173,35 @@ class PlatformScheduler:
             if self._stop_event.wait(interval):
                 return                               # 等待中收到停止
 
-    def _run_scan(self, queries: Optional[List[str]]) -> Dict[str, Any]:
+    def _run_scan(self, queries: Optional[List[str]],
+                  query_ids: Optional[List[int]] = None) -> Dict[str, Any]:
         """带单飞锁跑一次扫描（调度循环用）；任何异常收成 failed 摘要，绝不逃出线程。"""
         with self._scan_lock:
-            return self._run_scan_locked(queries)
+            return self._run_scan_locked(queries, query_ids)
 
-    def _trigger_worker(self, queries: Optional[List[str]]) -> None:
+    def _trigger_worker(self, queries: Optional[List[str]],
+                        query_ids: Optional[List[int]] = None) -> None:
         """手动触发线程体：锁已在 trigger_async 起线程前占好，这里只管跑与释放。"""
         try:
-            self._run_scan_locked(queries)
+            self._run_scan_locked(queries, query_ids)
         except BaseException:  # noqa: BLE001  线程内绝不外抛；锁必须归还
             pass
         finally:
             self._scan_lock.release()
 
-    def _run_scan_locked(self, queries: Optional[List[str]]) -> Dict[str, Any]:
+    def _run_scan_locked(self, queries: Optional[List[str]],
+                         query_ids: Optional[List[int]] = None) -> Dict[str, Any]:
         """已持锁状态下跑一次扫描；异常收成 failed 摘要（调用方负责持锁语义）。"""
         try:
-            summary = self.runner.scan(
-                queries=queries, cancel_check=self._stop_event.is_set)
+            # Keep the legacy stub/runner surface working when no ID filter is
+            # requested; only selected-topic scans need the new keyword.
+            if query_ids is None:
+                summary = self.runner.scan(
+                    queries=queries, cancel_check=self._stop_event.is_set)
+            else:
+                summary = self.runner.scan(
+                    queries=queries, query_ids=query_ids,
+                    cancel_check=self._stop_event.is_set)
         except Exception as exc:  # noqa: BLE001  调度器永不允许因巡检崩掉
             summary = {"scan_id": None, "status": "failed",
                        "counters": {"queries": 0, "candidates": 0, "verified": 0,

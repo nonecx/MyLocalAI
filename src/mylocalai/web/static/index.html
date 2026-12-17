@@ -444,6 +444,12 @@
       <span class="platform-statusdot" id="platformStatusDot"></span>
       <span class="platform-summary" id="platformSummary">加载中…</span>
       <div class="platform-statusbar-actions">
+        <label class="platform-scan-scope" for="platformScanTopic">巡查范围
+          <select id="platformScanTopic" aria-label="选择巡查话题"
+            title="仅影响下一次手动巡检和当前信息流筛选；定时巡检仍按全部启用话题运行">
+            <option value="">全部启用话题</option>
+          </select>
+        </label>
         <button id="platformScanBtn" class="btn-primary" type="button">立即巡检</button>
         <button id="platformManageBtn" class="btn-ghost" type="button">管理</button>
       </div>

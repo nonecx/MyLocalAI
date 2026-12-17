@@ -301,6 +301,41 @@ class TestTwoStageFlow(_RunnerTestBase):
         rows = runner.store.list_watch_queries()
         self.assertEqual(len(rows), 1)
 
+    def test_query_ids_limit_scan_without_creating_or_touching_other_topics(self):
+        """ID 筛选只巡查选中启用话题，报告与落库也只含该话题。"""
+        provider = StubProvider(by_query={
+            "话题甲": [_cand("甲来源", "https://a.example.com/1")],
+            "话题乙": [_cand("乙来源", "https://b.example.com/1")],
+        })
+        runner = self._runner(providers=[provider])
+        qid_a = runner.store.add_watch_query("话题甲")
+        qid_b = runner.store.add_watch_query("话题乙")
+        summary = runner.scan(query_ids=[qid_b])
+
+        self.assertEqual(summary["status"], "completed")
+        self.assertEqual([q["query"] for q in summary["queries"]], ["话题乙"])
+        self.assertEqual({e["query_id"] for e in summary["entries"]}, {qid_b})
+        self.assertEqual(provider.calls, 1)
+        rows = runner.store.list_feed_entries()
+        self.assertEqual([row["query_id"] for row in rows], [qid_b])
+        self.assertEqual({row["query"] for row in runner.store.list_watch_queries()},
+                         {"话题甲", "话题乙"})
+
+    def test_deleted_query_id_is_not_recreated_by_id_filter(self):
+        """选中话题在扫描前被删时不回退到文本 ensure_watch_query。"""
+        provider = StubProvider([_cand("不应抓取", "https://a.example.com/1")])
+        runner = self._runner(providers=[provider])
+        query_id = runner.store.add_watch_query("待删除话题")
+        self.assertTrue(runner.store.delete_watch_query(query_id))
+
+        summary = runner.scan(query_ids=[query_id])
+
+        self.assertEqual(summary["status"], "completed")
+        self.assertEqual(summary["queries"], [])
+        self.assertEqual(summary["entries"], [])
+        self.assertEqual(provider.calls, 0)
+        self.assertEqual(runner.store.list_watch_queries(), [])
+
 
 class TestDegradeAndCancel(_RunnerTestBase):
     def test_agent_failure_marks_verify_failed_without_verdict(self):

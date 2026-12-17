@@ -531,6 +531,7 @@
   /* ---------- 渲染：监控词（抽屉） ---------- */
   function renderWatch(queries) {
     lastWatch = Array.isArray(queries) ? queries : [];
+    renderScanTopicOptions();
     renderSummary();
     const list = $("#platformWatchList");
     if (!list) return;
@@ -575,6 +576,22 @@
       });
     });
     syncWatchEditUi();
+  }
+
+  /* 巡查范围由启用中的监控话题提供；保留仍有效的选择，删除/停用后安全回退到全部。 */
+  function renderScanTopicOptions() {
+    const select = $("#platformScanTopic");
+    if (!select) return;
+    const previous = select.value;
+    const enabled = lastWatch.filter((q) => q && q.enabled !== false && q.is_enabled !== false);
+    select.replaceChildren(new Option("全部启用话题", ""));
+    enabled.forEach((q) => {
+      const option = new Option(String(q.query || "未命名话题"), String(q.id));
+      select.appendChild(option);
+    });
+    if (previous && enabled.some((q) => String(q.id) === previous)) select.value = previous;
+    else select.value = "";
+    select.disabled = enabled.length === 0;
   }
 
   /* 编辑态三按钮显隐 + 表单回填（watchEditId=null 即新增态）。
@@ -805,11 +822,23 @@
       });
       groups = [...grouped.values()];
     }
+    const selectedTopic = $("#platformScanTopic")?.value || "";
+    if (selectedTopic) {
+      groups = groups.filter((group) => String(group.query_id) === selectedTopic);
+    }
+    if (!groups.length) {
+      list.innerHTML = '<li class="empty">该话题暂无信息</li>';
+      const emptyBox = $("#platformEmpty");
+      if (emptyBox) emptyBox.classList.add("hidden");
+      return;
+    }
     list.innerHTML = groups.map((group) => {
       const title = String(group.query || "未归类");
-      return `<li class="patrol-feed-topic-group"><div class="patrol-feed-topic-heading">`
-        + `<strong>${escapeHtml(title)}</strong><span>${group.entries.length} 条</span></div>`
-        + `<ul>${group.entries.map((entry) => feedEntryHtml(entry, false)).join("")}</ul></li>`;
+      return `<li class="patrol-feed-topic-group"><details class="patrol-topic-accordion"${groups.indexOf(group) === 0 ? " open" : ""}>`
+        + `<summary class="patrol-feed-topic-heading"><strong>${escapeHtml(title)}</strong>`
+        + `<span>${group.entries.length} 条</span></summary>`
+        + `<ul>${group.entries.map((entry) => feedEntryHtml(entry, false)).join("")}</ul>`
+        + `</details></li>`;
     }).join("");
     /* 点击卡片展开/收起详情（点原文链接放行：照常开新窗口，不误切详情）；
        键盘同权：条目 tabindex=0 role=button，Enter/Space 展开/收起（Space
@@ -1155,8 +1184,10 @@
       const conclusions = Array.isArray(exec.core_conclusions) ? exec.core_conclusions : [];
       const findings = Array.isArray(exec.key_findings) ? exec.key_findings : [];
       [...new Set([...conclusions, ...findings].map((x) => String(x.query || "")))].forEach((query) => {
-        const block = document.createElement("div");
-        const h = document.createElement("h4"); h.textContent = query || "未命名话题";
+        const block = document.createElement("details");
+        block.className = "patrol-report-topic-accordion";
+        if (s2.querySelectorAll(".patrol-report-topic-accordion").length === 0) block.open = true;
+        const h = document.createElement("summary"); h.textContent = query || "未命名话题";
         block.appendChild(h);
         [["关键结论", conclusions], ["关键发现", findings]].forEach(([label, rows]) => {
           rows.filter((x) => x.query === query).forEach((x) => {
@@ -1194,8 +1225,10 @@
       reportLine(s4, "与上一轮主要变化", "未提供上一轮基准");
     }
     (Array.isArray(core.topics) ? core.topics : []).forEach((topic) => {
-      const block = document.createElement("div");
-      const h = document.createElement("h4"); h.textContent = topic.query || "未命名话题";
+      const block = document.createElement("details");
+      block.className = "patrol-report-topic-accordion";
+      if (s4.querySelectorAll(".patrol-report-topic-accordion").length === 0) block.open = true;
+      const h = document.createElement("summary"); h.textContent = topic.query || "未命名话题";
       block.appendChild(h);
       const metrics = topic.metrics && typeof topic.metrics === "object" ? topic.metrics : {};
       const riskLabels = {notice: "关注", suspect: "疑似", high: "高危", urgent: "紧急"};
@@ -1225,8 +1258,10 @@
 
     const s5 = reportSection(root, "5. 分析洞察");
     (Array.isArray(insight.topics) ? insight.topics : []).forEach((topic) => {
-      const block = document.createElement("div");
-      const h = document.createElement("h4"); h.textContent = topic.query || "未命名话题";
+      const block = document.createElement("details");
+      block.className = "patrol-report-topic-accordion";
+      if (s5.querySelectorAll(".patrol-report-topic-accordion").length === 0) block.open = true;
+      const h = document.createElement("summary"); h.textContent = topic.query || "未命名话题";
       block.appendChild(h);
       if (llmStatus === "ok") {
         [["趋势", "trends"], ["对比", "comparisons"], ["原因", "causes"],
@@ -1512,8 +1547,14 @@
 
   async function triggerScan() {
     let resp;
+    const selectedTopic = $("#platformScanTopic")?.value || "";
+    const scanOptions = { method: "POST" };
+    if (selectedTopic) {
+      scanOptions.headers = { "Content-Type": "application/json" };
+      scanOptions.body = JSON.stringify({ query_id: Number(selectedTopic) });
+    }
     try {
-      resp = await fetch(PLATFORM_API.scan, { method: "POST" });
+      resp = await fetch(PLATFORM_API.scan, scanOptions);
     } catch (e) {
       scanHint(`触发失败：${(e && e.message) || e}`, true);
       return;
@@ -1529,7 +1570,9 @@
     }
     /* 新的巡检开始：上一轮的「等待超时」不再是当前事实，先清掉再显示本轮提示 */
     scanPollTimedOut = false;
-    scanHint("巡检已启动…", false);
+    const selectedLabel = selectedTopic
+      ? $("#platformScanTopic")?.selectedOptions?.[0]?.textContent : "";
+    scanHint(selectedLabel ? `已启动单话题巡检：${selectedLabel}…` : "全量巡检已启动…", false);
     const scanBtn = $("#platformScanBtn");
     if (scanBtn) {                       // 立即进入 busy 态，避免慢接口前的重复触发
       scanBtn.disabled = true;
@@ -1614,6 +1657,7 @@
     $("#navChat").addEventListener("click", () => showView("chat"));
     $("#navPlatform").addEventListener("click", () => showView("platform"));
     $("#platformScanBtn").addEventListener("click", triggerScan);
+    $("#platformScanTopic").addEventListener("change", () => renderFeed(lastFeed));
     $("#platformManageBtn").addEventListener("click", toggleDrawer);
     $("#platformWatchAddBtn").addEventListener("click", addWatch);
     $("#platformWatchInput").addEventListener("keydown", (ev) => {
