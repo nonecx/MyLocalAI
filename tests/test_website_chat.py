@@ -517,6 +517,45 @@ class TestChatFrontendConsistency(unittest.TestCase):
                          ".chat-session-rename:focus-visible"):
             self.assertIn(selector, css, f"chat.css 缺少 {selector}")
 
+    def test_session_messages_and_reminders_drop_stale_session_responses(self):
+        """同档案切会话也必须丢弃迟到消息/提醒，包括 A→B→A 的旧 A 响应。"""
+        js = self.chat_js
+
+        def function_body(signature: str, next_signature: str) -> str:
+            start = js.index(signature)
+            end = js.index(next_signature, start)
+            return js[start:end]
+
+        select = function_body("async function selectSession(sid)",
+                               "function isCurrentSessionRequest(")
+        guard = function_body("function isCurrentSessionRequest(",
+                              "function showSessionLoadError(")
+        reminders = function_body("async function loadSessionReminders(",
+                                  "function renderHistoryMessage(")
+
+        self.assertIn("const sessionGen = ++sessionGeneration", select,
+                      "每次选会话都必须推进请求代次，阻止 A→B→A 时首个 A 响应复活")
+        self.assertIn("currentSessionId = sid", select)
+        self.assertGreaterEqual(select.count("isCurrentSessionRequest(sid, profileGen, sessionGen)"), 4,
+                                "消息响应应在 fetch、json、错误及提醒分派前校验会话身份")
+        self.assertIn("sessionGen === sessionGeneration", guard,
+                      "必须用请求代次区分相同 SID 的不同选择轮次")
+        self.assertIn("Number(sid) === Number(currentSessionId)", guard,
+                      "必须确认响应 SID 仍是当前选中的会话")
+        self.assertIn("loadSessionReminders(sid, profileGen, sessionGen)", select)
+        self.assertGreaterEqual(reminders.count("if (!isCurrent()) return"), 2,
+                                "提醒请求必须在响应和 JSON 解析后都校验会话身份")
+        self.assertIn("renderReminderLine((data && data.lines) || [])", reminders)
+
+    def test_session_history_load_failure_has_retry_feedback(self):
+        """历史会话加载失败应显式报错并允许重试，而非伪装空会话。"""
+        js = self.chat_js
+        self.assertIn("showSessionLoadError(sid, (e && e.message) || e)", js)
+        self.assertIn('`历史会话加载失败：${String(message || "请求失败")}。可重试加载。 `', js)
+        self.assertIn('retry.className = "chat-session-load-retry"', js)
+        self.assertIn('retry.textContent = "重试"', js)
+        self.assertIn('retry.addEventListener("click", () => selectSession(Number(sid)))', js)
+
     def test_chatjs_events_subset_of_event_names(self):
         """chat.js 监听的事件名集合 = SSE_EVENTS 常量，且 ⊆ events.py EVENT_NAMES。"""
         m = re.search(r"const SSE_EVENTS = \[([^\]]+)\]", self.chat_js, re.S)

@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import sys
 import threading
@@ -502,6 +503,44 @@ class TestBatchApi(unittest.TestCase):
         self.assertIn("event: card", body)
         self.assertIn("batch_summary", body)
         self.assertIn("event: done", body)
+
+    def test_stream_disconnect_cancels_worker_before_next_item(self):
+        """断开 SSE 会置取消标志，worker 收到 callback 后不启动后续条目。"""
+        from mylocalai.assistant.events import EventStream
+        from mylocalai.web import batch_api
+
+        class DisconnectedRequest:
+            async def is_disconnected(self):
+                return True
+
+        events = EventStream()
+
+        async def drain():
+            return [frame async for frame in batch_api._drain(
+                events, DisconnectedRequest(), poll_interval=0)]
+
+        self.assertEqual(asyncio.run(drain()), [])
+        self.assertTrue(events.cancelled)
+
+        bid = self.store.create_batch(
+            "断连取消", "text", [{"text": "甲"}, {"text": "乙"}])
+        processed = []
+        cancel_values = []
+
+        def stub_run_batch(batch_id, *, cancel_check, items=None, **kwargs):
+            cancel_values.append(cancel_check())
+            for item in items or []:
+                if cancel_check():
+                    break
+                processed.append(item["text"])
+
+        self.assertTrue(batch_api._acquire_slot())
+        with mock.patch("mylocalai.assistant.tools_batch.run_batch",
+                        new=stub_run_batch):
+            batch_api._run_worker(bid, events, profile_id=None,
+                                  items=[{"text": "甲"}, {"text": "乙"}])
+        self.assertEqual(cancel_values, [True])
+        self.assertEqual(processed, [])
 
     def test_stream_replay_keeps_degraded_list(self):
         """已完结批次重放用库内汇总：分析降级清单在刷新后仍显示（P1-6）。"""

@@ -56,6 +56,7 @@
   let currentSessionId = null;   // 当前会话；null = 下一条消息自动新建
   let activeController = null;   // 本轮请求的取消句柄
   let currentTurnEl = null;      // 本轮助手回复的容器（事件往里追加）
+  let sessionGeneration = 0;     // 会话切换代次：丢弃同档案内旧会话的迟到消息/提醒
   /* 档案工作区代次（BUG-17）：每次切换/改名/换角色自增。旧的会话/提醒/列表/
      详情请求在 await 之后比对代次，代次变了就丢弃迟到响应——不把 A 区的数据
      写进 B 区的视图，也不让旧轮次的中止/失败在新档案里弹提示。 */
@@ -465,6 +466,7 @@
        - 旧轮次的流立即 abort（后端据此协作取消），不继续往新视图追加事件；
        - BUG-16：当前会话视图、composer 草稿一并清空（归属可能已变）。 */
     profileGeneration += 1;
+    sessionGeneration += 1;
     if (activeController) {
       activeController.abort();
       activeController = null;
@@ -530,20 +532,48 @@
 
   async function selectSession(sid) {
     if (activeController) return;   // 一轮进行中不切换，避免事件串流
-    const gen = profileGeneration;  // BUG-17：旧档案的消息/提醒响应丢弃
+    const profileGen = profileGeneration;  // BUG-17：旧档案的消息/提醒响应丢弃
+    const sessionGen = ++sessionGeneration; // 同档案内快速切换也让旧响应失效
     currentSessionId = sid;
     clearConversation();
     highlightActiveSession();
     try {
       const resp = await fetch(apiPath(CHAT_API.sessionMessages, sid));
-      if (!resp.ok) return;
+      if (!isCurrentSessionRequest(sid, profileGen, sessionGen)) return;
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       const data = await resp.json();
-      if (gen !== profileGeneration) return;
+      if (!isCurrentSessionRequest(sid, profileGen, sessionGen)) return;
       ((data && data.messages) || []).forEach(renderHistoryMessage);
-    } catch (e) { /* 历史加载失败保持空白会话 */ }
+    } catch (e) {
+      if (!isCurrentSessionRequest(sid, profileGen, sessionGen)) return;
+      showSessionLoadError(sid, (e && e.message) || e);
+      return;
+    }
     /* 被动提醒（M3-7）：打开会话/加载消息时取一次，消息流顶部一行浅色呈现；
        取不到就不显示——不弹窗、不打断（§2.2 不制造新压力） */
-    if (gen === profileGeneration) loadSessionReminders(sid);   // 换档案后旧 sid 不再追
+    if (isCurrentSessionRequest(sid, profileGen, sessionGen)) {
+      loadSessionReminders(sid, profileGen, sessionGen);
+    }
+  }
+
+  function isCurrentSessionRequest(sid, profileGen, sessionGen) {
+    return profileGen === profileGeneration
+      && sessionGen === sessionGeneration
+      && Number(sid) === Number(currentSessionId);
+  }
+
+  function showSessionLoadError(sid, message) {
+    const box = $("#chatError");
+    box.replaceChildren();
+    box.appendChild(document.createTextNode(
+      `历史会话加载失败：${String(message || "请求失败")}。可重试加载。 `));
+    const retry = document.createElement("button");
+    retry.type = "button";
+    retry.className = "chat-session-load-retry";
+    retry.textContent = "重试";
+    retry.addEventListener("click", () => selectSession(Number(sid)));
+    box.appendChild(retry);
+    box.classList.remove("hidden");
   }
 
   /* ---------- 被动提醒（M3-7，§2.2"不制造新压力"） ---------- */
@@ -559,14 +589,14 @@
     box.insertBefore(el, box.firstChild);
   }
 
-  async function loadSessionReminders(sid) {
-    const gen = profileGeneration;   // BUG-17：旧档案的提醒响应丢弃
+  async function loadSessionReminders(sid, profileGen, sessionGen) {
+    const isCurrent = () => isCurrentSessionRequest(sid, profileGen, sessionGen);
     try {
       const resp = await fetch(apiPath(CHAT_API.sessionReminders, sid));
-      if (gen !== profileGeneration) return;
+      if (!isCurrent()) return;
       if (!resp.ok) { renderReminderLine([]); return; }
       const data = await resp.json();
-      if (gen !== profileGeneration) return;
+      if (!isCurrent()) return;
       renderReminderLine((data && data.lines) || []);
     } catch (e) { /* 提醒加载失败静默：不提示、不重试、不打断会话 */ }
   }
@@ -590,6 +620,7 @@
 
   async function newSession() {
     if (activeController) return;
+    sessionGeneration += 1;   // 使此前所选会话的消息/提醒响应失效
     const gen = profileGeneration;   // BUG-17：旧档案的建会话响应不得绑定到新档案
     try {
       const resp = await fetch(CHAT_API.sessions, {

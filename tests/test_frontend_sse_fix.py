@@ -585,8 +585,7 @@ class ProfileSwitchIsolationTest(unittest.TestCase):
 
     def test_chat_stale_responses_dropped_by_generation(self):
         """chat.js：会话/档案/消息/提醒/详情请求回来时比对代次，不写新视图。"""
-        for fn in ("loadSessions", "loadDossiers", "selectSession",
-                   "loadSessionReminders", "toggleDossierDetail",
+        for fn in ("loadSessions", "loadDossiers", "toggleDossierDetail",
                    "newSession", "renameSession"):
             body = _function_body(self.chat, fn)
             self.assertTrue(body, f"chat.js 里没有 {fn}")
@@ -594,6 +593,23 @@ class ProfileSwitchIsolationTest(unittest.TestCase):
                           f"{fn} 没有在请求前快照代次（BUG-17）")
             self.assertIn("gen !== profileGeneration", body,
                           f"{fn} 没有在响应后校验代次：旧档案的迟到响应会写进新视图")
+
+        # 会话消息与提醒除 profile 代次外还有 sessionGeneration+SID 守卫，
+        # 以覆盖同一工作区 A→B→A 时首个 A 请求的迟到回包。
+        for fn in ("selectSession", "loadSessionReminders"):
+            body = _function_body(self.chat, fn)
+            self.assertTrue(body, f"chat.js 里没有 {fn}")
+            self.assertIn("isCurrentSessionRequest", body,
+                          f"{fn} 没有在响应/渲染前校验请求会话身份")
+            self.assertIn("sessionGen", body,
+                          f"{fn} 没有使用会话请求代次")
+        reminders = _function_body(self.chat, "loadSessionReminders")
+        self.assertIn("profileGen, sessionGen", reminders,
+                      "提醒请求必须继承打开会话时的档案和会话代次")
+        guard = _function_body(self.chat, "isCurrentSessionRequest")
+        self.assertIn("profileGen === profileGeneration", guard)
+        self.assertIn("sessionGen === sessionGeneration", guard)
+        self.assertIn("Number(sid) === Number(currentSessionId)", guard)
         # sendMessage 的收尾同样要认代次：旧档案的中止/失败不弹到新视图
         send = _function_body(self.chat, "sendMessage")
         self.assertIn("gen !== profileGeneration", send,
