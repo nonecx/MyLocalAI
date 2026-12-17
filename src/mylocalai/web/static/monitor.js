@@ -125,6 +125,8 @@
     visible: false,        // 面板当前是否可见（role=monitor）
     subs: [],              // 当前档案工作区的订阅列表
     selectedId: null,      // 详情里打开的订阅 id
+    profileGeneration: 0,   // 档案切换时递增，使旧工作区的迟到响应失效
+    detailGeneration: 0,    // 详情请求代次：快速切换订阅时只接受最后一次响应
     runningIds: new Set(), // 本端正被 run-now 轮询盯着的订阅（禁重复触发）
     pollTimers: {},        // sub_id → setTimeout 句柄（run-now 完成轮询）
     profilesPoll: null,    // 等档案快照就绪的轮询句柄（导出版返回的 interval id）
@@ -233,6 +235,7 @@
 
   function clearSelection() {
     state.selectedId = null;
+    state.detailGeneration += 1;
     const detail = $("#monDetail");
     if (detail) {
       detail.textContent = "";
@@ -244,8 +247,14 @@
     const panel = $("#chatMonitorPanel");
     if (!panel) return false;
     const visible = isMonitor();
+    const wasVisible = state.visible;
     panel.classList.toggle("hidden", !visible);
-    if (visible && !state.visible) reload();   // 首次显示时才拉列表
+    if (!visible && wasVisible) {
+      /* 可见性从监测角色切出时，使在途列表/详情响应全部失效。 */
+      state.profileGeneration += 1;
+      state.detailGeneration += 1;
+    }
+    if (visible && !wasVisible) reload();   // 首次显示时才拉列表
     state.visible = visible;
     if (!visible) {
       /* 藏起来时：轮询与选择都属于刚切走的档案工作区，如实清掉 */
@@ -331,6 +340,7 @@
   }
 
   async function reload() {
+    const generation = state.profileGeneration;
     let data = null;
     try {
       const resp = await fetch(API.subscriptions);
@@ -338,6 +348,7 @@
     } catch (e) {
       data = null;   // 网络异常与 HTTP 非 ok 同口径：错误行 + 重试，不阻塞面板其余交互
     }
+    if (generation !== state.profileGeneration || !isMonitor()) return;
     if (data === null) {
       renderListLoadError();
       return;
@@ -355,6 +366,16 @@
         && !state.subs.some((s) => Number(s.id) === state.selectedId)) {
       clearSelection();
     }
+    /* 面板可能因档案切换/视图隐藏而停止了本地轮询；重新加载时根据服务端
+       last_status 恢复仍在跑的轮次监视，避免按钮永久停在「运行中…」。 */
+    state.subs.forEach((sub) => {
+      const id = Number(sub && sub.id) || 0;
+      if (id > 0 && sub.enabled && String(sub.last_status || "") === "running"
+          && state.pollTimers[id] === undefined) {
+        state.runningIds.add(id);
+        startRunPoll(id, 0);
+      }
+    });
   }
 
   function renderList() {
@@ -437,29 +458,42 @@
   /* ---------- 订阅详情（头部 + 变化卡 + 运行历史） ---------- */
   async function loadDetail(id) {
     if (!(Number(id) > 0)) return;
+    const selectedId = Number(id);
+    const profileGeneration = state.profileGeneration;
+    const detailGeneration = ++state.detailGeneration;
+    const isCurrent = () => state.visible && isMonitor()
+      && profileGeneration === state.profileGeneration
+      && detailGeneration === state.detailGeneration
+      && state.selectedId === selectedId;
     const detail = $("#monDetail");
     if (!detail) return;
-    state.selectedId = Number(id);
+    state.selectedId = selectedId;
     renderList();   // 高亮当前选择
     detail.textContent = "";
     detail.classList.remove("hidden");
     detail.appendChild(el("p", "muted", `正在加载订阅 #${Number(id)}…`));
     try {
       const resp = await fetch(apiPath(API.detail, id));
+      if (!isCurrent()) return;
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       const data = await resp.json();
+      if (!isCurrent()) return;
       /* 运行历史优先取专用端点（limit=50，比详情内嵌的 20 条更全）；
          取不到就回落详情内嵌的 runs——不因附属请求失败整块不显示 */
       let runs = Array.isArray(data.runs) ? data.runs : [];
       try {
         const runsResp = await fetch(apiPath(API.runs, id));
+        if (!isCurrent()) return;
         if (runsResp.ok) {
           const runsData = await runsResp.json();
+          if (!isCurrent()) return;
           if (Array.isArray(runsData.runs) && runsData.runs.length) runs = runsData.runs;
         }
       } catch (e) { /* 历史附属请求失败：回落详情内嵌 runs */ }
+      if (!isCurrent()) return;
       renderDetail((data && data.subscription) || {}, runs, (data && data.card) || {});
     } catch (err) {
+      if (!isCurrent()) return;
       detail.textContent = "";
       detail.appendChild(el("p", "chat-monitor-error",
         `订阅详情加载失败：${(err && err.message) || err}`));
@@ -762,6 +796,8 @@
 
   function onProfileChanged() {
     /* 换工作区 = 换数据范围：run-now 轮询属于旧工作区的订阅，选择与详情清空 */
+    state.profileGeneration += 1;
+    state.detailGeneration += 1;
     stopAllRunPolls();
     state.runningIds.clear();
     clearSelection();

@@ -493,6 +493,7 @@ class TestMonitorApi(unittest.TestCase):
             with monitor_api._running_lock:
                 monitor_api._running.discard(sid)
 
+
     def test_scheduler_tick_runs_due_only(self):
         """调度 tick：只跑到期订阅；未到期不跑。
 
@@ -566,6 +567,66 @@ class TestMonitorApi(unittest.TestCase):
         self.assertLess(delta, 30)      # 是刚才这次触发，不是创建时间/旧时刻
         # 占位在 fake worker 里没释放：手动清掉，避免污染其他用例
         monitor_api._finish_run(sid, seen.get("token"))
+
+
+class TestMonitorFrontendStaleResponses(unittest.TestCase):
+    """静态接线契约：旧档案/旧订阅的响应不得写入当前详情 UI。"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.js = (ROOT / "src" / "mylocalai" / "web" / "static" /
+                  "monitor.js").read_text(encoding="utf-8")
+
+    @staticmethod
+    def _body(source: str, signature: str) -> str:
+        start = source.index(signature)
+        brace = source.index("{", start)
+        depth = 0
+        for index in range(brace, len(source)):
+            if source[index] == "{":
+                depth += 1
+            elif source[index] == "}":
+                depth -= 1
+                if depth == 0:
+                    return source[brace + 1:index]
+        raise AssertionError(f"函数体未闭合: {signature}")
+
+    def test_detail_and_runs_responses_are_guarded_before_render(self):
+        body = self._body(self.js, "async function loadDetail(id)")
+        self.assertIn("const profileGeneration = state.profileGeneration", body)
+        self.assertIn("const detailGeneration = ++state.detailGeneration", body)
+        self.assertIn("state.selectedId === selectedId", body)
+        # 主详情和专用 runs 两条请求都须在使用响应以及最终渲染前复核。
+        self.assertGreaterEqual(body.count("if (!isCurrent()) return;"), 5)
+        self.assertLess(body.index("if (!isCurrent()) return;"),
+                        body.index("renderDetail((data && data.subscription)"))
+        self.assertIn("if (!isCurrent()) return;\n        if (runsResp.ok)", body)
+
+    def test_profile_change_invalidates_inflight_detail_generation(self):
+        body = self._body(self.js, "function onProfileChanged()")
+        self.assertIn("state.profileGeneration += 1", body)
+        self.assertIn("state.detailGeneration += 1", body)
+        self.assertLess(body.index("state.profileGeneration += 1"),
+                        body.index("clearSelection()"))
+
+    def test_reload_discards_stale_profile_response_and_resumes_running_poll(self):
+        body = self._body(self.js, "async function reload()")
+        self.assertIn("const generation = state.profileGeneration", body)
+        self.assertIn("if (generation !== state.profileGeneration || !isMonitor()) return", body)
+        self.assertIn('String(sub.last_status || "") === "running"', body)
+        self.assertIn("state.runningIds.add(id)", body)
+        self.assertIn("startRunPoll(id, 0)", body)
+    def test_hiding_monitor_panel_invalidates_old_requests_before_visibility_write(self):
+        body = self._body(self.js, "function applyVisibility()")
+        self.assertIn("const wasVisible = state.visible", body)
+        invalidate = body.index("if (!visible && wasVisible)")
+        generation_write = body.index("state.profileGeneration += 1", invalidate)
+        visible_write = body.index("state.visible = visible")
+        self.assertLess(invalidate, visible_write,
+                        "隐藏切换必须先判断旧可见状态，再写入新状态")
+        self.assertLess(generation_write, visible_write,
+                        "隐藏时应在替换可见状态前推进代次，使旧列表/详情回包失效")
+        self.assertIn("state.detailGeneration += 1", body[invalidate:visible_write])
 
 
 if __name__ == "__main__":

@@ -26,7 +26,7 @@ import json
 import threading
 from typing import Any, Dict, List, Optional
 
-from fastapi import APIRouter, HTTPException, UploadFile
+from fastapi import APIRouter, HTTPException, Request, UploadFile
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel
 
@@ -284,7 +284,8 @@ def _run_worker(batch_id: int, events: EventStream, profile_id: Optional[int],
                 pass
         run_batch(batch_id, store=get_batch_store(), dossiers=loop.dossiers,
                   services=loop.services, events=events, rules=_rules(),
-                  profile_id=profile_id, **extra)
+                  profile_id=profile_id, cancel_check=lambda: events.cancelled,
+                  **extra)
     except Exception as exc:  # noqa: BLE001  编排炸了也要给前端一个诚实收尾
         try:
             get_batch_store().set_batch_status(batch_id, "failed",
@@ -332,24 +333,36 @@ def batch_detail(batch_id: str) -> Dict[str, Any]:
     return {"batch": batch, "items": items, "summary": summary}
 
 
-async def _drain(events: EventStream, poll_interval: float = 0.05):
+async def _drain(events: EventStream, request: Request,
+                 poll_interval: float = 0.05):
     """把 EventStream 新增事件逐帧吐成 SSE（终止契约同 web.chat：done/error 且
-    工作已收尾；批次 worker 是 daemon 线程，这里以事件流终止为准）。"""
+    工作已收尾）。客户端断开时通知 worker 协作取消，已完成条目保留、未跑条目停止。"""
     seen = 0
-    while True:
-        snapshot = events.snapshot()
-        total = len(snapshot)
-        while seen < total:
-            yield format_sse(snapshot[seen])
-            seen += 1
-        last_name = snapshot[-1]["event"] if snapshot else ""
-        if last_name in ("done", "error"):
-            return
-        await asyncio.sleep(poll_interval)
+    finished = False
+    try:
+        while True:
+            snapshot = events.snapshot()
+            total = len(snapshot)
+            while seen < total:
+                yield format_sse(snapshot[seen])
+                seen += 1
+            last_name = snapshot[-1]["event"] if snapshot else ""
+            if last_name in ("done", "error"):
+                finished = True
+                return
+            if await request.is_disconnected():
+                events.request_cancel()
+                return
+            await asyncio.sleep(poll_interval)
+    finally:
+        # Generator cancellation (e.g. ASGI task cancellation on disconnect) can
+        # interrupt the loop before is_disconnected() returns true.
+        if not finished:
+            events.request_cancel()
 
 
 @router.get("/api/batch/{batch_id}/stream")
-async def batch_stream(batch_id: str) -> StreamingResponse:
+async def batch_stream(batch_id: str, request: Request) -> StreamingResponse:
     """SSE 进度流。在跑的批次直播事件；已完结的批次用库内汇总重建卡片后一次性吐出
     （刷新页面不丢结论，与"卡片永远在叙述之前"同一取向）。"""
     try:
@@ -361,7 +374,7 @@ async def batch_stream(batch_id: str) -> StreamingResponse:
     with _streams_lock:
         events = _streams.get(bid)
     if events is not None and str(batch.get("status")) == "running":
-        return StreamingResponse(_drain(events), media_type="text/event-stream",
+        return StreamingResponse(_drain(events, request), media_type="text/event-stream",
                                  headers=_SSE_HEADERS)
 
     # 已完结：重建卡片（meta → card → narrative → done）
