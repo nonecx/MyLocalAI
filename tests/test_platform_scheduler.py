@@ -330,8 +330,10 @@ class TestCli(unittest.TestCase):
                 "basic_info": {"scan_id": 9, "as_of": "2026-12-16T10:00:00+08:00",
                                "scan_status": "completed", "topics": ["话题A", "话题B"]},
                 "executive_summary": {
+                    "summary": "总体结论：两话题有新的候选变化。",
                     "core_conclusions": [{"query": "话题A", "text": "A结论", "entry_ids": [11]}],
-                    "key_findings": [{"query": "话题B", "text": "B发现", "entry_ids": [22]}]},
+                    "key_findings": [{"query": "话题B", "text": "B发现", "entry_ids": [22]}],
+                    "main_recommendations": ["继续核对话题B来源"]},
                 "scope_methodology": {"sources": ["a.example"],
                     "time_range": {"start": "未提供", "end": "未提供"},
                     "business_scope": ["话题A", "话题B"], "sample_scope": {"candidate_rows": 2},
@@ -340,7 +342,10 @@ class TestCli(unittest.TestCase):
                 "core_information": {"topics": [
                     {"query": "话题A", "facts": [{"entry_id": 11, "title": "A来源记录",
                         "source_domain": "a.example", "discovered_at": "未提供",
-                        "deep_check_label": "未深查"}], "opinions": [{"text": "A观点", "entry_ids": [11]}]},
+                        "deep_check_label": "未深查"}], "key_events": [{"entry_id": 11,
+                        "title": "A重点条目", "source_domain": "a.example", "risk_level": "urgent",
+                        "e_score": 90, "snippet": "A摘要", "deep_check_label": "已深查"}],
+                     "opinions": [{"text": "A观点", "entry_ids": [11]}]},
                     {"query": "话题B", "facts": [{"entry_id": 22, "title": "B来源记录",
                         "source_domain": "b.example", "discovered_at": "未提供",
                         "deep_check_label": "已深查"}], "opinions": []}]},
@@ -361,6 +366,9 @@ class TestCli(unittest.TestCase):
             self.assertIn(section, out)
         self.assertIn("[话题A] 核心结论：A结论", out)
         self.assertIn("[话题B] 关键发现：B发现", out)
+        self.assertIn("核心结论（总体）：总体结论：两话题有新的候选变化。", out)
+        self.assertIn("主要建议：继续核对话题B来源", out)
+        self.assertIn("A重点条目", out)
         self.assertIn("A来源记录", out)
         self.assertIn("B来源记录", out)
         self.assertIn("观点：A观点", out)

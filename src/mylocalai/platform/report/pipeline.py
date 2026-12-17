@@ -675,6 +675,7 @@ class PatrolReport:
             "sections": self._sections(
                 scan_id=scan_id_v, as_of=as_of, scan_status=scan_status_v,
                 title=fields.get("title") or f"第 {scan_id_v} 轮巡检报告",
+                summary=fields.get("summary") or _fallback_summary(counts),
                 entries=entries_s, queries=queries_s, counts=counts,
                 topic_stats=agg["topic_stats"], changes=agg["changes"],
                 topic_reports=fields.get("topic_reports", []), gaps=gaps,
@@ -708,7 +709,8 @@ class PatrolReport:
             "sections": self._sections(
                 scan_id=scan_id_v, as_of=self._now(),
                 scan_status=str(scan_status or "").strip(),
-                title=f"第 {scan_id_v} 轮巡检报告", entries=[], queries=[],
+                title=f"第 {scan_id_v} 轮巡检报告",
+                summary=_fallback_summary(counts), entries=[], queries=[],
                 counts=counts, topic_stats=[], changes={}, topic_reports=[], gaps=[
                     f"报告生成遇到未预期异常（{type(exc).__name__}），仅输出代码汇总空壳"],
                 followups=[]),
@@ -737,7 +739,7 @@ class PatrolReport:
         }
 
     def _sections(self, *, scan_id: int, as_of: str, scan_status: str,
-                  title: str, entries: List[Dict[str, Any]],
+                  title: str, summary: str, entries: List[Dict[str, Any]],
                   queries: List[Dict[str, Any]], counts: Dict[str, Any],
                   topic_stats: List[Dict[str, Any]], changes: Dict[str, Any],
                   topic_reports: List[Dict[str, Any]], gaps: List[str],
@@ -788,6 +790,12 @@ class PatrolReport:
             metric_verified = sum(1 for entry in topic_entries
                                   if str(entry.get("status") or "") == "verified")
             facts = []
+            ranked_entries = sorted(
+                topic_entries,
+                key=lambda entry: (
+                    _RISK_LEVELS.index(_risk_level_or_notice(entry.get("risk_level"))),
+                    _as_float(entry.get("e_score")) or 0.0),
+                reverse=True)
             for entry in topic_entries:
                 facts.append({
                     "entry_id": _as_int(entry.get("id"), None),
@@ -799,6 +807,17 @@ class PatrolReport:
                     "risk_level": _risk_level_or_notice(entry.get("risk_level")),
                     "source_note": "来源条目记录，非独立事实核验",
                 })
+            key_events = [{
+                "entry_id": _as_int(entry.get("id"), None),
+                "title": str(entry.get("title") or "未提供"),
+                "source_domain": str(entry.get("domain") or "未提供"),
+                "discovered_at": str(entry.get("discovered_at") or "未提供"),
+                "risk_level": _risk_level_or_notice(entry.get("risk_level")),
+                "e_score": _as_float(entry.get("e_score")),
+                "snippet": _entry_snippet(entry) or "未提供",
+                "deep_check_label": str(entry.get("verdict_label") or "未深查/未提供"),
+                "source_note": "按代码风险档位与 E 值排序的重点来源条目；非事件聚类或事实核验",
+            } for entry in ranked_entries[:_TOP_TITLES]]
             topic_rows.append({
                 "query": query,
                 "metrics": {
@@ -811,15 +830,23 @@ class PatrolReport:
                     "risk_distribution": topic_risk,
                 },
                 "facts": facts,
+                "key_events": key_events,
                 "opinions": narrative.get("opinions", []),
             })
             conclusion = narrative.get("conclusion")
             if conclusion:
                 conclusions.append({"query": query, "text": conclusion,
                                     "entry_ids": narrative.get("entry_ids", [])})
-            for text in narrative.get("key_findings", []):
+            for item in narrative.get("key_findings", []):
+                # 新契约为 {text, entry_ids}；保留旧版本直接给字符串的兼容。
+                if isinstance(item, dict):
+                    text = item.get("text", "")
+                    entry_ids = item.get("entry_ids", [])
+                else:
+                    text = item
+                    entry_ids = narrative.get("entry_ids", [])
                 findings.append({"query": query, "text": text,
-                                 "entry_ids": narrative.get("entry_ids", [])})
+                                 "entry_ids": entry_ids})
             insights.append({"query": query, **{
                 key: narrative.get(key, []) for key in
                 ("trends", "comparisons", "causes", "impacts", "problems",
@@ -863,8 +890,10 @@ class PatrolReport:
         return {
             "basic_info": {"title": title, "scan_id": scan_id, "as_of": as_of,
                            "scan_status": scan_status, "topics": query_names},
-            "executive_summary": {"core_conclusions": conclusions,
+            "executive_summary": {"summary": summary,
+                                  "core_conclusions": conclusions,
                                   "key_findings": findings,
+                                  "main_recommendations": list(followups),
                                   "fallback_summary": _fallback_summary(counts)},
             "scope_methodology": {
                 "sources": sources or ["未提供"], "time_range": time_range,

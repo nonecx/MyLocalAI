@@ -1148,8 +1148,9 @@
     reportLine(s1, "巡检状态", basic.scan_status || payload.scan_status);
     reportLine(s1, "话题", (basic.topics || []).join("、") || "未提供");
 
-    const s2 = reportSection(root, "2. 执行摘要：核心结论与关键发现");
-    reportLine(s2, "总体摘要", exec.fallback_summary || payload.summary);
+    const s2 = reportSection(root, "2. 执行摘要：核心结论、关键发现与主要建议");
+    reportLine(s2, "核心结论（总体）", llmStatus === "ok"
+      ? (exec.summary || payload.summary) : payload.summary);
     if (llmStatus === "ok") {
       const conclusions = Array.isArray(exec.core_conclusions) ? exec.core_conclusions : [];
       const findings = Array.isArray(exec.key_findings) ? exec.key_findings : [];
@@ -1157,16 +1158,18 @@
         const block = document.createElement("div");
         const h = document.createElement("h4"); h.textContent = query || "未命名话题";
         block.appendChild(h);
-        [...conclusions.filter((x) => x.query === query),
-          ...findings.filter((x) => x.query === query)].forEach((x) => {
-          const p = document.createElement("p");
-          const ids = Array.isArray(x.entry_ids) && x.entry_ids.length
-            ? `（条目 ${x.entry_ids.join("、")}）` : "";
-          p.textContent = `${x.text || ""}${ids}`;
-          block.appendChild(p);
+        [["关键结论", conclusions], ["关键发现", findings]].forEach(([label, rows]) => {
+          rows.filter((x) => x.query === query).forEach((x) => {
+            const p = document.createElement("p");
+            const ids = Array.isArray(x.entry_ids) && x.entry_ids.length
+              ? `（条目 ${x.entry_ids.join("、")}）` : "";
+            p.textContent = `${label}：${x.text || ""}${ids}`;
+            block.appendChild(p);
+          });
         });
         s2.appendChild(block);
       });
+      reportList(s2, "主要建议", exec.main_recommendations || payload.followups);
     } else reportLine(s2, "叙述状态", `本轮未生成叙述性内容（${statusText}）`);
 
     const s3 = reportSection(root, "3. 数据来源与范围口径");
@@ -1206,6 +1209,14 @@
         const f = fact || {};
         return `${f.entry_id == null ? "未落库条目" : `E${f.entry_id}`}｜${f.title || "未提供"}｜${f.source_domain || "未提供"}｜${f.discovered_at || "未提供"}｜${f.snippet || "未提供"}｜深查：${f.deep_check_label || "未提供"}`;
       });
+      reportList(block, "重点事件/条目（按风险与 E 排序，非事件聚类）", topic.key_events,
+        (event) => {
+          const e = event || {};
+          return `${e.entry_id == null ? "未落库条目" : `E${e.entry_id}`}｜${e.title || "未提供"}`
+            + `｜来源 ${e.source_domain || "未提供"}｜风险 ${e.risk_level || "未提供"}`
+            + `｜E=${e.e_score ?? "未提供"}｜${e.snippet || "未提供"}`
+            + `｜深查：${e.deep_check_label || "未提供"}`;
+        });
       reportList(block, "观点/解释", llmStatus === "ok" ? topic.opinions : [],
         (x) => `${x.text || ""}${x.entry_ids && x.entry_ids.length ? `（条目 ${x.entry_ids.join("、")}）` : ""}`);
       s4.appendChild(block);
