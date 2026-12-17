@@ -203,9 +203,47 @@ class PlatformRunner:
 
     # ---- 监控词解析 ----
 
-    def _resolve_queries(self, explicit: Optional[List[str]]) -> List[Tuple[int, str]]:
-        """显式查询词优先；否则取库内启用监控词；库空时用规则段做首次种子。"""
+    def _resolve_queries(self, explicit: Optional[List[str]],
+                         query_ids: Optional[List[int]] = None) -> List[Tuple[int, str]]:
+        """解析本轮监控词。
+
+        ``query_ids`` 是已校验的窄范围入口：只读取库内仍存在且启用的
+        监控词，绝不调用 ``ensure_watch_query``，避免选中的话题在巡检竞态
+        中被删除后又按文本重新创建。未传 ``query_ids`` 时保留旧的文本
+        ``queries`` 行为（文本入口仍可为 CLI/兼容调用方创建监控词）。
+        """
         cap = max(1, int(self.rules.get("max_queries_per_scan", 5)))
+        if query_ids is not None:
+            # 选择入口只接受 ID；对不存在/停用的话题静默跳过，API 层在
+            # 启动后台线程前会把它们分别呈现为 400/409。若巡检开始后
+            # 话题被停用/删除，这里同样 fail-safe 地不外发、不重建。
+            wanted: List[int] = []
+            for raw_id in query_ids:
+                try:
+                    query_id = int(raw_id)
+                except (TypeError, ValueError):
+                    continue
+                if query_id <= 0 or query_id in wanted:
+                    continue
+                wanted.append(query_id)
+                if len(wanted) >= cap:
+                    break
+            if not wanted:
+                return []
+            rows = self.store.list_watch_queries(enabled_only=True)
+            by_id: Dict[int, Dict[str, Any]] = {}
+            for row in rows:
+                try:
+                    by_id[int(row["id"])] = row
+                except (KeyError, TypeError, ValueError):
+                    continue
+            out: List[Tuple[int, str]] = []
+            for query_id in wanted:
+                row = by_id.get(query_id)
+                query = str((row or {}).get("query") or "").strip()
+                if query:
+                    out.append((query_id, query))
+            return out
         if explicit:
             out: List[Tuple[int, str]] = []
             seen = set()
@@ -231,8 +269,13 @@ class PlatformRunner:
     # ---- 主流程 ----
 
     def scan(self, *, queries: Optional[List[str]] = None,
+             query_ids: Optional[List[int]] = None,
              cancel_check: Optional[Callable[[], bool]] = None) -> Dict[str, Any]:
-        """跑一次巡检。**绝不抛异常**：任何失败都落成 scan 状态与 summary 字段。"""
+        """跑一次巡检。**绝不抛异常**：任何失败都落成 scan 状态与 summary 字段。
+
+        ``query_ids`` 用于只巡查指定的启用话题，优先于旧的文本
+        ``queries`` 入口。默认不传仍巡查全部启用话题。
+        """
         started = time.perf_counter()
         summary: Dict[str, Any] = {
             "scan_id": None, "status": "failed", "queries": [],
@@ -271,7 +314,7 @@ class PlatformRunner:
             self._finish(scan_id, summary, started)
             return summary
 
-        resolved = self._resolve_queries(queries)
+        resolved = self._resolve_queries(queries, query_ids=query_ids)
         if not resolved:
             summary["status"] = "completed"
             summary["warnings"].append("没有启用中的监控词（可在平台页添加）")

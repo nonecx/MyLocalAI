@@ -42,10 +42,12 @@ class StubRunner:
         self.summary = summary or OK_SUMMARY
         self.gate = gate
         self.calls = []
+        self.query_id_calls = []
         self.cancel_seen = []
 
-    def scan(self, *, queries=None, cancel_check=None):
+    def scan(self, *, queries=None, query_ids=None, cancel_check=None):
         self.calls.append(queries)
+        self.query_id_calls.append(query_ids)
         if self.gate is not None:
             self.gate.wait(2.0)
         self.cancel_seen.append(bool(cancel_check and cancel_check()))
@@ -139,6 +141,13 @@ class TestSchedulerLifecycle(unittest.TestCase):
         gate.set()
         self.assertTrue(_wait_for(lambda: sched.trigger_async()))   # 空闲后可触发
         sched.stop()
+
+    def test_trigger_async_passes_selected_query_ids(self):
+        runner = StubRunner()
+        sched = PlatformScheduler(runner=runner, rules_loader=lambda: RULES_ON)
+        self.assertTrue(sched.trigger_async(query_ids=[7]))
+        self.assertTrue(_wait_for(lambda: len(runner.query_id_calls) == 1))
+        self.assertEqual(runner.query_id_calls, [[7]])
 
     def test_scan_exception_never_escapes(self):
         class BoomRunner:

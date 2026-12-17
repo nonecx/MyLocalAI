@@ -155,6 +155,16 @@ class SourceTestIn(BaseModel):
     query: str = ""
 
 
+class ScanIn(BaseModel):
+    """POST /api/platform/scan 的可选单话题筛选；省略 body 即巡查全部。"""
+
+    query_id: Optional[int] = None
+
+    class Config:
+        # Never silently interpret a misspelled scope key as a full scan.
+        extra = "forbid"
+
+
 @router.get("/status")
 def platform_status() -> Dict[str, Any]:
     """调度器状态 + 最近巡检摘要 + 外部授权态（前端据此出引导卡）。"""
@@ -419,9 +429,29 @@ def platform_source_test_alias(source_id: int,
 
 
 @router.post("/scan")
-def platform_scan_trigger() -> Dict[str, Any]:
-    """触发一次巡检（后台线程执行）。已有巡检在跑 → started=false（单飞）。"""
-    started = get_scheduler().trigger_async()
+def platform_scan_trigger(body: Optional[ScanIn] = None) -> Dict[str, Any]:
+    """触发一次巡检（后台线程执行）。
+
+    默认扫描全部启用话题；提供 ``{"query_id": ...}`` JSON body 时，
+    先在当前库校验话题存在且启用，再把仅此一个 id 传入后台。不存在返回
+    400，已停用返回 409，避免 runner 的文本兼容入口重新创建监控词。
+    """
+    selected_id = body.query_id if body is not None else None
+    if selected_id is not None:
+        try:
+            selected_id = int(selected_id)
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail="话题 id 必须是正整数") from exc
+        if selected_id <= 0:
+            raise HTTPException(status_code=400, detail="话题 id 必须是正整数")
+        row = get_store().get_watch_query(selected_id)
+        if row is None:
+            raise HTTPException(status_code=400, detail=f"话题不存在: {selected_id}")
+        if not bool(row.get("enabled")):
+            raise HTTPException(status_code=409, detail=f"话题已停用: {selected_id}")
+        started = get_scheduler().trigger_async(query_ids=[selected_id])
+    else:
+        started = get_scheduler().trigger_async()
     return {"started": started}
 
 
