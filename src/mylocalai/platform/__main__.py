@@ -133,7 +133,14 @@ def _print_report_sections(sections: Dict[str, Any], llm_status: str) -> None:
           f" · 状态：{basic.get('scan_status') or '未提供'}")
     print(f"    话题：{'、'.join(basic.get('topics') or []) or '未提供'}")
 
-    print("  2. 执行摘要：核心结论与关键发现")
+    print("  2. 执行摘要：核心结论、关键发现与主要建议")
+    summary = executive.get("summary")
+    if llm_status == "ok":
+        summary = summary or ""
+    else:
+        summary = summary or executive.get("fallback_summary")
+    if summary:
+        print(f"    核心结论（总体）：{summary}")
     if llm_status == "ok":
         for label, key in (("核心结论", "core_conclusions"), ("关键发现", "key_findings")):
             rows = executive.get(key) or []
@@ -141,8 +148,8 @@ def _print_report_sections(sections: Dict[str, Any], llm_status: str) -> None:
                 ids = ", ".join(str(i) for i in row.get("entry_ids", []))
                 suffix = f"（条目 {ids}）" if ids else ""
                 print(f"    [{row.get('query') or '未命名话题'}] {label}：{row.get('text', '')}{suffix}")
-    elif executive.get("fallback_summary"):
-        print(f"    {executive['fallback_summary']}")
+        for text in (executive.get("main_recommendations") or []):
+            print(f"    主要建议：{text}")
 
     print("  3. 数据来源与范围口径")
     print(f"    来源域名：{'、'.join(scope.get('sources') or []) or '未提供'}")
@@ -164,6 +171,12 @@ def _print_report_sections(sections: Dict[str, Any], llm_status: str) -> None:
             entry = f"E{fact['entry_id']}" if fact.get("entry_id") is not None else "未落库条目"
             print(f"      {entry} · {fact.get('title') or '未提供'} · 来源 {fact.get('source_domain') or '未提供'}"
                   f" · 时间 {fact.get('discovered_at') or '未提供'} · 深查 {fact.get('deep_check_label') or '未提供'}")
+        for event in topic.get("key_events") or []:
+            entry = f"E{event['entry_id']}" if event.get("entry_id") is not None else "未落库条目"
+            print(f"      重点事件/条目（按风险与 E 排序，非事件聚类）：{entry} · "
+                  f"{event.get('title') or '未提供'} · 来源 {event.get('source_domain') or '未提供'} · "
+                  f"风险 {event.get('risk_level') or '未提供'} · E={event.get('e_score') or '未提供'} · "
+                  f"{event.get('snippet') or '未提供'} · 深查 {event.get('deep_check_label') or '未提供'}")
         if llm_status == "ok":
             for opinion in topic.get("opinions") or []:
                 ids = ", ".join(str(i) for i in opinion.get("entry_ids", []))

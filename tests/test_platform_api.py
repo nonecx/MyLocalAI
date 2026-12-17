@@ -676,7 +676,7 @@ class TestPlatformFrontendConsistency(unittest.TestCase):
         self.assertIn('const root = $("#platformReportSections")', self.js)
         headings = (
             "1. 标题与基本信息",
-            "2. 执行摘要：核心结论与关键发现",
+            "2. 执行摘要：核心结论、关键发现与主要建议",
             "3. 数据来源与范围口径",
             "4. 核心信息总结：事实与观点分开",
             "5. 分析洞察",
@@ -691,12 +691,15 @@ class TestPlatformFrontendConsistency(unittest.TestCase):
                       self.js)
         self.assertIn("(Array.isArray(insight.topics) ? insight.topics : []).forEach((topic)",
                       self.js)
-        self.assertIn("conclusions.filter((x) => x.query === query)", self.js)
-        self.assertIn("findings.filter((x) => x.query === query)", self.js)
+        self.assertIn('[["关键结论", conclusions], ["关键发现", findings]]', self.js)
         self.assertIn('const changes = core.changes && typeof core.changes === "object"', self.js)
         self.assertIn('const metrics = topic.metrics && typeof topic.metrics === "object"', self.js)
         self.assertIn('reportLine(block, "核心数据"', self.js)
         self.assertIn('reportLine(s4, "与上一轮主要变化"', self.js)
+        self.assertIn('exec.summary || payload.summary', self.js)
+        self.assertIn('reportList(s2, "主要建议"', self.js)
+        self.assertIn('topic.key_events', self.js)
+        self.assertIn('重点事件/条目（按风险与 E 排序，非事件聚类）', self.js)
 
     def test_cards_platform_classes_have_css(self):
         """cards.js 的 renderPlatform（对话里的平台卡）用的 platform-* 类必须

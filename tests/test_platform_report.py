@@ -253,6 +253,14 @@ class TestNarrateOk(unittest.TestCase):
         self.assertIn("来源条目记录", sections["core_information"]["topics"][0]["facts"][0]["source_note"])
         self.assertEqual(sections["core_information"]["topics"][0]["opinions"][0]["text"],
                          "当前样本可用于继续观察")
+        executive = sections["executive_summary"]
+        self.assertEqual(executive["summary"], GOOD_LLM["summary"])
+        self.assertEqual(executive["main_recommendations"], GOOD_LLM["followups"])
+        self.assertEqual(executive["key_findings"], [{
+            "query": "话题A", "text": "多条条目涉及同一监控话题",
+            "entry_ids": [101, 102]}])
+        self.assertEqual(sections["core_information"]["topics"][0]["key_events"][0]["entry_id"], 103)
+        self.assertEqual(sections["core_information"]["topics"][0]["key_events"][0]["risk_level"], "urgent")
         self.assertEqual(sections["insights"]["topics"][0]["trends"][0]["text"],
                          "热度环比上升")
 
@@ -309,6 +317,11 @@ class TestNarrateOk(unittest.TestCase):
             {"query": "话题A", "text": "A观察", "entry_ids": [101]},
             {"query": "话题B", "text": "B观察", "entry_ids": [202]},
         ])
+        self.assertEqual(sections["executive_summary"]["key_findings"], [
+            {"query": "话题A", "text": "A发现", "entry_ids": [101]},
+            {"query": "话题B", "text": "B发现", "entry_ids": [202]},
+        ])
+        self.assertEqual([row["entry_id"] for row in core[1]["key_events"]], [202])
         self.assertTrue(any(e["category"] == "unknown_entry_id" for e in payload["errors"]))
         user = stub.calls[0][1]
         self.assertLess(user.index("【话题：话题A】"), user.index("[E101]"))
