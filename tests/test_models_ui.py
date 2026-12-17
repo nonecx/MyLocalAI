@@ -309,6 +309,16 @@ class SettingsUiStructureTest(unittest.TestCase):
         self.assertFalse(_matches(self.css, r"(?m)^\s*:root\s*\{"),
                          "settings.css 不该重新定义 :root 配色")
 
+    def test_privacy_and_skills_panes_can_scroll(self):
+        """设置弹层内容超出可视区时，隐私和技能页仍可滚动到保存操作。"""
+        matched = re.search(r"\.settings-privacy\s*\{([^}]*)\}", self.css, re.S)
+        self.assertIsNotNone(matched, "settings.css 缺少隐私/技能面板布局")
+        rules = matched.group(1)
+        self.assertTrue(_has(rules, "min-height: 0"),
+                        "弹层内的滚动 flex 子项必须允许收缩")
+        self.assertTrue(_has(rules, "overflow-y: auto"),
+                        "隐私和技能页面必须可纵向滚动到保存按钮")
+
     def test_settings_classes_have_styles(self):
         """settings.js 里出现的 settings-* 类在 settings.css 都有定义（否则面板裸奔）。"""
         used = set()
