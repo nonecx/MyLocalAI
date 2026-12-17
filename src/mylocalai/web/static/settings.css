@@ -437,7 +437,14 @@
 .settings-link { color: var(--primary); font-size: 13px; text-decoration: none; }
 .settings-link:hover { text-decoration: underline; }
 
-.settings-privacy { display: flex; flex-direction: column; gap: 12px; }
+.settings-privacy {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  gap: 12px;
+  min-height: 0;
+  overflow-y: auto;
+}
 .settings-privacy p { font-size: 12.5px; line-height: 1.8; }
 
 /* ---------- 隐私清理（按类别预览 + 二次确认执行；契约第 3 节） ---------- */
