@@ -95,7 +95,17 @@
   };
 
   const SCAN_POLL_MS = 2000;
-  const SCAN_POLL_TIMEOUT_MS = 150000;   // 与 deep_verify deadline 同量级的上限
+  /* 报告阶段 deadline 默认 600s（10 分钟），扫描本身还有 scan_deadline_s；
+     轮询等待上限给 20 分钟，避免进度条在报告阶段中途被前端提前判超时停更。 */
+  const SCAN_POLL_TIMEOUT_MS = 1200000;
+  /* 进度阶段中文兜底：后端事件自带 label 优先；仅缺 label 时按 stage 映射。 */
+  const SCAN_PROGRESS_STAGES = {
+    preparing: "准备巡查",
+    collecting: "采集与初筛",
+    verifying: "深查",
+    reporting: "正在生成巡查报告",
+    finishing: "收尾",
+  };
   const WARN_LIMIT = 200;                // 摘要「高风险 N 条」要如实计数，不截在 20
 
   let feedRiskFilter = "";                // 当前信息流筛选（"" / "high,urgent" / "suspect" / "notice"）
@@ -472,6 +482,53 @@
     }
   }
 
+  function formatProgressElapsed(elapsedS) {
+    const total = Math.max(0, Math.floor(Number(elapsedS) || 0));
+    const minutes = Math.floor(total / 60);
+    const seconds = total % 60;
+    if (!minutes) return `已用时 ${seconds} 秒`;
+    return `已用时 ${minutes} 分 ${String(seconds).padStart(2, "0")} 秒`;
+  }
+
+  /* 真实巡查进度条：只渲染后端 /status.progress（阶段/详情/百分比/已用时均来自后端，
+     已用时由后端按单调钟实时算，每轮轮询刷新）。无进度或巡检非 busy 时隐藏并复位。 */
+  function renderScanProgress(progress) {
+    const box = $("#platformScanProgress");
+    if (!box) return;
+    const stage = (progress && typeof progress === "object" && typeof progress.stage === "string")
+      ? progress.stage.trim() : "";
+    const pctValue = (progress && typeof progress === "object") ? Number(progress.percent) : NaN;
+    if (!stage || !Number.isFinite(pctValue)) {
+      box.classList.add("hidden");
+      box.setAttribute("aria-valuenow", "0");
+      box.setAttribute("aria-valuetext", "尚未开始");
+      const bar = $("#platformScanProgressBar");
+      if (bar) bar.style.width = "0%";
+      ["#platformScanProgressLabel", "#platformScanProgressPercent",
+        "#platformScanProgressElapsed", "#platformScanProgressDetail"].forEach((sel) => {
+        const el = $(sel);
+        if (el) el.textContent = "";
+      });
+      return;
+    }
+    const pct = Math.max(0, Math.min(100, Math.round(pctValue)));
+    const label = String(progress.label || SCAN_PROGRESS_STAGES[stage] || stage);
+    const detail = String(progress.detail || "");
+    box.classList.remove("hidden");
+    box.setAttribute("aria-valuenow", String(pct));
+    box.setAttribute("aria-valuetext", `${label} ${pct}%`);
+    const labelEl = $("#platformScanProgressLabel");
+    if (labelEl) labelEl.textContent = label;
+    const pctEl = $("#platformScanProgressPercent");
+    if (pctEl) pctEl.textContent = `${pct}%`;
+    const elapsedEl = $("#platformScanProgressElapsed");
+    if (elapsedEl) elapsedEl.textContent = formatProgressElapsed(progress.elapsed_s);
+    const bar = $("#platformScanProgressBar");
+    if (bar) bar.style.width = `${pct}%`;
+    const detailEl = $("#platformScanProgressDetail");
+    if (detailEl) detailEl.textContent = detail;
+  }
+
   function renderStatus(status) {
     const bar = $("#platformStatusBar");
     if (!bar) return;
@@ -501,6 +558,8 @@
     /* BUG-15：超时提示不是终态——只要后端真实状态已不在巡检，立刻清掉超时文案
        （之后刷新/切换视图走到这里即恢复；按钮 busy 态同一条路径一起归位） */
     if (!busy) clearScanTimeoutHint();
+    /* 进度条同样只认后端真实状态：完成/失败/取消后立即隐藏复位；busy 且无 progress 也隐藏。 */
+    renderScanProgress(busy ? status.progress : null);
     /* 抽屉授权引导卡：授权后收起（fail-closed 的反面是不画蛇添足） */
     $("#platformDrawerAuth").classList.toggle("hidden", authorized);
     renderSummary();
@@ -2120,6 +2179,11 @@
       renderSources(sources);
       renderReport(report);
       fillDomainSelects();     // 绑定多选选项来自刚拿到的监控词清单
+      /* 刷新页面/切回平台时若后端巡检仍在进行：恢复进度轮询，直到真实结束。
+         超时（scanPollTimedOut）后不自动重启，避免无限轮询。 */
+      if (status && status.scan_in_progress && !scanPollTimer && !scanPollTimedOut) {
+        pollScanDone();
+      }
     } catch (e) { /* 平台数据加载失败不弹窗；切走再切回本视图再试 */
     }
   }
@@ -2233,11 +2297,16 @@
       scanBtn.disabled = true;
       scanBtn.textContent = "巡检中…";
     }
+    /* 后端 trigger_async 已在起线程前发布 preparing 0% 占位；先显示初始态，下一次轮询接真值。 */
+    renderScanProgress({ stage: "preparing", label: SCAN_PROGRESS_STAGES.preparing,
+      detail: "已启动巡检，正在读取后端进度…", percent: 0, elapsed_s: 0 });
     pollScanDone();
   }
 
   function pollScanDone() {
     if (scanPollTimer) clearTimeout(scanPollTimer);
+    /* 哨兵：已进入轮询（等待首个 tick 或下一次定时器），防止 refreshAll 再次启动并行轮询。 */
+    scanPollTimer = -1;
     const startedAt = Date.now();
     const tick = async () => {
       let status = null;

@@ -29,13 +29,13 @@
     ]
   },
   "report": {
-    "_comment": "巡检报告：每轮巡检结束生成一次报告。LLM 做语言组织与逻辑判断、不做真假判断；enabled=false 时只出代码汇总（counts/topic_stats/highlights/changes，不调 LLM）。max_tokens 是含推理内容的输出预算（high 推理档会先消耗思考 token 再写 JSON），上限 32000；deadline_s 为 [10,600] 秒，默认 180 秒以容纳 high 推理与重试/备用链。",
+    "_comment": "巡检报告：每轮巡检结束生成一次报告。LLM 做语言组织与逻辑判断、不做真假判断；enabled=false 时只出代码汇总（counts/topic_stats/highlights/changes，不调 LLM）。max_tokens 是含推理内容的输出预算（high 推理档会先消耗思考 token 再写 JSON），默认 100000、上限 500000；deadline_s 为 [10,600] 秒，默认 600 秒（10 分钟）以容纳 high 推理、完整 JSON 正文、重试/备用链与长报告。",
     "enabled": true,
     "max_llm_calls": 1,
     "max_entries": 20,
     "max_chars_per_entry": 300,
-    "deadline_s": 180,
-    "max_tokens": 16000,
+    "deadline_s": 600,
+    "max_tokens": 100000,
     "max_parse_retries": 1
   },
   "watch_queries": [],

@@ -129,9 +129,10 @@
 
 ## 6. 预算与降级
 
-- 每轮最多一次 LLM 调用（`report.max_llm_calls`，默认 1）；报告调用 `max_tokens` 默认 16000
-  （上限 32000）、`deadline_s` 默认 180（上限 600），并显式 `extra_params={}` 关闭 reasoning
-  （避免推理占满输出预算）；high 推理档会先占用输出预算，需要给足 `report.max_tokens`；
+- 每轮最多一次 LLM 调用（`report.max_llm_calls`，默认 1）；报告调用 `max_tokens` 默认
+  100000（上限 500000）、`deadline_s` 默认 600（10 分钟，上限 600），并显式
+  `extra_params={}` 关闭 reasoning（避免推理占满输出预算）；high 推理档会先占用输出
+  预算，需要给足 `report.max_tokens`；报告阶段进度条会持续显示阶段与已用时，不是卡死；
 - **解析重试**：仅当输出无法解析/被截断/仅返回思考内容时，在同一个 `deadline_s` 内最多重试
   `report.max_parse_retries` 次（默认 1）；第二次 user 追加“上次输出无法解析/被截断；请只输出
   合法 JSON，压缩篇幅确保闭合”。传输错误/预算耗尽/调用异常/返回形状不符不重试。每次尝试都

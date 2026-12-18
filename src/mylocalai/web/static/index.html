@@ -459,6 +459,19 @@
       </div>
     </section>
     <div id="platformScanHint" class="platform-scan-hint hidden" role="status"></div>
+    <!-- 巡查进度条：后端真实进度快照驱动（GET /api/platform/status 的 progress）。
+         无进度/巡检结束后整块 hidden；纯 textContent 更新，不用 innerHTML。 -->
+    <div id="platformScanProgress" class="platform-scan-progress hidden"
+      role="progressbar" aria-label="巡查进度" aria-valuemin="0" aria-valuemax="100"
+      aria-valuenow="0" aria-valuetext="尚未开始">
+      <div class="platform-scan-progress-head">
+        <span id="platformScanProgressLabel" class="platform-scan-progress-label"></span>
+        <span id="platformScanProgressPercent" class="platform-scan-progress-percent"></span>
+        <span id="platformScanProgressElapsed" class="platform-scan-progress-elapsed"></span>
+      </div>
+      <div class="platform-scan-progress-track"><i id="platformScanProgressBar"></i></div>
+      <div id="platformScanProgressDetail" class="platform-scan-progress-detail"></div>
+    </div>
 
     <!-- 巡检报告卡（platformReport）：报告 = 巡检结束时代码汇总 + LLM 整理，
          只述证据、不做真假判断。骨架只放分区容器，内容由 platform.js 的
