@@ -41,6 +41,7 @@ class TestDefaults(unittest.TestCase):
         self.assertEqual(warnings, [])
         self.assertFalse(loaded["enabled"])
         self.assertEqual(loaded["scan_interval_s"], 900)
+        self.assertEqual(loaded["screen"]["heat_screen_e"], 30)
         self.assertEqual(loaded["deep_verify"]["max_per_scan"], 3)
         self.assertEqual(loaded["risk"]["levels"]["urgent"], 80)
         self.assertEqual(loaded["watch_queries"], [])

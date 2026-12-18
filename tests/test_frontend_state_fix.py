@@ -136,9 +136,11 @@ class PlatformScanStateTest(_FrontendFiles):
         self.assertIn("refreshAll()", body, "巡检收尾没有刷新页面数据")
         self.assertIn("scan_in_progress", body, "完成判据应读后端 scan_in_progress")
         refresh = _function_body(self.platform, "refreshAll")
-        for loader in ("loadStatus()", "loadScans()", "loadReport()"):
+        for loader in ("loadStatus()", "loadScans()"):
             self.assertIn(loader, refresh,
                           f"refreshAll 少了 {loader}：完成后状态/扫描记录/报告刷新不全")
+        self.assertIn("loadReport(scanId)", refresh,
+                      "完成后报告必须按最近巡检 scan_id 加载")
 
     def test_timeout_is_not_terminal(self):
         """超时只结束「本页自动等」，必须留下可恢复路径（刷新/切视图清掉文案）。"""
@@ -497,14 +499,17 @@ class CrossAgentContractTest(_FrontendFiles):
         missing = sorted(name for name in used if name not in defined)
         self.assertEqual(missing, [], f"platform.js 用了 platform.css 未定义的类：{missing}")
 
-    def test_refresh_all_keeps_seven_parallel_loaders(self):
+    def test_refresh_all_loads_report_for_last_scan_id(self):
         block = re.search(r"async function refreshAll\(\)\s*\{(.*?)\n  \}",
                           self.platform, re.S)
         self.assertIsNotNone(block, "platform.js 里找不到 refreshAll")
         for loader in ("loadStatus()", "loadWarnings()", "loadWatch()", "loadFeed()",
-                       "loadScans()", "loadSources()", "loadReport()"):
+                       "loadScans()", "loadSources()"):
             self.assertIn(loader, block.group(1),
-                          f"refreshAll 的并行加载少了 {loader}")
+                          f"refreshAll 的加载少了 {loader}")
+        self.assertIn("status.last_scan.scan_id", block.group(1))
+        self.assertIn("loadReport(scanId)", block.group(1))
+        self.assertIn("${PLATFORM_API.reports}/${encodeURIComponent(scanId)}", self.platform)
         self.assertIn("Promise.all(", block.group(1))
 
     def test_install_js_keeps_pwa_contract(self):

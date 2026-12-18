@@ -491,7 +491,7 @@ scripts\ci.cmd
 .venv/Scripts/python.exe tests/rumor_agent_e2e.py --out .tmp/verify/out
 ```
 
-离线套件共 3161 个用例（unittest discover 全量；2026-12-17 实测；本轮包含 `tests/test_search_telemetry.py` 4 个 observer 专项用例及研究流水线 68/68 定向通过；全量运行结果见下方说明；此前 3130 为旧计数）。新增模型设置自定义提供方恢复提示回归测试于 2026-12-15 实测；2026-12-14 主张适配/资料收集覆盖回归分支实测
+离线套件共 3180 个用例（unittest discover 全量；2026-12-18 实测；本轮包含 `tests/test_search_telemetry.py` 4 个 observer 专项用例及研究流水线 68/68 定向通过；全量运行结果见下方说明；此前 3161 为旧计数）。新增模型设置自定义提供方恢复提示回归测试于 2026-12-15 实测；2026-12-14 主张适配/资料收集覆盖回归分支实测
 （该 3069 项基线已含 +17 例：批次降级聚合、监测 0 结果 quality、started_at、证据 domain 双兜底）；2026-12-07 第三轮体验修复后实测
 （+22 例：`tests/test_ux_round2_health_fix.py` 健康可达性、`test_ux_round2_small_fixes.py`
 隐私中文 400 与模型配置 GET→PUT 回环、`test_ux_round2_data_fixes.py` 批次 as_of/监测 0 结果解释/
@@ -1233,10 +1233,16 @@ CLI + 计划任务是另一通道），隐私 fail-closed（外部检索未授�
 话题字段时仍显示原信息流内容。信息流按话题分组收拢，默认展开第一组；顶部「巡查范围」可选
 全部或一个启用话题，选单话题时信息流只呈现该话题。
 
+深查热度门槛默认 `screen.heat_screen_e=30`（此前为 40），让更多中等热度候选进入深查；
+本地话术风险命中仍可独立触发。单轮深查数量与时限仍由 `deep_verify.max_per_scan` 和
+`deep_verify.deadline_s` 控制，门槛调低不绕过隐私授权、预算、截止时间或模型服务自身限制。
+
 平台页 `POST /api/platform/scan` 支持可选 JSON `{ "query_id": <监控词ID> }`：省略请求体或
 留空时仍巡查全部启用话题；指定 ID 时只对该启用话题执行本次手动巡查、收集条目并生成报告，
 不存在/已停用的话题会被拒绝。该范围是**单次触发级**，不改变自动定时巡检的全量范围。六模块
 报告中的摘要、核心事实与洞察继续按话题归组，并以可展开收栏呈现；旧版报告/API payload 兼容。
+平台报告卡按状态接口返回的最近巡检 `scan_id` 读取对应报告；该轮没有持久化报告时显示空态，
+不回退展示其它轮次的报告内容。
 
 ### 巡检报告（2026-11-24，schema v12：scan_reports；当前总 schema v14）
 
@@ -1248,7 +1254,7 @@ CLI + 计划任务是另一通道），隐私 fail-closed（外部检索未授�
 
 | 出口 | 入口 | 说明 |
 |---|---|---|
-| 平台页 | `#platformReport` 报告卡（数据 `GET /api/platform/reports?limit=1`） | 展示六模块：标题与基本信息、结论先行的执行摘要（核心结论→关键发现→主要建议）、数据来源与范围口径、核心信息总结（关键事实/核心数据/主要变化/重点事件条目与观点分开）、分析洞察、风险与局限；摘要/发现/事实/观点/洞察按话题收栏。`llm_status≠ok` 时仍展示代码汇总、来源记录与局限并注明叙述未生成；旧 payload 回退旧渲染；加载失败与"没有报告"分开呈现 |
+| 平台页 | `#platformReport` 报告卡（按状态中的 `scan_id` 请求 `GET /api/platform/reports/{scan_id}`） | 展示六模块：标题与基本信息、结论先行的执行摘要（核心结论→关键发现→主要建议）、数据来源与范围口径、核心信息总结（关键事实/核心数据/主要变化/重点事件条目与观点分开）、分析洞察、风险与局限；摘要/发现/事实/观点/洞察按话题收栏。`llm_status≠ok` 时仍展示代码汇总、来源记录与局限并注明叙述未生成；旧 payload 回退旧渲染；加载失败与"没有报告"分开呈现 |
 | CLI | `python -m mylocalai.platform --once` | 打印六模块和话题分组，执行摘要按核心结论→关键发现→主要建议呈现；重点事件为代码按风险与 E 排序的可追溯条目，不代表事件聚类或事实核验；非 ok 仍展示代码汇总、来源记录与局限并说明叙述未生成；旧 payload 回退旧输出；`--json` 路径不变 |
 | REST | `GET /api/platform/reports?limit=10`（limit 夹取 1–50，空库合法输出）、`GET /api/platform/reports/{scan_id}`（404「巡检报告不存在: {id}」） | 只读 `scan_reports`，本模块不重组、不改写 |
 | 对话 | 助手工具 `platform_feed` kind=`report`（零 LLM 只读）+ `cards.js renderPlatformReport` | 轻量卡；空库合法空卡（「暂无巡检报告」）；坏库诚实降级 |

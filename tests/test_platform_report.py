@@ -327,6 +327,37 @@ class TestNarrateOk(unittest.TestCase):
         self.assertLess(user.index("【话题：话题A】"), user.index("[E101]"))
         self.assertLess(user.index("【话题：话题B】"), user.index("[E202]"))
 
+    def test_entries_for_unknown_query_are_excluded_without_leaking_text(self):
+        queries = [_query(id=1, query="话题A", candidates=1)]
+        entries = [
+            _entry(id=101, query_id=1, title="有效话题记录", domain="valid.example",
+                   discovered_at="2026-11-24T10:00:00+08:00", risk_level="suspect"),
+            _entry(id=909, query_id=999, title="未知话题外部标题秘密", domain="secret.example",
+                   discovered_at="2099-01-01T00:00:00+00:00", risk_level="urgent",
+                   snippet="未知话题外部摘要秘密"),
+        ]
+        payload, stub = _run(entries=entries, queries=queries)
+
+        self.assertEqual(payload["counts"]["risk"],
+                         {"notice": 0, "suspect": 1, "high": 0, "urgent": 0})
+        self.assertEqual([row["entry_id"] for row in payload["highlights"]], [101])
+        sections = payload["sections"]
+        self.assertEqual(sections["scope_methodology"]["sources"], ["valid.example"])
+        self.assertEqual(sections["scope_methodology"]["time_range"], {
+            "start": "2026-11-24T10:00:00+08:00",
+            "end": "2026-11-24T10:00:00+08:00",
+        })
+        facts = sections["core_information"]["topics"][0]["facts"]
+        self.assertEqual([fact["title"] for fact in facts], ["有效话题记录"])
+        diagnostic = next(error for error in payload["errors"]
+                          if error["category"] == "entry_unknown_query")
+        self.assertEqual(diagnostic["detail"], "1 条目引用了当前清单外的话题，已排除")
+        self.assertIn("1 条目因话题归属不在当前清单中已排除", payload["gaps"])
+        rendered = repr(payload) + repr(stub.calls)
+        for secret in ("未知话题外部标题秘密", "secret.example", "未知话题外部摘要秘密",
+                       "2099-01-01"):
+            self.assertNotIn(secret, rendered)
+
     def test_report_sections_missing_scope_is_explicit(self):
         payload, _ = _run(entries=[_entry(id=1, domain="", discovered_at="",
                                           e_score=None, e_prev=None)],

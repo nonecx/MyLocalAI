@@ -115,6 +115,7 @@
   let warningsLoadFailed = false;
   let warningsLoadToken = 0;              // 预警请求序号（只认最新一次，旧响应丢弃）
   let reportLoadToken = 0;                // BUG-18：报告请求序号（空响应/失败只认最新一次）
+  let reportTargetScanId = null;          // 当前报告卡绑定的巡检轮次（重试时保持同一轮）
   let emptyKind = "no-watch";             // 空态类型：no-watch（无监控词）/ no-entries（有词无信息）
   let watchEditId = null;                 // 监控词编辑态：null=新增态，否则为被编辑的 query_id
   let lastDomains = [];                   // 领域表（GET /domains）：徽章中文名与下拉的唯一数据源
@@ -279,7 +280,9 @@
     } catch (e) { return null; }
   }
 
-  /* 巡检报告（GET /reports?limit=1）：取最近一份 {scan_id,title,llm_status,
+  /* 巡检报告：优先按当前最后一轮 scan_id 精确读取，避免手动单话题巡检后
+     误把更早/随后自动全量巡检报告显示为本轮；无运行态 scan_id 时才退最近一份。
+     响应形状 {scan_id,title,llm_status,
      status,as_of,counts,created_at,payload(解析后 dict)}。
      分流口径（与其他 load* 同模式，失败返回 null）：
        - 网络失败 / 非 2xx / JSON 解析失败 → null 且置 reportLoadFailed=true
@@ -288,16 +291,25 @@
          「加载失败」与「无报告」是两回事，不把故障演成「从没巡检过」。
      BUG-18：报告响应同样只认最新一次（reportLoadToken），旧响应返回 undefined，
      renderReport 收到 undefined 直接 no-op——不拿旧报告覆盖新报告、也不污染失败标志。 */
-  async function loadReport() {
+  async function loadReport(scanId) {
     const token = ++reportLoadToken;
     try {
-      const resp = await fetch(`${PLATFORM_API.reports}?limit=1`);
+      const url = (scanId !== null && scanId !== undefined)
+        ? `${PLATFORM_API.reports}/${encodeURIComponent(scanId)}`
+        : `${PLATFORM_API.reports}?limit=1`;
+      const resp = await fetch(url);
       if (token !== reportLoadToken) return undefined;
+      /* 当前 scan 没有可持久报告（如保存被隐私门控关闭）是正常空态，不能回退到
+         上一轮全量报告，否则会造成“本次单话题报告含其它话题”的错觉。 */
+      if (scanId !== null && scanId !== undefined && resp.status === 404) {
+        reportLoadFailed = false;
+        return null;
+      }
       if (!resp.ok) { reportLoadFailed = true; return null; }
       const data = await resp.json();
       if (token !== reportLoadToken) return undefined;
       reportLoadFailed = false;
-      return (data && data.reports && data.reports[0]) || null;
+      return (data && data.report) || (data && data.reports && data.reports[0]) || null;
     } catch (e) {
       if (token !== reportLoadToken) return undefined;
       reportLoadFailed = true;
@@ -1288,7 +1300,7 @@
   function renderReportLoadError() {
     const sec = $("#platformReport");
     if (!sec) return;
-    renderLoadErrorRow(sec, () => loadReport().then(renderReport));
+    renderLoadErrorRow(sec, () => loadReport(reportTargetScanId).then(renderReport));
     sec.classList.remove("hidden");
   }
 
@@ -1455,11 +1467,14 @@
     const gen = ++refreshGeneration;
     try {
       /* 领域表先取：徽章中文名与领域下拉都吃它；失败只退成"显示原始 id + 只有自动推断项" */
-      /* 七路并行：状态 / 预警 / 监控词 / 信息流 / 巡检记录 / 信息源 / 巡检报告；
+      /* 状态先取以便报告绑定到同一 scan_id；其余数据并行，随后按 scan_id 精确取报告。
          单路失败自行降级成对应区域的失败行（render* 收 null 落错误态），不再演成空数据 */
-      const [domains, status, warnings, watch, feed, scans, sources, report] = await Promise.all(
+      const [domains, status, warnings, watch, feed, scans, sources] = await Promise.all(
         [loadDomains(), loadStatus(), loadWarnings(), loadWatch(), loadFeed(), loadScans(),
-         loadSources(), loadReport()]);
+         loadSources()]);
+      const scanId = status && status.last_scan && status.last_scan.scan_id;
+      reportTargetScanId = scanId ?? null;
+      const report = await loadReport(scanId);
       if (gen !== refreshGeneration || currentView !== "platform") return;
       lastDomains = domains;
       renderStatus(status);
