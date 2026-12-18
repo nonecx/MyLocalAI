@@ -708,12 +708,12 @@ class PlatformRunner:
                 except Exception:  # noqa: BLE001  基准轮缺失只影响环比
                     summary["warnings"].append("上一轮巡检读取失败，报告不含环比")
             # 报告 LLM 调用有独立预算面（rules["report"]["deadline_s"]，默认
-            # 60s；<=0 不限）——与深查的 deadline scope 同一机制、互不占用。
+            # 180s；<=0 不限）——与深查的 deadline scope 同一机制、互不占用。
             if unlimited_deadline:
                 scope_s = 0.0
             else:
                 try:
-                    scope_s = float((self.rules.get("report") or {}).get("deadline_s", 60) or 0)
+                    scope_s = float((self.rules.get("report") or {}).get("deadline_s", 180) or 0)
                 except (TypeError, ValueError):
                     scope_s = 0.0
             from mylocalai.llm import llm_cache

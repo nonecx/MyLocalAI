@@ -735,6 +735,11 @@ class TestPlatformFrontendConsistency(unittest.TestCase):
         self.assertIn('reportList(s2, "主要建议"', self.js)
         self.assertIn('topic.key_events', self.js)
         self.assertIn('重点事件/条目（按风险与 E 排序，非事件聚类）', self.js)
+        # llm_status=ok 但六类洞察全空：给明确说明，不显示成“模型不可用”也不摆空标题。
+        self.assertIn(
+            'const insightKeys = ["trends", "comparisons", "causes", "impacts", "problems", "opportunities"]',
+            self.js)
+        self.assertIn("本轮模型调用成功，但该话题六类洞察均未给出有依据的条目", self.js)
 
     def test_cards_platform_classes_have_css(self):
         """cards.js 的 renderPlatform（对话里的平台卡）用的 platform-* 类必须

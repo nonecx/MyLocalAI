@@ -491,7 +491,7 @@ scripts\ci.cmd
 .venv/Scripts/python.exe tests/rumor_agent_e2e.py --out .tmp/verify/out
 ```
 
-离线套件共 3180 个用例（unittest discover 全量；2026-12-18 实测；本轮包含 `tests/test_search_telemetry.py` 4 个 observer 专项用例及研究流水线 68/68 定向通过；全量运行结果见下方说明；此前 3161 为旧计数）。新增模型设置自定义提供方恢复提示回归测试于 2026-12-15 实测；2026-12-14 主张适配/资料收集覆盖回归分支实测
+离线套件共 3192 个用例（unittest discover 全量；2026-12-18 实测；含本轮巡查报告修复新增 12 例：`tests/test_platform_report.py` 8 例、`tests/test_llm_resilience.py` 4 例；此前 3180 为旧计数，含 `tests/test_search_telemetry.py` 4 个 observer 专项用例及研究流水线 68/68 定向通过；全量运行结果见下方说明）。新增模型设置自定义提供方恢复提示回归测试于 2026-12-15 实测；2026-12-14 主张适配/资料收集覆盖回归分支实测
 （该 3069 项基线已含 +17 例：批次降级聚合、监测 0 结果 quality、started_at、证据 domain 双兜底）；2026-12-07 第三轮体验修复后实测
 （+22 例：`tests/test_ux_round2_health_fix.py` 健康可达性、`test_ux_round2_small_fixes.py`
 隐私中文 400 与模型配置 GET→PUT 回环、`test_ux_round2_data_fixes.py` 批次 as_of/监测 0 结果解释/
@@ -1277,11 +1277,37 @@ CLI + 计划任务是另一通道），隐私 fail-closed（外部检索未授�
   （ok/disabled/unavailable/budget_exhausted/cancelled/skipped_empty/error）如实记账，
   每种降级都有中文原因，title/summary 由代码兜底（「第 N 轮巡检报告」+ 确定性概述），
   **绝不为有输出而编**。
+- **输出预算与时限（2026-12-18 修复）**：`report.max_tokens` 默认 **16000**、合法区间
+  `[200,32000]`（旧默认 1200/旧上限 4000）；`report.deadline_s` 默认 **180 秒**、合法
+  区间仍为 `[10,600]`（旧默认 60 秒）。`platform_rules.json`、`platform/rules.py`、
+  `platform/report/pipeline.py` 与 `runner._build_report` 的兜底默认同值。
+  **high 推理档的思考过程同样占用输出预算**：实测 1200/4000 时正文被截断或为空
+  （`finish_reason=length`），8000/16000 才能完整返回 JSON；调低 `max_tokens` 前先
+  按所用模型的推理档位留足预算。
+- **失败归类口径**：`llm_status` 仍为七态封闭集，但不再把"模型有响应、正文不可用"
+  误报成"模型不可用"：
+  - 模型输出无法解析（如 `chat_json` 返回「模型返回无法解析的JSON」）→ `llm_status=error`、
+    `category=llm_bad_output`、gap「模型输出无法解析」；
+  - 模型输出预算耗尽（`finish_reason=length`、content 为空、只返回思考过程）→ 不再把
+    `reasoning_content` 当成功正文，归 `budget_exhausted`（`llm_budget`），
+    `finish_reason=stop` 的既有思考兜底保留；
+  - 真正的 API/连接/鉴权/未配置类失败，以及返回形状不符/缺全部关键键 → `unavailable`
+    （「模型不可用」）；调用抛异常 → `error`（`llm_exception`）。
+- **条目引用兼容**：`analysis` 与 `topic_reports`（含 `key_findings`/`opinions`/六类
+  洞察）的 `entry_ids` 接受整数 `79`、数字字符串 `"79"` 与 prompt 标签 `"E79"`
+  （大小写不敏感），代码统一归一为整数、按本轮/本话题白名单校验并去重；未知、越界、
+  未落库占位 id 仍移除并记 `unknown_entry_id`，跨话题引用仍被拒绝。
+- **分析洞察**：六类洞察数组（`trends`/`comparisons`/`causes`/`impacts`/`problems`/
+  `opportunities`）元素形状为 `{"text": "...", "entry_ids": [...]}`；`SKILL.md` 与
+  机器契约要求只要有传入条目且能给出有依据的观察（包括样本有限、来源单一、未深查等
+  局限性问题）就写入对应类别，**不得六类全留空**，确无依据的分类才留空、不得编造；
+  模型仍全空但 `llm_status=ok` 时平台页给出一行明确说明（不显示"模型不可用"）。
+  空数组本身不视为模型失败。
 - **报告是增益面**：报告技能不可用 / LLM 失败 / 落库失败都只留 warning，巡检状态与
   返回绝不被拖累；`skipped`（未授权/无监控词）两条早退路径没有可汇总的一轮，不产报告。
 - 平台内部技能 `patrol-report`（`platform/report/SKILL.md`）**不占十三项用户能力
   枚举**、不新开对话 action；对话侧只经既有只读工具 `platform_feed` 触达。
-- 测试：`tests/test_platform_report.py`（64 例：聚合/分话题隔离/六模块与时间范围/叙述/安全闸/截断/七态降级/坏输入/payload 兼容），`tests/test_platform_scheduler.py` 覆盖 CLI 六模块输出；另有 `test_platform_store` / `test_platform_runner` / `test_platform_api` / `test_platform_tool` 的既有接线与持久化回归。
+- 测试：`tests/test_platform_report.py`（73 例：聚合/分话题隔离/六模块与时间范围/叙述/安全闸/截断/七态降级与错误归类/`E79` 条目 ID 兼容/六类洞察形状/预算上限边界/坏输入/payload 兼容），`tests/test_llm_resilience.py`（15 例，含 `finish_reason=length` 预算耗尽不再把思考草稿当正文、`stop` 兜底保留），`tests/test_platform_scheduler.py` 覆盖 CLI 六模块输出；另有 `test_platform_store` / `test_platform_runner` / `test_platform_api` / `test_platform_tool` 的既有接线与持久化回归。
 
 ## 移动端快捷入口（2026-11-24，PWA 添加到桌面 + 小屏适配）
 

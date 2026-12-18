@@ -1276,10 +1276,18 @@
       const h = document.createElement("summary"); h.textContent = topic.query || "未命名话题";
       block.appendChild(h);
       if (llmStatus === "ok") {
-        [["趋势", "trends"], ["对比", "comparisons"], ["原因", "causes"],
-          ["影响", "impacts"], ["问题", "problems"], ["机会", "opportunities"]]
-          .forEach(([label, key]) => reportList(block, label, topic[key],
-            (x) => `${x.text || ""}${x.entry_ids && x.entry_ids.length ? `（条目 ${x.entry_ids.join("、")}）` : ""}`));
+        const insightKeys = ["trends", "comparisons", "causes", "impacts", "problems", "opportunities"];
+        const hasInsight = insightKeys.some((key) => Array.isArray(topic[key]) && topic[key].length);
+        if (!hasInsight) {
+          /* llm_status=ok 只代表模型调用成功；六类洞察全空是"没有给出有依据的条目"，
+             不是模型不可用，也不冒充已生成分析。 */
+          reportLine(block, "说明", "本轮模型调用成功，但该话题六类洞察均未给出有依据的条目（不代表模型不可用）；可参考核心信息总结与风险局限。");
+        } else {
+          [["趋势", "trends"], ["对比", "comparisons"], ["原因", "causes"],
+            ["影响", "impacts"], ["问题", "problems"], ["机会", "opportunities"]]
+            .forEach(([label, key]) => reportList(block, label, topic[key],
+              (x) => `${x.text || ""}${x.entry_ids && x.entry_ids.length ? `（条目 ${x.entry_ids.join("、")}）` : ""}`));
+        }
       } else reportLine(block, "分析状态", `本轮未生成叙述性内容（${statusText}）`);
       s5.appendChild(block);
     });
