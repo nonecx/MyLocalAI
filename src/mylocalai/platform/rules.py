@@ -55,8 +55,8 @@ DEFAULT_RULES: Dict[str, Any] = {
         "max_llm_calls": 1,
         "max_entries": 20,
         "max_chars_per_entry": 300,
-        "deadline_s": 60,
-        "max_tokens": 1200,
+        "deadline_s": 180,
+        "max_tokens": 16000,
     },
     "watch_queries": [],
     "rss_sources": [],
@@ -223,7 +223,7 @@ def _normalize_report(raw: Any) -> Tuple[Dict[str, Any], List[str]]:
     - 段不是对象 → 默认 + issue；
     - 逐键校验：enabled 必须 bool；max_llm_calls int 夹取 [1,5]；max_entries int
       [1,50]；max_chars_per_entry int [50,2000]；deadline_s num [10,600]；
-      max_tokens int [200,4000]。坏类型退默认 + issue，越界夹取 + issue。
+       max_tokens int [200,32000]。坏类型退默认 + issue，越界夹取 + issue。
     """
     default = DEFAULT_RULES["report"]
     if raw is None:
@@ -243,7 +243,7 @@ def _normalize_report(raw: Any) -> Tuple[Dict[str, Any], List[str]]:
     out["max_chars_per_entry"] = _report_int(raw, "max_chars_per_entry", default,
                                              50, 2000, issues)
     out["deadline_s"] = _report_num(raw, "deadline_s", default, 10, 600, issues)
-    out["max_tokens"] = _report_int(raw, "max_tokens", default, 200, 4000, issues)
+    out["max_tokens"] = _report_int(raw, "max_tokens", default, 200, 32000, issues)
     return out, issues
 
 

@@ -1256,8 +1256,19 @@ def _chat_raw_once(
         reasoning = resp.choices[0].message.model_dump().get("reasoning_content") or ""
     except Exception:  # noqa: BLE001
         reasoning = ""
+    try:
+        finish_reason = str(getattr(resp.choices[0], "finish_reason", "") or "")
+    except Exception:  # noqa: BLE001
+        finish_reason = ""
     if reasoning.strip():
+        # 输出预算被思考过程吃光（finish_reason=length）时，reasoning_content 只是草稿，
+        # 不是可交付正文：不能当成功返回，否则上层会把"预算耗尽"误报成"JSON 无法解析"。
+        if finish_reason == "length":
+            return "", ("模型输出预算耗尽，仅返回思考过程（finish_reason=length；"
+                        "请提高 max_tokens 或降低推理档位）")
         return reasoning.strip(), ""
+    if finish_reason == "length":
+        return "", "模型输出预算耗尽，未返回正文（finish_reason=length）"
     return "", "模型未返回正文（可能 max_tokens 不足或仅返回思考过程）"
 
 

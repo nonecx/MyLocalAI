@@ -11,20 +11,27 @@
   "title": "<报告标题，≤80 字>",
   "summary": "<执行摘要 3-5 句，≤600 字>",
   "topic_notes": [{"query": "<传入清单里的监控词>", "note": "<该话题的观察，≤300 字>"}],
-  "analysis": [{"point": "<一条分析，≤400 字>", "entry_ids": ["<传入清单里的条目 id>"]}],
+  "analysis": [{"point": "<一条分析，≤400 字>", "entry_ids": ["E101"]}],
   "risks": "<传播风险综述，≤600 字>",
   "followups": ["<后续建议，≤120 字/条，至多 5 条>"],
   "topic_reports": [{
     "query": "<本轮监控词>", "conclusion": "<本话题结论>",
-    "key_findings": [{"text": "<发现>", "entry_ids": ["<本话题条目 id>"]}],
-    "opinions": [{"text": "<分析观点>", "entry_ids": ["<本话题条目 id>"]}],
-    "trends": [], "comparisons": [], "causes": [], "impacts": [],
-    "problems": [], "opportunities": [], "entry_ids": ["<本话题条目 id>"]
+    "key_findings": [{"text": "<发现>", "entry_ids": ["E101"]}],
+    "opinions": [{"text": "<分析观点>", "entry_ids": ["E101"]}],
+    "trends": [{"text": "<有依据的趋势观察>", "entry_ids": ["E101"]}],
+    "comparisons": [{"text": "<有依据的对比观察>", "entry_ids": ["E101"]}],
+    "causes": [{"text": "<有依据的原因分析>", "entry_ids": ["E101"]}],
+    "impacts": [{"text": "<有依据的影响分析>", "entry_ids": ["E101"]}],
+    "problems": [{"text": "<有依据的问题/局限>", "entry_ids": ["E101"]}],
+    "opportunities": [{"text": "<有依据的机会/跟进方向>", "entry_ids": ["E101"]}],
+    "entry_ids": ["E101"]
   }]
 }
 边界：不判真假（真假归证据链，本技能只引用深查结论、不生产结论）；大模型不参与
       打分/分级/计数/选站；entry_ids 与 query 只能来自传入清单；不得自造数值/URL/
-      日期/未传入的条目；没有就如实写缺口，不为有输出而编。
+      日期/未传入的条目；没有依据就如实写缺口，不为有输出而编。六类洞察只要有传入
+      条目且能给出有依据的观察（含样本有限、来源单一、未深查等局限性）就应填写，
+      不能六类全留空；确无依据的分类才留空，不要用套话凑数。
 与代码校验的关系：本指令输出会被代码安全闸（真假判定词/过度断言/URL）、截断与
       白名单校验，不通过即丢弃并记 error（见第 7 节与文末机器契约）。
 -->
@@ -49,7 +56,13 @@
 3. **数据来源与范围口径**：来源域名、时间/业务/样本范围、指标定义、统计口径；未提供
    的信息由代码明确写“未提供/未统计”，模型不得补造。
 4. **核心信息总结**：代码依据条目生成关键事实、核心数据、主要变化及重点事件/条目；观点另置 `opinions`，不得混写。重点事件由代码按风险档与 E 值确定性排序，附来源/条目 ID/摘要/深查标签供回溯，不代表事件聚类或独立核验。
-5. **分析洞察**：按话题列趋势、对比、原因、影响、问题与机会；没有依据的分类留空。
+5. **分析洞察**：按话题列趋势、对比、原因、影响、问题与机会。六类数组
+   （`trends` / `comparisons` / `causes` / `impacts` / `problems` / `opportunities`）
+   的元素形状统一为 `{"text": "<观察，≤400 字>", "entry_ids": ["E101"]}`。只要有传入
+   条目且能给出有依据的观察，就应写入对应类别——包括样本有限、来源单一、未深查、
+   时间范围有限等局限性（可归入 `problems` / `impacts` / `opportunities` 等）；
+   **不能六类全留空**。能对应到哪几类就写哪几类；确实没有依据的分类才留空，不要
+   用套话凑数，也不要编造。
 6. **风险与局限**：数据缺口、样本偏差、口径限制、不确定性、后续跟进事项。
 
 新 payload 字段 `sections` 是上述结构；原有顶层字段保持不变，供旧 API/页面/对话客户端
@@ -61,10 +74,10 @@
 | `title` | 一句话点题（第几轮、覆盖几个话题、最需要注意什么）；≤80 字 |
 | `summary` | 执行摘要 3-5 句：结论先行，包含总体规模/风险分布/最值得关注内容/深查覆盖情况；≤600 字 |
 | `topic_notes` | 按监控词逐条观察：热度/环比/候选数/最高档位 + 一句解读；`query` 必须逐字来自传入清单 |
-| `analysis` | 分析要点：`point` 说一个逻辑判断，`entry_ids` 列出支撑它的条目 id（只能来自传入清单） |
+| `analysis` | 分析要点：`point` 说一个逻辑判断，`entry_ids` 列出支撑它的条目 id（只能来自传入清单，写 `"E79"`、`"79"` 或 `79` 均可，代码统一归一为整数） |
 | `risks` | 传播风险综述：按档位与领域分布说"风险集中在哪"，不判定内容真伪 |
 | `followups` | 后续建议，至多 5 条：可执行的观察/核实动作，不评价、不承诺结果 |
-| `topic_reports` | 新增：按监控词分组的结论/关键发现/观点/分析维度；所有 entry_ids 由代码限定在该话题的条目白名单内 |
+| `topic_reports` | 按监控词分组的结论/关键发现/观点/六类洞察；`key_findings`、`opinions` 与六类洞察数组元素一律为 `{"text": "...", "entry_ids": [...]}`；所有 entry_ids 由代码限定在该话题的条目白名单内 |
 
 `sections.executive_summary` 同时提供 `summary` 和 `main_recommendations`，方便各出口以“核心结论 → 关键发现 → 主要建议”顺序呈现。`sections.core_information.topics[]` 的 `key_events` 是代码按风险档与 E 排序的可追溯重点条目，不由模型挑选或聚类；没有条目时为空列表。事实（facts/key_events）与模型观点（opinions）始终分开。
 
@@ -77,8 +90,11 @@
 4. **条目引用带 id**：提到具体条目时写 `[E id]`（id 来自传入清单），方便回溯；
    标了"未落库"的序号占位不是 id，不要引用。
 5. **档位用传入的中文名**：notice=关注、suspect=疑似、high=高危、urgent=紧急。
-6. **没有内容就不写**：某个字段没有可用的输入依据时留空，代码会兜底，不要用
-   套话把空字段填满。
+6. **有依据就写，没依据才空**：某个字段没有可用的输入依据时留空，代码会兜底，
+   不要用套话把空字段填满。但六类洞察不是"可选装饰"：只要有传入条目，就要从
+   条目与代码给出的 E/环比/风险档/深查标签/领域/来源/时间中提炼有依据的观察，
+   包括样本有限、来源单一、未深查等局限性；**不得把六类全部留空**；确实没有
+   依据的某一类才留空。不要为了填满而重复 `opinions` 或编造。
 
 ## 4. 逻辑判断的口径（对照表）
 
@@ -115,7 +131,13 @@
   （counts/topic_stats/highlights/changes/gaps）；
 - entries 为空 → `skipped_empty`：没有候选可组织，合法空结果，不是失败；
 - 生成前取消 → `cancelled`；
-- 模型不可用/返回形状不符/缺全部关键键 → `unavailable`；调用抛异常 → `error`；
+- 模型服务/API/连接/鉴权/未配置类错误、返回形状不符、缺全部关键键 → `unavailable`；
+- 模型输出无法解析（如 `chat_json` 返回「模型返回无法解析的JSON」）→ `error`
+  （error category=`llm_bad_output`，gap 写「模型输出无法解析」）——这不是
+  "模型不可用"，不能记成 `unavailable`；
+- 模型输出预算耗尽（思考过程吃光输出预算，`finish_reason=length` 且没有正文）→
+  `budget_exhausted`；high 推理档会先占用输出预算，需要给足 `report.max_tokens`
+  （默认 16000，上限 32000）；调用抛异常 → `error`；
 - 以上降级都会在 gaps 里写明原因，title/summary 由代码兜底（"第 N 轮巡检报告" +
   确定性概述），counts 等代码汇总不受影响——**降级不等于编一个报告顶上**。
 
@@ -127,8 +149,11 @@
 - **截断上限**：title 80 / summary 600 / note 300 / point 400 / risks 600 /
   followup 120，超长截断；
 - **topic_notes 的 query** 必须逐字在本轮监控词清单内，否则整条丢弃并记 error；
-- **analysis 的 entry_ids** 只保留本轮清单内的真实落库 id（未落库条目只占序号、
-  不进白名单），未知 id 移除并记 error；
+- **entry_ids** 只保留本轮（`analysis`）或本话题（`topic_reports`）清单内的真实
+  落库 id（未落库条目只占序号、不进白名单）。模型可写整数 `79`、数字字符串
+  `"79"` 或 prompt 里的标签 `"E79"`（大小写不敏感），代码统一归一为整数并按
+  白名单校验、去重；未知/越界/占位 id 移除并记 `unknown_entry_id` error，
+  跨话题引用同样被拒绝；
 - **followups** 至多 5 条；
 - 丢弃不等于失败：被丢的字段由代码兜底或留空，`llm_status` 仍按"模型是否正常
   组织出报告"如实记账。
@@ -138,5 +163,5 @@
 ## 8. 机器契约（pipeline 拼进 system 时原样附加在本文之后）
 
 ```
-只输出 JSON（兼容旧字段并新增 topic_reports）；topic_reports 按输入监控词逐话题输出结论、发现、观点和 trends/comparisons/causes/impacts/problems/opportunities；不得跨话题合并；事实由代码整理，模型不得编造；entry_ids 只能来自对应话题传入条目；不得出现真假判定词与 URL；followups ≤5。
+只输出 JSON：{"title":..,"summary":..,"topic_notes":[{"query","note"}],"analysis":[{"point","entry_ids"}],"risks":..,"followups":[..],"topic_reports":[{"query","conclusion","key_findings","opinions","trends","comparisons","causes","impacts","problems","opportunities","entry_ids"}]}；按输入话题分别写 topic_reports，不得跨话题合并；事实由代码从条目生成，模型只写观点/分析；topic_reports 的 key_findings、opinions 与六类洞察 trends、comparisons、causes、impacts、problems、opportunities 的数组元素一律是 {"text":"...","entry_ids":[...]}（entry_ids 写本话题条目 id，如 "E79" 或 79）；只要有传入条目，就必须在六类洞察中写出有依据的观察（包括样本有限、来源单一、未深查等局限性问题）；能对应到哪几类就写哪几类，不得六类全留空，确无依据的类别才留空；不要编造；entry_ids 只能来自对应话题传入条目，query 只能来自本轮监控词清单；不得出现真假判定词与 URL；followups ≤5。
 ```

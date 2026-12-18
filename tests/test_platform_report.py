@@ -238,6 +238,8 @@ class TestNarrateOk(unittest.TestCase):
         system, user = stub.calls[0]
         self.assertIn("patrol-report", system)
         self.assertIn("entry_ids 只能来自对应话题传入条目", system)
+        self.assertIn("{\"text\":\"...\",\"entry_ids\":[...]}", system)
+        self.assertIn("不得六类全留空", system)
         self.assertIn("监控词清单：", user)
         self.assertIn("计数：", user)
         self.assertIn("条目清单", user)
@@ -272,6 +274,92 @@ class TestNarrateOk(unittest.TestCase):
         self.assertEqual(payload["analysis"][0]["entry_ids"], [101])
         self.assertTrue(any(e["category"] == "unknown_entry_id"
                             for e in payload["errors"]))
+
+    def test_entry_ids_accept_labels_numeric_strings_and_ints(self):
+        """模型按 prompt 写 E79，也可能写 79/"79"：统一归一为整数并按话题白名单去重。"""
+        queries = [_query(id=1, query="话题A", candidates=2),
+                   _query(id=2, query="话题B", e=21, candidates=1)]
+        entries = [_entry(id=79, query_id=1, title="A信息一", domain="a.example"),
+                   _entry(id=80, query_id=1, title="A信息二", domain="a.example"),
+                   _entry(id=202, query_id=2, title="B信息", domain="b.example")]
+        obj = dict(GOOD_LLM)
+        obj["analysis"] = [
+            {"point": "标签、字符串与整数引用都被接受并去重",
+             "entry_ids": ["E79", "e80", "79", 80]},
+            {"point": "顶层 analysis 可按本轮白名单引用另一话题条目",
+             "entry_ids": ["E202", 202]},
+        ]
+        obj["topic_reports"] = [
+            {"query": "话题A", "conclusion": "A观察",
+             "entry_ids": ["E79", 79, "80", "e202"],
+             "key_findings": [{"text": "A发现", "entry_ids": ["E79", "E79", "E202"]}],
+             "opinions": [{"text": "A观点", "entry_ids": ["E80"]}],
+             "trends": [{"text": "A趋势", "entry_ids": ["E79"]}]},
+            {"query": "话题B", "conclusion": "B观察", "entry_ids": [202],
+             "key_findings": [{"text": "B发现", "entry_ids": ["E202"]}]},
+        ]
+        payload, _ = _run(entries=entries, queries=queries, llm=StubLLM(obj=obj))
+        self.assertEqual(payload["llm_status"], "ok")
+        self.assertEqual(payload["analysis"][0]["entry_ids"], [79, 80])
+        self.assertEqual(payload["analysis"][1]["entry_ids"], [202])
+        sections = payload["sections"]
+        self.assertEqual(sections["executive_summary"]["core_conclusions"], [
+            {"query": "话题A", "text": "A观察", "entry_ids": [79, 80]},
+            {"query": "话题B", "text": "B观察", "entry_ids": [202]},
+        ])
+        self.assertEqual(sections["executive_summary"]["key_findings"], [
+            {"query": "话题A", "text": "A发现", "entry_ids": [79]},
+            {"query": "话题B", "text": "B发现", "entry_ids": [202]},
+        ])
+        self.assertEqual(
+            sections["core_information"]["topics"][0]["opinions"],
+            [{"text": "A观点", "entry_ids": [80]}])
+        insights = sections["insights"]["topics"]
+        self.assertEqual([row["query"] for row in insights], ["话题A", "话题B"])
+        self.assertEqual(insights[0]["trends"],
+                         [{"text": "A趋势", "entry_ids": [79]}])
+        # 跨话题引用仍然被拒绝（话题A 的 entry_ids 与 key_findings 各一次 E202）
+        unknown = [e["detail"] for e in payload["errors"]
+                   if e["category"] == "unknown_entry_id"]
+        self.assertEqual(len(unknown), 2)
+        self.assertTrue(all("202" in detail for detail in unknown))
+
+    def test_unknown_or_malformed_entry_id_refs_still_rejected(self):
+        """非法形状、未知/越界 id 仍移除并记 unknown_entry_id；合法写法去重。"""
+        obj = dict(GOOD_LLM)
+        obj["topic_reports"] = []
+        obj["analysis"] = [{"point": "越界与坏形状引用",
+                            "entry_ids": ["E999", "799", "E79x", "E", "", None,
+                                          True, 79.5, 79, "E79", "79"]}]
+        payload, _ = _run(entries=[_entry(id=79)], queries=[_query(candidates=1)],
+                          llm=StubLLM(obj=obj))
+        self.assertEqual(payload["llm_status"], "ok")
+        self.assertEqual(payload["analysis"][0]["entry_ids"], [79])
+        unknown = [e for e in payload["errors"]
+                   if e["category"] == "unknown_entry_id"]
+        self.assertEqual(len(unknown), 8)
+
+    def test_six_insight_categories_keep_text_and_entry_ids_shape(self):
+        obj = dict(GOOD_LLM)
+        base = GOOD_LLM["topic_reports"][0]
+        obj["topic_reports"] = [dict(
+            base,
+            trends=[{"text": "热度环比上升", "entry_ids": ["E101"]}],
+            comparisons=[{"text": "两条来源记录表述不同", "entry_ids": [102]}],
+            causes=[{"text": "多条记录同期出现推高热度", "entry_ids": [101]}],
+            impacts=[{"text": "可能扩大传播范围", "entry_ids": [102]}],
+            problems=[{"text": "仅 2 条样本且来源单一", "entry_ids": ["E101", 102]}],
+            opportunities=[{"text": "可继续跟踪深查结论变化", "entry_ids": [101]}],
+        )]
+        payload, _ = _run(llm=StubLLM(obj=obj))
+        insights = payload["sections"]["insights"]["topics"][0]
+        for key in ("trends", "comparisons", "causes", "impacts", "problems",
+                    "opportunities"):
+            self.assertEqual(len(insights[key]), 1, key)
+            self.assertEqual(set(insights[key][0]), {"text", "entry_ids"}, key)
+        self.assertEqual(insights["problems"][0]["entry_ids"], [101, 102])
+        self.assertEqual(insights["trends"][0],
+                         {"text": "热度环比上升", "entry_ids": [101]})
 
     def test_unknown_query_note_dropped_with_error(self):
         obj = dict(GOOD_LLM)
@@ -510,10 +598,55 @@ class TestDegradation(unittest.TestCase):
         self.assertEqual(payload["llm_status"], "budget_exhausted")
         self.assertTrue(any(e["category"] == "llm_budget" for e in payload["errors"]))
 
+    def test_output_budget_error_is_budget_exhausted(self):
+        """思考过程吃光输出预算（finish_reason=length）→ budget_exhausted，不是解析失败。"""
+        payload, _ = _run(llm=StubLLM(
+            obj=None,
+            err="模型输出预算耗尽，仅返回思考过程（finish_reason=length；"
+                "请提高 max_tokens 或降低推理档位）"))
+        self.assertEqual(payload["llm_status"], "budget_exhausted")
+        budget = [e for e in payload["errors"] if e["category"] == "llm_budget"]
+        self.assertEqual(len(budget), 1)
+        self.assertIn("预算耗尽", budget[0]["detail"])
+        self.assertFalse(any(e["category"] in ("llm_bad_output", "llm_unavailable")
+                             for e in payload["errors"]))
+        self.assertTrue(any("预算已用尽" in g for g in payload["gaps"]))
+
+    def test_parse_failure_is_error_bad_output_not_unavailable(self):
+        """模型有响应但 JSON 无法解析：诚实记 error + llm_bad_output，不写“模型不可用”。"""
+        for err in ("模型返回无法解析的JSON", "模型未返回可用 JSON",
+                    "模型未返回正文（可能 max_tokens 不足或仅返回思考过程）"):
+            with self.subTest(err=err):
+                payload, stub = _run(llm=StubLLM(obj=None, err=err))
+                self.assertEqual(len(stub.calls), 1)
+                self.assertEqual(payload["llm_status"], "error")
+                self.assertTrue(any(
+                    e["category"] == "llm_bad_output"
+                    and "模型输出无法解析" in e["detail"]
+                    for e in payload["errors"]))
+                self.assertFalse(any(e["category"] == "llm_unavailable"
+                                     for e in payload["errors"]))
+                self.assertTrue(any("模型输出无法解析" in g for g in payload["gaps"]))
+                self.assertFalse(any("模型不可用" in g for g in payload["gaps"]))
+                # 代码汇总与兜底标题/摘要照常
+                self.assertEqual(payload["title"], "第 7 轮巡检报告")
+                self.assertTrue(payload["summary"].startswith("本轮巡检覆盖"))
+                self.assertEqual(payload["counts"]["candidates"], 6)
+
+    def test_api_failure_mixed_with_empty_content_stays_unavailable(self):
+        """汇总错误里含真实 API 失败时保持 unavailable，不误归为输出解析失败。"""
+        err = ("longcat: API 调用失败: HTTP 503 Service Unavailable；"
+               "openai: 模型未返回正文（可能 max_tokens 不足或仅返回思考过程）")
+        payload, _ = _run(llm=StubLLM(obj=None, err=err))
+        self.assertEqual(payload["llm_status"], "unavailable")
+        self.assertTrue(any(e["category"] == "llm_unavailable"
+                            for e in payload["errors"]))
+
     def test_503_error_remains_unavailable(self):
         payload, _ = _run(llm=StubLLM(obj=None, err="API 调用失败: HTTP 503 Service Unavailable"))
         self.assertEqual(payload["llm_status"], "unavailable")
         self.assertTrue(any(e["category"] == "llm_unavailable" for e in payload["errors"]))
+        self.assertTrue(any("模型不可用" in g for g in payload["gaps"]))
 
     def test_other_err_unavailable(self):
         payload, _ = _run(llm=StubLLM(obj=None, err="boom"))
@@ -692,7 +825,7 @@ class TestDefaultLLMFn(unittest.TestCase):
         self.assertEqual(payload["llm_status"], "ok")
         self.assertEqual(payload["title"], "模型标题")
         self.assertEqual(seen["kw"]["temperature"], 0)
-        self.assertEqual(seen["kw"]["max_tokens"], 1200)
+        self.assertEqual(seen["kw"]["max_tokens"], 16000)
         self.assertEqual(seen["kw"]["namespace"], "platform_report")
 
     def test_import_failure_returns_unavailable(self):
@@ -734,8 +867,8 @@ class TestReportRules(unittest.TestCase):
     def test_default_report_section(self):
         self.assertEqual(pr.DEFAULT_RULES["report"],
                          {"enabled": True, "max_llm_calls": 1, "max_entries": 20,
-                          "max_chars_per_entry": 300, "deadline_s": 60,
-                          "max_tokens": 1200})
+                          "max_chars_per_entry": 300, "deadline_s": 180,
+                          "max_tokens": 16000})
 
     def test_package_file_report_valid(self):
         loaded, warnings = pr.load_rules()
@@ -790,13 +923,39 @@ class TestReportRules(unittest.TestCase):
                           "max_tokens": 800})
         self.assertFalse(any("report" in w for w in warnings))
 
+    def test_report_upper_bounds_clamped(self):
+        """32001 夹到 32000、deadline 601 夹到 600；正好等于上限的值原样通过。"""
+        path = self._write({"report": {"deadline_s": 601, "max_tokens": 32001}})
+        loaded, warnings = pr.load_rules(str(path))
+        self.assertEqual(loaded["report"]["max_tokens"], 32000)
+        self.assertEqual(loaded["report"]["deadline_s"], 600)
+        self.assertTrue(any("report.max_tokens=32001" in w for w in warnings))
+        self.assertTrue(any("report.deadline_s=601" in w for w in warnings))
+        path = self._write({"report": {"deadline_s": 600, "max_tokens": 32000}})
+        loaded, warnings = pr.load_rules(str(path))
+        self.assertEqual(loaded["report"]["max_tokens"], 32000)
+        self.assertEqual(loaded["report"]["deadline_s"], 600)
+        self.assertFalse(any("report" in w for w in warnings))
+
     def test_patrol_report_coerces_rules(self):
         report = PatrolReport(rules={"max_llm_calls": 99, "max_entries": 0,
-                                     "max_chars_per_entry": 10, "enabled": "x"})
+                                     "max_chars_per_entry": 10, "enabled": "x",
+                                     "deadline_s": 9999, "max_tokens": 32001})
         self.assertEqual(report.rules["max_llm_calls"], 5)
         self.assertEqual(report.rules["max_entries"], 1)
         self.assertEqual(report.rules["max_chars_per_entry"], 50)
         self.assertTrue(report.rules["enabled"])   # 坏类型退默认 True
+        self.assertEqual(report.rules["deadline_s"], 600)
+        self.assertEqual(report.rules["max_tokens"], 32000)
+
+    def test_patrol_report_default_budget_and_deadline(self):
+        report = PatrolReport()
+        self.assertEqual(report.rules["max_tokens"], 16000)
+        self.assertEqual(report.rules["deadline_s"], 180)
+        report = PatrolReport(rules={})
+        self.assertEqual(report.rules, {
+            "enabled": True, "max_llm_calls": 1, "max_entries": 20,
+            "max_chars_per_entry": 300, "deadline_s": 180, "max_tokens": 16000})
 
 
 class TestValidators(unittest.TestCase):

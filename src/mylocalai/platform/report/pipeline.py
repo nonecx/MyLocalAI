@@ -13,8 +13,9 @@
 降级文化（每个出口都有降级，build 永不抛）：
   - 前置门：report.enabled 假 → disabled；entries 空 → skipped_empty；
     取消 → cancelled（都不调 LLM）；
-  - LLM 失败：err 含 budget → budget_exhausted；其他 err / 返回非 dict /
-    缺全部关键键 → unavailable；调用抛异常 → error；一律记 error + gaps 原因；
+  - LLM 失败：err 含 budget → budget_exhausted；输出解析失败（模型返回无法解析的
+    JSON 等）→ error + llm_bad_output；模型服务/连接/鉴权/未配置类错误、返回非
+    dict、缺全部关键键 → unavailable；调用抛异常 → error；一律记 error + gaps；
   - title/summary 由代码兜底生成（确定性概述），counts 等代码汇总不受影响。
 
 llm_status 封闭集与 platform/store.py 的 REPORT_LLM_STATUSES 逐字一致
@@ -44,8 +45,10 @@ DEFAULT_REPORT_RULES: Dict[str, Any] = {
     "max_llm_calls": 1,
     "max_entries": 20,
     "max_chars_per_entry": 300,
-    "deadline_s": 60,
-    "max_tokens": 1200,
+    # high 推理档会先消耗输出预算再写正文：默认值按"推理 + 完整 JSON 正文"给足，
+    # 避免正文还没开始就被 max_tokens 截断（最高 32000，最低 200，见 _coerce_report_rules）。
+    "deadline_s": 180,
+    "max_tokens": 16000,
 }
 
 #: 风险档位（升序；聚合排序口径 urgent>high>suspect>notice）
@@ -89,7 +92,14 @@ _MACHINE_CONTRACT = (
     '"trends","comparisons","causes","impacts","problems","opportunities",'
     '"entry_ids"}]}；'
     "按输入话题分别写 topic_reports，不得跨话题合并；事实由代码从条目生成，模型只写观点/分析；"
-    "entry_ids/query 只能来自对应话题传入清单；不得出现真假判定词与 URL；followups ≤5。"
+    "topic_reports 的 key_findings、opinions 与六类洞察 trends、comparisons、causes、"
+    "impacts、problems、opportunities 的数组元素一律是 "
+    "{\"text\":\"...\",\"entry_ids\":[...]}（entry_ids 写本话题条目 id，如 \"E79\" 或 79）；"
+    "只要有传入条目，就必须在六类洞察中写出有依据的观察（包括样本有限、来源单一、"
+    "未深查等局限性问题）；能对应到哪几类就写哪几类，不得六类全留空，确无依据的类别才留空；"
+    "不要编造；"
+    "entry_ids 只能来自对应话题传入条目，query 只能来自本轮监控词清单；"
+    "不得出现真假判定词与 URL；followups ≤5。"
 )
 
 
@@ -218,7 +228,7 @@ def _coerce_report_rules(raw: Any) -> Dict[str, Any]:
     out["max_chars_per_entry"] = _clamp_int(raw.get("max_chars_per_entry"),
                                             out["max_chars_per_entry"], 50, 2000)
     out["deadline_s"] = _clamp_num(raw.get("deadline_s"), out["deadline_s"], 10, 600)
-    out["max_tokens"] = _clamp_int(raw.get("max_tokens"), out["max_tokens"], 200, 4000)
+    out["max_tokens"] = _clamp_int(raw.get("max_tokens"), out["max_tokens"], 200, 32000)
     return out
 
 
@@ -391,10 +401,37 @@ def _as_rows(raw: Any, field: str, errors: List[Dict[str, str]]) -> List[Dict[st
     return [row for row in raw if isinstance(row, dict)]
 
 
+def _entry_id_from_ref(value: Any) -> Optional[int]:
+    """条目引用 → 整数 id：兼容 79（整数）、"79"（数字字符串）、"E79"/"e79"
+    （prompt 里的条目标签，大小写不敏感）。其他形状（布尔/空串/非数字/含杂字）→ None。"""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return int(value) if value.is_integer() else None
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        if text[0] in ("E", "e"):
+            text = text[1:].strip()
+        if not text:
+            return None
+        try:
+            return int(text)
+        except ValueError:
+            return None
+    return None
+
+
 def _filter_entry_ids(raw: Any, whitelist: set,
                       errors: List[Dict[str, str]]) -> List[int]:
     """entry_ids 白名单收敛：只保留本轮 entries 的真实落库 id；未知 id 记 error
-    并移除（未落库条目在 user 文本里只占序号、不进白名单，引用即被移除）。"""
+    并移除（未落库条目在 user 文本里只占序号、不进白名单，引用即被移除）。
+
+    模型既可写 prompt 里的标签（"E79"），也可能写裸整数或数字字符串（79/"79"）；
+    统一归一为整数后按白名单校验、去重，未知/越界仍记 unknown_entry_id。"""
     if raw is None:
         return []
     if not isinstance(raw, list):
@@ -403,7 +440,7 @@ def _filter_entry_ids(raw: Any, whitelist: set,
         return []
     out: List[int] = []
     for item in raw:
-        entry_id = _as_int(item, None)
+        entry_id = _entry_id_from_ref(item)
         if entry_id is None or entry_id not in whitelist:
             errors.append({"stage": "report", "category": "unknown_entry_id",
                            "detail": "analysis 引用了不在本轮清单内的条目 id，"
@@ -433,6 +470,20 @@ def _is_budget_error(error: str) -> bool:
     lowered = error.lower()
     return ("budget" in lowered or "时限预算" in error
             or ("预算" in error and any(word in error for word in ("耗尽", "用尽", "超出"))))
+
+
+def _is_bad_output_error(error: str) -> bool:
+    """识别"模型确实返回了，但正文不可用"的输出层错误（不是服务/连接/鉴权故障）。
+
+    只认已知的输出失败文案，保守收敛：未知错误仍按 unavailable；预算类错误由
+    `_is_budget_error` 先行接走。混合了 API 调用失败的错误保持 unavailable。
+    """
+    text = str(error or "")
+    if "API 调用失败" in text or "API 客户端不可用" in text:
+        return False
+    markers = ("模型返回无法解析的JSON", "模型未返回可用 JSON",
+               "无法解析的 JSON", "JSON 解析失败", "模型未返回正文")
+    return any(marker in text for marker in markers)
 
 
 # ---------------------------------------------------------------------------
@@ -979,6 +1030,12 @@ class PatrolReport:
                                "detail": f"模型返回预算耗尽：{err}"})
                 gaps.append("本轮未生成叙述性报告：模型调用预算已用尽")
                 return "budget_exhausted", {}
+            if _is_bad_output_error(err):
+                # 模型有响应，只是正文无法解析：不是"模型不可用"，如实记为输出失败。
+                errors.append({"stage": "report", "category": "llm_bad_output",
+                               "detail": f"模型输出无法解析：{err}"})
+                gaps.append("本轮未生成叙述性报告：模型输出无法解析")
+                return "error", {}
             errors.append({"stage": "report", "category": "llm_unavailable",
                            "detail": f"模型不可用：{err}"})
             gaps.append("本轮未生成叙述性报告：模型不可用")

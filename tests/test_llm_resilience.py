@@ -13,6 +13,8 @@
     空 content **会**触发回落；
   - content 为空但 reasoning_content 有内容时被当作成功（返回思考正文），**不**回落，
     但空 content 计数器仍 +1（上游确实给了空正文，LongCat 前科的可观测面）；
+    例外：finish_reason=length（输出预算被思考过程吃光）时 reasoning_content 只是
+    草稿，返回"模型输出预算耗尽，仅返回思考过程"错误，不再当成功正文（B4–B7）；
   - 5xx/超时类异常不经"空正文"探测点（没有响应），不计入 streak。
 
 隔离手法与 tests/test_stability_config.py 的 TestProviderBinding 一致：
@@ -76,10 +78,11 @@ class _FakeMessage:
 class _FakeCompletion:
     """假的 chat.completions：记录调用次数，可控制返回值/异常。"""
 
-    def __init__(self, reply='{"ok": 1}', reasoning="", error=None):
+    def __init__(self, reply='{"ok": 1}', reasoning="", error=None, finish_reason=None):
         self.reply = reply
         self.reasoning = reasoning
         self.error = error
+        self.finish_reason = finish_reason
         self.replies = None
         self.calls = 0
 
@@ -89,7 +92,8 @@ class _FakeCompletion:
             raise self.error
         reply = self.replies.pop(0) if self.replies else self.reply
         msg = _FakeMessage(reply, self.reasoning)
-        return type("Resp", (), {"choices": [type("Ch", (), {"message": msg})()]})()
+        return type("Resp", (), {"choices": [type("Ch", (), {
+            "message": msg, "finish_reason": self.finish_reason})()]})()
 
 
 class _FakeClient:
@@ -305,6 +309,82 @@ class TestFallbackDrill(unittest.TestCase):
         self.assertEqual(backup.completions.calls, 0)
         self.assertEqual(llm_client.empty_content_streak(), 1,
                          "上游确实返回了空 content，应 +1（尽管调用被兜底救回）")
+
+    def test_b4_length_reasoning_only_is_budget_error_not_parse_error(self):
+        """finish_reason=length 且只有 reasoning：不当成功正文，返回预算耗尽错误。
+
+        真实事故：high 推理档在 max_tokens 偏小时把预算全花在 reasoning_content，
+        content 为空、finish_reason=length。旧实现把思考草稿当正文返回，上层
+        chat_json 再报"无法解析的JSON"，把预算问题误归为模型不可用/坏输出。
+        """
+        os.environ["LLM_PROVIDER"] = "longcat"
+        os.environ["LONGCAT_API_KEY"] = "sk-longcat"
+        os.environ.pop("LLM_FALLBACKS", None)
+        primary = _FakeClient(reply="", reasoning="先规划再写 JSON 的草稿",
+                              finish_reason="length")
+        built = []
+        patches = self._patch_chain(built, {"primary": primary}, ("longcat",))
+        with patches[0], patches[1], patches[2]:
+            obj, err = llm_client.chat_json("sys", "演练B4")
+        self.assertIsNone(obj)
+        self.assertIn("模型输出预算耗尽", err)
+        self.assertIn("仅返回思考过程", err)
+        self.assertNotIn("无法解析", err)
+        self.assertEqual(built, ["primary"])
+        self.assertEqual(primary.completions.calls, 1)
+        self.assertEqual(llm_client.empty_content_streak(), 1,
+                         "上游确实返回了空 content，仍应计入空正文探测点")
+
+    def test_b5_length_reasoning_only_chat_text_returns_error(self):
+        """chat_text 同样不得把 length 截断的思考草稿当正文返回。"""
+        os.environ["LLM_PROVIDER"] = "longcat"
+        os.environ["LONGCAT_API_KEY"] = "sk-longcat"
+        os.environ.pop("LLM_FALLBACKS", None)
+        primary = _FakeClient(reply="", reasoning="思考草稿不能当正文",
+                              finish_reason="length")
+        built = []
+        patches = self._patch_chain(built, {"primary": primary}, ("longcat",))
+        with patches[0], patches[1], patches[2]:
+            text, err = llm_client.chat_text("sys", "演练B5")
+        self.assertEqual(text, "")
+        self.assertIn("模型输出预算耗尽", err)
+        self.assertNotIn("思考草稿", text)
+        self.assertEqual(built, ["primary"])
+
+    def test_b6_stop_with_reasoning_only_keeps_thinking_fallback(self):
+        """finish_reason=stop 时保留既有兜底：空 content 但有 reasoning → 当正文返回。"""
+        os.environ["LLM_PROVIDER"] = "longcat"
+        os.environ["LONGCAT_API_KEY"] = "sk-longcat"
+        os.environ["LLM_FALLBACKS"] = "openai"
+        os.environ["OPENAI_API_KEY"] = "sk-openai"
+        primary = _FakeClient(reply="", reasoning="思考内容兜底",
+                              finish_reason="stop")
+        backup = _FakeClient(reply='{"ok": "backup"}')
+        built = []
+        patches = self._patch_chain(built, {"primary": primary, "openai": backup},
+                                    ("longcat", "openai"))
+        with patches[0], patches[1], patches[2]:
+            text, err = llm_client.chat_text("sys", "演练B6")
+        self.assertEqual(err, "")
+        self.assertEqual(text, "思考内容兜底")
+        self.assertEqual(built, ["primary"], "stop 兜底时不应尝试备用提供方")
+        self.assertEqual(backup.completions.calls, 0)
+        self.assertEqual(llm_client.empty_content_streak(), 1)
+
+    def test_b7_length_without_reasoning_is_budget_error(self):
+        """finish_reason=length 且完全没有正文/思考 → 也按预算耗尽归因。"""
+        os.environ["LLM_PROVIDER"] = "longcat"
+        os.environ["LONGCAT_API_KEY"] = "sk-longcat"
+        os.environ.pop("LLM_FALLBACKS", None)
+        primary = _FakeClient(reply="", reasoning="", finish_reason="length")
+        built = []
+        patches = self._patch_chain(built, {"primary": primary}, ("longcat",))
+        with patches[0], patches[1], patches[2]:
+            obj, err = llm_client.chat_json("sys", "演练B7")
+        self.assertIsNone(obj)
+        self.assertIn("模型输出预算耗尽", err)
+        self.assertNotIn("无法解析", err)
+        self.assertEqual(llm_client.empty_content_streak(), 1)
 
     # ------------------------------------------------------------------
     # 场景 C：LLM_FALLBACKS 非法名过滤与前向去重
