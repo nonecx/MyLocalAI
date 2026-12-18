@@ -1103,6 +1103,182 @@ class TestReportWiring(_RunnerTestBase):
         self.assertEqual(len(store.saved_reports), 1)      # 落库一次
         self.assertEqual(store.saved_reports[0]["scan_id"], 1)
 
+    def test_report_deadline_scope_defaults_to_600(self):
+        """rules 缺 report 段时 runner 兜底把报告 deadline 设成 600s（10 分钟）。"""
+        from contextlib import nullcontext
+
+        captured = []
+
+        def fake_scope(seconds=None):
+            captured.append(seconds)
+            return nullcontext()
+
+        runner = self._runner(providers=[self._provider()], report=StubReport())
+        with mock.patch("mylocalai.llm.llm_cache.deadline_scope", side_effect=fake_scope):
+            summary = runner.scan(queries=["自来水"])
+        self.assertEqual(summary["status"], "completed")
+        self.assertIn("report", summary)
+        self.assertEqual(captured[-1], 600.0)
+
+
+class TestScanProgress(_RunnerTestBase):
+    """巡查进度回调：真实节点、单调百分比、查询/候选上下文、回调异常隔离与收口。"""
+
+    def _hot(self, title="热门话题", url="https://news.example.com/1"):
+        return _cand(title, url, snippet="阅读量 4831.6万")
+
+    def test_scan_emits_monotonic_stages_and_context_fields(self):
+        events = []
+        provider = StubProvider([self._hot()])
+        runner = self._runner(providers=[provider], agent=StubAgent(),
+                              report=StubReport())
+        summary = runner.scan(queries=["热门话题"], progress_cb=events.append)
+        self.assertEqual(summary["status"], "completed")
+        self.assertTrue(events)
+        stages = [event["stage"] for event in events]
+        for stage in ("preparing", "collecting", "verifying", "reporting",
+                      "finishing"):
+            self.assertIn(stage, stages)
+        first = {stage: stages.index(stage) for stage in
+                 ("preparing", "collecting", "verifying", "reporting", "finishing")}
+        self.assertEqual(sorted(first.values()), list(first.values()),
+                         f"阶段首次出现顺序不对：{first}")
+        percents = [event["percent"] for event in events]
+        self.assertEqual(percents, sorted(percents), "percent 必须单调不降")
+        self.assertGreaterEqual(min(percents), 0)
+        self.assertLessEqual(max(percents), 100)
+        self.assertEqual(percents[0], 0.0)
+        self.assertEqual(percents[-1], 100.0)
+        for event in events:
+            for key in ("stage", "label", "detail", "percent"):
+                self.assertIn(key, event)
+            self.assertTrue(event["label"])
+            self.assertIsInstance(event["detail"], str)
+
+        collecting = [e for e in events if e["stage"] == "collecting"]
+        self.assertTrue(any(e.get("query") == "热门话题"
+                            and e.get("query_index") == 1
+                            and e.get("query_total") == 1 for e in collecting))
+        candidate_collecting = [e for e in collecting if "candidate_index" in e]
+        self.assertTrue(any(e.get("candidate_index") == 1
+                            and e.get("candidate_total") == 1
+                            for e in candidate_collecting))
+        verifying = [e for e in events if e["stage"] == "verifying"]
+        self.assertTrue(verifying, "实际进入深查时必须有 verifying 事件")
+        for event in verifying:
+            self.assertEqual(event["label"], "深查")
+            self.assertEqual(event.get("query"), "热门话题")
+            self.assertEqual(event.get("query_index"), 1)
+            self.assertEqual(event.get("query_total"), 1)
+            self.assertEqual(event.get("candidate_index"), 1)
+            self.assertEqual(event.get("candidate_total"), 1)
+        reporting = [e for e in events if e["stage"] == "reporting"]
+        self.assertTrue(reporting)
+        self.assertEqual(reporting[0]["percent"], 90.0)
+        self.assertIn("最长约 10 分钟", reporting[0]["detail"])
+        self.assertEqual(events[-1]["stage"], "finishing")
+        self.assertEqual(events[-1]["label"], "收尾")
+
+    def test_cold_candidate_never_reported_as_verifying(self):
+        """普通筛选/不触发深查的候选不得上报 verifying。"""
+        events = []
+        provider = StubProvider([_cand("无关财经简讯", "https://news.example.com/2")])
+        runner = self._runner(providers=[provider], agent=StubAgent(),
+                              report=StubReport())
+        summary = runner.scan(queries=["冷门话题"], progress_cb=events.append)
+        self.assertEqual(summary["counters"]["verified"], 0)
+        self.assertNotIn("verifying", [e["stage"] for e in events])
+        self.assertEqual(events[-1]["percent"], 100.0)
+
+    def test_empty_query_advances_without_stalling(self):
+        events = []
+        provider = StubProvider(by_query={"空话题": [], "热门话题": [self._hot()]})
+        runner = self._runner(providers=[provider], agent=StubAgent(),
+                              report=StubReport())
+        summary = runner.scan(queries=["空话题", "热门话题"],
+                              progress_cb=events.append)
+        self.assertEqual(summary["status"], "completed")
+        collecting = [e for e in events if e["stage"] == "collecting"]
+        self.assertTrue(any(e.get("query") == "空话题"
+                            and e.get("query_index") == 1
+                            and e.get("query_total") == 2 for e in collecting))
+        self.assertTrue(any(e.get("query_index") == 1 and "0 条候选" in e["detail"]
+                            for e in collecting))
+        self.assertTrue(any(e.get("query") == "热门话题"
+                            and e.get("query_index") == 2
+                            and e.get("query_total") == 2 for e in collecting))
+        verifying = [e for e in events if e["stage"] == "verifying"]
+        self.assertTrue(verifying)
+        self.assertTrue(all(e.get("query_index") == 2
+                            and e.get("query_total") == 2 for e in verifying))
+        percents = [e["percent"] for e in events]
+        self.assertEqual(percents, sorted(percents))
+        self.assertEqual(percents[-1], 100.0)
+
+    def test_progress_callback_exception_never_breaks_scan(self):
+        def boom(_event):
+            raise RuntimeError("progress callback boom")
+
+        provider = StubProvider([self._hot()])
+        runner = self._runner(providers=[provider], agent=StubAgent(),
+                              report=StubReport())
+        summary = runner.scan(queries=["热门话题"], progress_cb=boom)
+        self.assertEqual(summary["status"], "completed")
+        self.assertEqual(len(summary["entries"]), 1)
+        self.assertIn("report", summary)
+
+    def test_early_exits_and_cancel_close_progress_cleanly(self):
+        def assert_closed(events, label):
+            self.assertTrue(events, label)
+            percents = [e["percent"] for e in events]
+            self.assertEqual(percents, sorted(percents), label)
+            self.assertEqual(events[0]["stage"], "preparing", label)
+            self.assertEqual(events[0]["percent"], 0.0, label)
+            self.assertEqual(events[-1]["stage"], "finishing", label)
+            self.assertEqual(events[-1]["percent"], 100.0, label)
+            self.assertNotIn("collecting", [e["stage"] for e in events], label)
+
+        # 未授权外部检索 → skipped 早退
+        events = []
+        runner = self._runner(privacy=PREFS_NO_EXTERNAL,
+                              providers=[StubProvider([self._hot()])])
+        summary = runner.scan(queries=["热门话题"], progress_cb=events.append)
+        self.assertEqual(summary["status"], "skipped")
+        assert_closed(events, "skipped")
+
+        # 没有启用监控词 → completed 早退
+        events = []
+        runner = self._runner()
+        summary = runner.scan(progress_cb=events.append)
+        self.assertEqual(summary["status"], "completed")
+        assert_closed(events, "no-query")
+
+        # 生成前取消 → cancelled（仍进报告/收尾并到 100）
+        events = []
+        runner = self._runner(providers=[StubProvider([self._hot()])],
+                              agent=StubAgent(), report=StubReport())
+        summary = runner.scan(queries=["热门话题"],
+                              cancel_check=lambda: True,
+                              progress_cb=events.append)
+        self.assertEqual(summary["status"], "cancelled")
+        percents = [e["percent"] for e in events]
+        self.assertEqual(percents, sorted(percents))
+        self.assertEqual(events[-1]["percent"], 100.0)
+        self.assertEqual(events[-1]["stage"], "finishing")
+
+    def test_report_exception_still_closes_progress(self):
+        events = []
+        runner = self._runner(providers=[StubProvider([self._hot()])],
+                              agent=StubAgent(), report=StubReport(raise_exc=True))
+        summary = runner.scan(queries=["热门话题"], progress_cb=events.append)
+        self.assertEqual(summary["status"], "completed")
+        self.assertNotIn("report", summary)
+        self.assertTrue(any("巡检报告生成失败" in w for w in summary["warnings"]))
+        self.assertEqual(events[-1]["stage"], "finishing")
+        self.assertEqual(events[-1]["percent"], 100.0)
+        self.assertEqual([e["percent"] for e in events],
+                         sorted(e["percent"] for e in events))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

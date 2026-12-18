@@ -57,6 +57,53 @@ class StubRunner:
         return dict(self.summary)
 
 
+class ProgressRunner:
+    """带可控闸门的进度 runner：每阶段发 progress_cb 后阻塞，供测试观察快照。"""
+
+    def __init__(self):
+        self.calls = []
+        self.emitted = []
+        self.collecting_gate = threading.Event()
+        self.reporting_gate = threading.Event()
+
+    def scan(self, *, queries=None, query_ids=None, cancel_check=None,
+             unlimited_deep_verify=False, progress_cb=None):
+        self.calls.append(queries or [])
+
+        def emit(event):
+            self.emitted.append(dict(event))
+            if progress_cb is not None:
+                progress_cb(dict(event))
+
+        emit({"stage": "preparing", "label": "准备巡查",
+              "detail": "正在读取授权与监控话题…", "percent": 0.0})
+        emit({"stage": "collecting", "label": "采集与初筛",
+              "detail": "正在检索第 1/1 个话题「话题」…", "percent": 12.5,
+              "query": "话题", "query_index": 1, "query_total": 1})
+        self.collecting_gate.wait(3.0)
+        emit({"stage": "reporting", "label": "正在生成巡查报告",
+              "detail": "模型正在整理本轮叙述、发现与六类分析（最长约 10 分钟）…",
+              "percent": 90.0})
+        self.reporting_gate.wait(3.0)
+        emit({"stage": "finishing", "label": "收尾", "detail": "收尾完成",
+              "percent": 100.0})
+        return dict(OK_SUMMARY)
+
+
+class BlockingLegacyRunner:
+    """无 progress_cb 的旧式 runner：验证调度器兼容与初始 preparing 占位。"""
+
+    def __init__(self):
+        self.started = threading.Event()
+        self.release = threading.Event()
+        self.progress_cb_seen = False
+
+    def scan(self, *, queries=None, cancel_check=None):
+        self.started.set()
+        self.release.wait(3.0)
+        return dict(OK_SUMMARY)
+
+
 def _wait_for(predicate, timeout=2.0):
     import time
     deadline = time.monotonic() + timeout
@@ -167,9 +214,10 @@ class TestSchedulerLifecycle(unittest.TestCase):
         sched = PlatformScheduler(runner=StubRunner(), rules_loader=lambda: RULES_ON)
         status = sched.status()
         for key in ("enabled", "interval_s", "running", "scan_in_progress",
-                    "last_scan", "last_error", "rule_warnings"):
+                    "progress", "last_scan", "last_error", "rule_warnings"):
             self.assertIn(key, status)
         self.assertEqual(status["interval_s"], 900)
+        self.assertIsNone(status["progress"])
 
     def test_status_report_passthrough(self):
         """summary 带 report：status().last_scan.report 透传，且只带
@@ -262,6 +310,120 @@ class TestSchedulerLifecycle(unittest.TestCase):
         while time.monotonic() < deadline and sched._scan_lock.locked():
             time.sleep(0.02)
         self.assertFalse(sched._scan_lock.locked(), "扫描收尾后必须归还单飞占位")
+
+    def test_trigger_async_publishes_progress_and_clears_after_finish(self):
+        """手动触发：进行中快照含阶段/百分比/字段/实时 elapsed_s；结束后不残留。"""
+        import time
+        runner = ProgressRunner()
+        sched = PlatformScheduler(runner=runner, rules_loader=lambda: RULES_ON)
+        self.assertTrue(sched.trigger_async())
+        self.assertTrue(_wait_for(lambda: runner.calls))
+        self.assertTrue(_wait_for(
+            lambda: (sched.status().get("progress") or {}).get("stage") == "collecting"))
+        status = sched.status()
+        self.assertTrue(status["scan_in_progress"])
+        progress = status["progress"]
+        self.assertEqual(progress["stage"], "collecting")
+        self.assertEqual(progress["label"], "采集与初筛")
+        self.assertEqual(progress["percent"], 12.5)
+        self.assertEqual(progress["query"], "话题")
+        self.assertEqual(progress["query_index"], 1)
+        self.assertEqual(progress["query_total"], 1)
+        self.assertIn("正在检索", progress["detail"])
+        self.assertIn("elapsed_s", progress)
+        self.assertGreaterEqual(progress["elapsed_s"], 0.0)
+        first_elapsed = progress["elapsed_s"]
+        time.sleep(0.35)
+        later = sched.status()["progress"]
+        self.assertGreaterEqual(later["elapsed_s"], first_elapsed,
+                                "elapsed_s 应随实时轮询增长")
+        self.assertGreater(later["elapsed_s"], 0.0)
+        self.assertEqual(later["percent"], 12.5)
+
+        runner.collecting_gate.set()
+        self.assertTrue(_wait_for(
+            lambda: (sched.status().get("progress") or {}).get("stage") == "reporting"))
+        reporting = sched.status()["progress"]
+        self.assertEqual(reporting["percent"], 90.0)
+        self.assertEqual(reporting["label"], "正在生成巡查报告")
+        self.assertIn("最长约 10 分钟", reporting["detail"])
+        self.assertIn("elapsed_s", reporting)
+
+        runner.reporting_gate.set()
+        self.assertTrue(_wait_for(lambda: not sched.status()["scan_in_progress"]))
+        done = sched.status()
+        self.assertIsNone(done["progress"], "结束后不得向 UI 暴露陈旧进行中进度")
+        self.assertEqual(done["last_scan"]["status"], "completed")
+        self.assertEqual(runner.emitted[-1]["stage"], "finishing")
+
+    def test_auto_loop_publishes_and_clears_progress(self):
+        """自动调度线程同样有初始/阶段进度，结束后 progress 归 None。"""
+        runner = ProgressRunner()
+        sched = PlatformScheduler(runner=runner, rules_loader=lambda: RULES_ON)
+        self.assertTrue(sched.start())
+        try:
+            self.assertTrue(_wait_for(
+                lambda: (sched.status().get("progress") or {}).get("stage") == "collecting"))
+            status = sched.status()
+            self.assertTrue(status["running"])
+            self.assertTrue(status["scan_in_progress"])
+            self.assertEqual(status["progress"]["stage"], "collecting")
+            runner.collecting_gate.set()
+            self.assertTrue(_wait_for(
+                lambda: (sched.status().get("progress") or {}).get("stage") == "reporting"))
+            self.assertEqual(sched.status()["progress"]["percent"], 90.0)
+            runner.reporting_gate.set()
+            self.assertTrue(_wait_for(lambda: not sched.status()["scan_in_progress"]))
+            self.assertIsNone(sched.status()["progress"])
+        finally:
+            runner.collecting_gate.set()
+            runner.reporting_gate.set()
+            self.assertTrue(sched.stop())
+
+    def test_legacy_runner_without_progress_cb_gets_initial_progress(self):
+        """旧 StubRunner 不接收 progress_cb：调度器不传它，占位后仍有 preparing 0%。"""
+        runner = BlockingLegacyRunner()
+        sched = PlatformScheduler(runner=runner, rules_loader=lambda: RULES_ON)
+        self.assertTrue(sched.trigger_async())
+        try:
+            self.assertTrue(runner.started.wait(2.0))
+            status = sched.status()
+            self.assertTrue(status["scan_in_progress"])
+            self.assertEqual(status["progress"]["stage"], "preparing")
+            self.assertEqual(status["progress"]["percent"], 0.0)
+            self.assertEqual(status["progress"]["label"], "准备巡查")
+            self.assertIn("elapsed_s", status["progress"])
+        finally:
+            runner.release.set()
+        self.assertTrue(_wait_for(lambda: not sched.status()["scan_in_progress"]))
+        self.assertIsNone(sched.status()["progress"])
+
+    def test_progress_initial_snapshot_is_immediate_before_runner_starts(self):
+        """trigger_async 返回后立刻（runner 尚未进入 scan）status 已有 preparing 进度。"""
+        gate = threading.Event()
+        started = threading.Event()
+
+        class SlowStartRunner:
+            def scan(self, *, queries=None, cancel_check=None, progress_cb=None):
+                started.set()
+                gate.wait(3.0)
+                return dict(OK_SUMMARY)
+
+        runner = SlowStartRunner()
+        sched = PlatformScheduler(runner=runner, rules_loader=lambda: RULES_ON)
+        self.assertTrue(sched.trigger_async())
+        try:
+            # 立刻读：不等待 runner 真正进入 scan（线程调度可能还没发生）
+            immediate = sched.status()
+            self.assertTrue(immediate["scan_in_progress"])
+            self.assertIsNotNone(immediate["progress"])
+            self.assertEqual(immediate["progress"]["stage"], "preparing")
+            self.assertEqual(immediate["progress"]["percent"], 0.0)
+            self.assertTrue(started.wait(2.0))
+        finally:
+            gate.set()
+        self.assertTrue(_wait_for(lambda: not sched.status()["scan_in_progress"]))
+        self.assertIsNone(sched.status()["progress"])
 
 
 class TestCli(unittest.TestCase):

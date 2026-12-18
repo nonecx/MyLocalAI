@@ -34,7 +34,7 @@ sys.path.insert(0, str(ROOT / "src" / "mylocalai" / "web"))   # 让 `import app`
 
 STATIC = ROOT / "src" / "mylocalai" / "web" / "static"
 
-#: 方案 G 新契约：index.html 监测平台视图点名的核心元素 id（共 41 个）。
+#: 方案 G 新契约：index.html 监测平台视图点名的核心元素 id（共 48 个）。
 #: 结构 = 通栏 Tab（对话｜监测平台）+ 状态摘要条 + 筛选 chips + 热榜信息流
 #: + 巡检报告卡（platformReport 家族）+ 空态双引导 + 右侧管理抽屉（信息源 /
 #: 监控词[领域下拉+编辑态] / 巡检记录 / 授权引导）。
@@ -47,6 +47,9 @@ PLATFORM_CORE_IDS = (
     "platformView", "platformStatusBar", "platformStatusDot", "platformSummary",
     # 摘要条动作 + 巡检提示行
     "platformScanBtn", "platformScanTopic", "platformManageBtn", "platformScanHint",
+    # 巡查进度条（后端 /status.progress 驱动；阶段/百分比/详情/已用时）
+    "platformScanProgress", "platformScanProgressLabel", "platformScanProgressPercent",
+    "platformScanProgressElapsed", "platformScanProgressBar", "platformScanProgressDetail",
     # 筛选 chips 行 + 信息流
     "platformFilterRow", "platformFeed",
     # 巡检报告卡（v12：platform.js renderReport 按 id 填充；GET /reports）
@@ -88,7 +91,7 @@ class StubScheduler:
         self._status = status or {
             "enabled": False, "interval_s": 900, "running": False,
             "scan_in_progress": False, "last_scan": {}, "last_error": "",
-            "rule_warnings": [],
+            "progress": None, "rule_warnings": [],
         }
         self._started = started
         self.triggers = 0
@@ -144,8 +147,20 @@ class TestPlatformEndpoints(PlatformApiTestBase):
         self.assertEqual(resp.status_code, 200)
         data = resp.json()
         for key in ("enabled", "interval_s", "running", "scan_in_progress",
-                    "last_scan", "external_authorized"):
+                    "progress", "last_scan", "external_authorized"):
             self.assertIn(key, data)
+        self.assertIsNone(data["progress"])
+
+    def test_status_progress_passthrough(self):
+        """进行中：/status 原样透传 progress 快照（含后端实时 elapsed_s）；结束后为 None。"""
+        progress = {"stage": "reporting", "label": "正在生成巡查报告",
+                    "detail": "模型正在整理本轮叙述、发现与六类分析（最长约 10 分钟）…",
+                    "percent": 90.0, "elapsed_s": 12.5}
+        self.scheduler._status.update({"scan_in_progress": True, "progress": progress})
+        data = self.client.get("/api/platform/status").json()
+        self.assertEqual(data["progress"], progress)
+        self.scheduler._status.update({"scan_in_progress": False, "progress": None})
+        self.assertIsNone(self.client.get("/api/platform/status").json()["progress"])
 
     def test_feed_empty_and_filtered(self):
         resp = self.client.get("/api/platform/feed?limit=10")
@@ -587,7 +602,8 @@ class TestPlatformFrontendConsistency(unittest.TestCase):
     元素 id/动态 class 都有落点；index.html 引用齐全。
 
     方案 G（热榜/新闻信息流）之后另锁结构契约：通栏 Tab、筛选 chips、
-    管理抽屉、33 个点名核心 id（含 v7 信息源区与监控词领域下拉/编辑态），
+    管理抽屉、48 个点名核心 id（含 v7 信息源区与监控词领域下拉/编辑态、
+    巡查进度条），
     以及旧版「面板栈 + 预警横幅」零残留。
     """
 
@@ -785,6 +801,45 @@ class TestPlatformFrontendConsistency(unittest.TestCase):
         self.assertIn('"degraded_delta"', self.js)
         self.assertIn("legacy[key] = {", self.js)
         self.assertIn("重点事件/条目（按风险与 E 排序，非事件聚类）", self.js)
+
+    def test_scan_progress_bar_and_poll_timeout_wired(self):
+        """巡查进度条：HTML aria 契约 + 后端真实字段渲染 + 隐藏/复位 + 轮询覆盖 10min 报告。"""
+        # HTML：role=progressbar + 取值域/当前值 + 标签；默认 hidden，纯 DOM 节点。
+        self.assertIn('id="platformScanProgress"', self.html)
+        self.assertIn('role="progressbar"', self.html)
+        self.assertIn('aria-valuemin="0"', self.html)
+        self.assertIn('aria-valuemax="100"', self.html)
+        self.assertIn('aria-valuenow="0"', self.html)
+        self.assertIn('aria-label="巡查进度"', self.html)
+        for element_id in ("platformScanProgressLabel", "platformScanProgressPercent",
+                           "platformScanProgressElapsed", "platformScanProgressBar",
+                           "platformScanProgressDetail"):
+            self.assertIn(f'id="{element_id}"', self.html)
+        # JS：真实阶段兜底、后端字段使用、aria 更新、无进度隐藏复位。
+        self.assertIn("function renderScanProgress(progress)", self.js)
+        self.assertIn("function formatProgressElapsed(elapsedS)", self.js)
+        self.assertIn("const SCAN_PROGRESS_STAGES = {", self.js)
+        for stage in ("preparing", "collecting", "verifying", "reporting", "finishing"):
+            self.assertIn(f'{stage}: "', self.js)
+        self.assertIn('renderScanProgress(busy ? status.progress : null)', self.js)
+        self.assertIn('box.classList.add("hidden")', self.js)
+        self.assertIn('box.setAttribute("aria-valuenow", String(pct))', self.js)
+        self.assertIn('bar.style.width = `${pct}%`', self.js)
+        self.assertIn("progress.elapsed_s", self.js)
+        self.assertIn("progress.detail", self.js)
+        self.assertIn("status.scan_in_progress && !scanPollTimer && !scanPollTimedOut", self.js)
+        self.assertIn("renderScanProgress({ stage: \"preparing\"", self.js)
+        # 轮询超时必须覆盖 10min 报告阶段（600s），留足扫描+报告余量。
+        timeout = re.search(r"const SCAN_POLL_TIMEOUT_MS = (\d+);", self.js)
+        self.assertIsNotNone(timeout, "platform.js 缺 SCAN_POLL_TIMEOUT_MS")
+        self.assertGreaterEqual(int(timeout.group(1)), 600000)
+        # 样式：进度条/轨道/详情均有 platform.css 定义，移动端允许换行/折行。
+        for cls in ("platform-scan-progress", "platform-scan-progress-head",
+                    "platform-scan-progress-label", "platform-scan-progress-percent",
+                    "platform-scan-progress-elapsed", "platform-scan-progress-track",
+                    "platform-scan-progress-detail"):
+            self.assertIn(f".{cls}", self.css)
+        self.assertIn("overflow-wrap: anywhere", self.css)
 
     def test_cards_platform_classes_have_css(self):
         """cards.js 的 renderPlatform（对话里的平台卡）用的 platform-* 类必须

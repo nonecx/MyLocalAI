@@ -145,6 +145,67 @@
 }
 .platform-scan-hint-error { color: var(--danger); }
 
+/* ---------- ④b 巡查进度条（后端真实进度驱动；无进度/结束后 hidden） ---------- */
+.platform-scan-progress {
+  margin: 2px 4px 6px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--panel);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.platform-scan-progress.hidden { display: none; }
+.platform-scan-progress-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+  font-size: 12.5px;
+}
+.platform-scan-progress-label {
+  color: var(--text);
+  font-weight: 600;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.platform-scan-progress-percent {
+  color: var(--primary);
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.platform-scan-progress-elapsed {
+  margin-left: auto;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.platform-scan-progress-track {
+  height: 8px;
+  border-radius: 999px;
+  background: var(--panel-alt, var(--border));
+  border: 1px solid var(--rule, var(--border));
+  overflow: hidden;
+}
+.platform-scan-progress-track > i {
+  display: block;
+  width: 0%;
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, var(--primary), var(--good, #2f8f5b));
+  transition: width 0.3s ease;
+}
+.platform-scan-progress-detail {
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
 /* ---------- ⑤ 筛选 chips（pill 式） ---------- */
 .platform-filterrow {
   display: flex;
@@ -890,6 +951,9 @@
 @media (max-width: 720px) {
   .platform-statusbar { flex-wrap: wrap; }
   .platform-statusbar-actions { width: 100%; justify-content: flex-end; flex-wrap: wrap; }
+  .platform-scan-progress { margin: 2px 0 6px; padding: 8px 10px; }
+  .platform-scan-progress-elapsed { margin-left: 0; }
+  .platform-scan-progress-detail { font-size: 11.5px; }
   .platform-scan-scope { margin-right: auto; }
   .platform-scan-scope select { max-width: min(48vw, 190px); }
 }

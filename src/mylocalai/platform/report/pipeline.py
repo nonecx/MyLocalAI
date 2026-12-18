@@ -59,9 +59,10 @@ DEFAULT_REPORT_RULES: Dict[str, Any] = {
     "max_entries": 20,
     "max_chars_per_entry": 300,
     # high 推理档会先消耗输出预算再写正文：默认值按"推理 + 完整 JSON 正文"给足，
-    # 避免正文还没开始就被 max_tokens 截断（最高 32000，最低 200，见 _coerce_report_rules）。
-    "deadline_s": 180,
-    "max_tokens": 16000,
+    # 避免正文还没开始就被 max_tokens 截断（最高 500000，最低 200，见 _coerce_report_rules）。
+    # deadline 默认 600 秒（10 分钟）：报告可能包含多话题洞察与重试/备用链。
+    "deadline_s": 600,
+    "max_tokens": 100000,
     "max_parse_retries": 1,
 }
 
@@ -376,7 +377,7 @@ def _coerce_report_rules(raw: Any) -> Dict[str, Any]:
     out["max_chars_per_entry"] = _clamp_int(raw.get("max_chars_per_entry"),
                                             out["max_chars_per_entry"], 50, 2000)
     out["deadline_s"] = _clamp_num(raw.get("deadline_s"), out["deadline_s"], 10, 600)
-    out["max_tokens"] = _clamp_int(raw.get("max_tokens"), out["max_tokens"], 200, 32000)
+    out["max_tokens"] = _clamp_int(raw.get("max_tokens"), out["max_tokens"], 200, 500000)
     out["max_parse_retries"] = _clamp_int(raw.get("max_parse_retries"),
                                           out["max_parse_retries"], 0, 3)
     return out

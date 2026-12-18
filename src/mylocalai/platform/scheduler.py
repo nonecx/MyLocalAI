@@ -25,6 +25,7 @@
 from __future__ import annotations
 
 import threading
+import time
 from typing import Any, Callable, Dict, List, Optional
 
 from mylocalai.platform.runner import PlatformRunner
@@ -38,6 +39,10 @@ _JOIN_TIMEOUT_S = 10.0
 
 #: 间隔下限（秒）：防配置写个 0 把 CPU 打满。
 _MIN_INTERVAL_S = 10
+
+#: 进度快照只保留已知字段（全部为 JSON 可序列化标量），不把任意对象放进状态响应。
+_PROGRESS_KEYS = ("stage", "label", "detail", "percent", "query", "query_index",
+                  "query_total", "candidate_index", "candidate_total")
 
 
 def _interval_of(rules: Dict[str, Any]) -> int:
@@ -63,6 +68,10 @@ class PlatformScheduler:
         self._scan_lock = threading.Lock()
         self._last_scan: Optional[Dict[str, Any]] = None
         self._last_error = ""
+        # 运行中进度快照：runner 线程写、status()/web 线程读，统一由 _progress_lock 保护。
+        self._progress_lock = threading.Lock()
+        self._progress: Optional[Dict[str, Any]] = None
+        self._progress_started_at: Optional[float] = None
 
     # ---- 生命周期 ----
 
@@ -102,6 +111,8 @@ class PlatformScheduler:
         """
         if not self._scan_lock.acquire(blocking=False):
             return False
+        # 占位成功后立即发布初始进度：首个 /status 不会只有 scan_in_progress 没 progress。
+        self._begin_progress(force=True)
         thread = threading.Thread(target=self._trigger_worker,
                                   args=(queries, query_ids,
                                         bool(unlimited_deep_verify)),
@@ -109,6 +120,7 @@ class PlatformScheduler:
         try:
             thread.start()
         except Exception:  # noqa: BLE001  起线程失败：归还占位，不假报已启动
+            self._clear_progress()
             self._scan_lock.release()
             raise
         return True
@@ -147,12 +159,71 @@ class PlatformScheduler:
             "interval_s": _interval_of(rules),
             "running": self._thread is not None and self._thread.is_alive(),
             "scan_in_progress": self._scan_lock.locked(),
+            "progress": self._progress_view(),
             "last_scan": last_summary,
             "last_error": self._last_error,
             "rule_warnings": warnings,
         }
 
     # ---- 内部 ----
+
+    def _begin_progress(self, *, force: bool = False) -> None:
+        """发布初始进度快照（preparing 0%）。force=True 用于手动触发占位后重置。"""
+        with self._progress_lock:
+            if force or self._progress is None:
+                self._progress_started_at = time.monotonic()
+                self._progress = {"stage": "preparing", "label": "准备巡查",
+                                  "detail": "正在读取授权与监控话题…", "percent": 0.0}
+
+    def _clear_progress(self) -> None:
+        with self._progress_lock:
+            self._progress = None
+            self._progress_started_at = None
+
+    def _on_progress(self, event: Any) -> None:
+        """runner 进度回调：线程安全更新快照；percent 单调不降，异常全部吞掉。"""
+        try:
+            if not isinstance(event, dict):
+                return
+            snapshot = {key: event[key] for key in _PROGRESS_KEYS if key in event}
+            if not str(snapshot.get("stage") or "").strip():
+                return
+            with self._progress_lock:
+                if self._progress is None:
+                    return                      # 扫描已结束：迟到的进度事件不复活旧快照
+                prev_raw = self._progress.get("percent", 0.0)
+                try:
+                    prev = float(prev_raw)
+                except (TypeError, ValueError):
+                    prev = 0.0
+                try:
+                    pct = float(snapshot.get("percent", prev))
+                except (TypeError, ValueError):
+                    pct = prev
+                if pct != pct:                  # NaN
+                    pct = prev
+                snapshot["percent"] = max(0.0, min(100.0, max(prev, pct)))
+                snapshot.setdefault("label", str(snapshot["stage"]))
+                snapshot.setdefault("detail", "")
+                self._progress = snapshot
+        except Exception:  # noqa: BLE001  进度只是增益面，绝不拖垮扫描线程
+            pass
+
+    def _progress_view(self) -> Optional[Dict[str, Any]]:
+        """status 用进度快照：仅扫描进行中返回；elapsed_s 每次按单调钟实时算。"""
+        try:
+            if not self._scan_lock.locked():
+                return None                     # 已结束/未开始：绝不暴露陈旧进行中进度
+            with self._progress_lock:
+                if self._progress is None:
+                    return None
+                snapshot = dict(self._progress)
+                started_at = self._progress_started_at
+            if started_at is not None:
+                snapshot["elapsed_s"] = round(max(0.0, time.monotonic() - started_at), 1)
+            return snapshot
+        except Exception:  # noqa: BLE001  状态查询永不因进度异常失败
+            return None
 
     def _loop(self) -> None:
         """循环体：启动即跑一次，之后每间隔一次；停止/关开关即时响应。
@@ -198,6 +269,9 @@ class PlatformScheduler:
                          query_ids: Optional[List[int]] = None,
                          unlimited_deep_verify: bool = False) -> Dict[str, Any]:
         """已持锁状态下跑一次扫描；异常收成 failed 摘要（调用方负责持锁语义）。"""
+        # 自动循环/直接 _run_scan 也立即有初始进度；手动 trigger_async 已提前占位发布，
+        # 这里不重置其开始时间（elapsed_s 从用户触发时刻算起）。
+        self._begin_progress()
         try:
             # Keep legacy stubs compatible while forwarding both optional features.
             import inspect
@@ -215,6 +289,9 @@ class PlatformScheduler:
                 kwargs["query_ids"] = query_ids
             if accepts_kwargs or "unlimited_deep_verify" in params:
                 kwargs["unlimited_deep_verify"] = bool(unlimited_deep_verify)
+            # 旧 StubRunner 的 scan 没有 progress_cb：只有它真的接受时才传。
+            if accepts_kwargs or "progress_cb" in params:
+                kwargs["progress_cb"] = self._on_progress
             summary = self.runner.scan(**kwargs)
         except Exception as exc:  # noqa: BLE001  调度器永不允许因巡检崩掉
             summary = {"scan_id": None, "status": "failed",
@@ -223,6 +300,8 @@ class PlatformScheduler:
                        "entries": [], "queries": [],
                        "error": f"scheduler: {type(exc).__name__}: {exc}",
                        "warnings": []}
+        finally:
+            self._clear_progress()
         self._last_scan = summary
         self._last_error = (summary.get("error") or ""
                             if summary.get("status") == "failed" else "")

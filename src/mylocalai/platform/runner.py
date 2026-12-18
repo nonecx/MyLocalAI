@@ -77,6 +77,25 @@ __all__ = ["PlatformRunner", "AGENT_MAX_CHARS"]
 #: 深查喂给 RumorAgent 的文本上限（标题+摘要，4000 足够，别烧配额）。
 AGENT_MAX_CHARS = 4000
 
+#: 巡查进度阶段 → 中文标签（后端给主标签；前端只做缺省映射兜底）。
+PROGRESS_STAGE_LABELS: Dict[str, str] = {
+    "preparing": "准备巡查",
+    "collecting": "采集与初筛",
+    "verifying": "深查",
+    "reporting": "正在生成巡查报告",
+    "finishing": "收尾",
+}
+
+#: 进度百分比区间：准备 0–5、采集+深查 5–90（按话题/候选真实推进）、
+#: 报告 90–94（报告阶段可能长达 10 分钟，进度不按时间伪造）、收尾 94–100。
+_PROGRESS_PREPARE_END = 5.0
+_PROGRESS_REPORT_START = 90.0
+_PROGRESS_REPORT_DONE = 94.0
+_PROGRESS_FINISH_START = 96.0
+_PROGRESS_DONE = 100.0
+_SCAN_STATUS_LABELS = {"completed": "完成", "partial": "部分完成",
+                       "cancelled": "已取消", "skipped": "已跳过", "failed": "失败"}
+
 #: domains 注入点"未设置"哨兵（None 是合法注入值=显式不要领域模式，
 #: 用哨兵区分"没传"与"传了 None"）。
 _DOMAINS_UNSET = object()
@@ -88,6 +107,46 @@ _REPORT_UNSET = object()
 
 class _ExternalProcessingRevoked(RuntimeError):
     """巡检中途撤权：停止后续外发；已完成条目的结果保留、不回滚。"""
+
+
+class _ProgressEmitter:
+    """巡查进度发射器：安全调用可选回调，percent 单调不降并夹到 0–100。
+
+    进度只是增益面：回调缺失/不可调用/抛异常都不影响巡查，事件 dict 每次新建，
+    不把内部可变状态暴露给回调。
+    """
+
+    def __init__(self, callback: Optional[Callable[[Dict[str, Any]], None]]) -> None:
+        self._callback = callback if callable(callback) else None
+        self._last = -1.0
+
+    def emit(self, stage: str, detail: str = "", percent: float = 0.0,
+             *, label: str = "", **fields: Any) -> None:
+        if self._callback is None:
+            return
+        try:
+            value = float(percent)
+        except (TypeError, ValueError):
+            value = max(0.0, self._last)
+        if value != value:                       # NaN
+            value = max(0.0, self._last)
+        value = max(0.0, min(100.0, value))
+        if value < self._last:
+            value = self._last
+        self._last = value
+        event: Dict[str, Any] = {
+            "stage": str(stage),
+            "label": str(label or PROGRESS_STAGE_LABELS.get(stage, stage)),
+            "detail": str(detail or ""),
+            "percent": round(value, 1),
+        }
+        for key, val in fields.items():
+            if val is not None:
+                event[key] = val
+        try:
+            self._callback(event)
+        except Exception:  # noqa: BLE001  进度回调抛异常绝不能拖垮巡查
+            pass
 
 
 class PlatformRunner:
@@ -296,13 +355,22 @@ class PlatformRunner:
     def scan(self, *, queries: Optional[List[str]] = None,
              query_ids: Optional[List[int]] = None,
              cancel_check: Optional[Callable[[], bool]] = None,
-             unlimited_deep_verify: bool = False) -> Dict[str, Any]:
+             unlimited_deep_verify: bool = False,
+             progress_cb: Optional[Callable[[Dict[str, Any]], None]] = None,
+             ) -> Dict[str, Any]:
         """跑一次巡检。**绝不抛异常**：任何失败都落成 scan 状态与 summary 字段。
 
         ``query_ids`` 用于只巡查指定的启用话题，优先于旧的文本
         ``queries`` 入口。默认不传仍巡查全部启用话题。
+
+        ``progress_cb`` 可选：按真实执行节点收到
+        ``{stage,label,detail,percent,query?,query_index?,query_total?,
+        candidate_index?,candidate_total?}`` 事件；percent 单调不降 0–100。
+        回调异常一律吞掉，绝不影响巡查结果。
         """
         started = time.perf_counter()
+        progress = _ProgressEmitter(progress_cb)
+        progress.emit("preparing", "正在读取授权与监控话题…", 0.0)
         scan_deadline_s = _nonnegative_float(
             self.rules.get("scan_deadline_s", 300), 300)
         scan_deadline_at = (time.monotonic() + scan_deadline_s
@@ -337,6 +405,7 @@ class PlatformRunner:
             summary["status"] = "skipped"
             summary["error"] = "privacy_check_failed"
             summary["warnings"].append("偏好读取失败（privacy_check_failed）：本轮拒绝外发")
+            progress.emit("finishing", "本轮巡查已跳过：偏好读取失败，拒绝外发", _PROGRESS_DONE)
             self._finish(scan_id, summary, started)
             return summary
         self.privacy = privacy
@@ -347,6 +416,7 @@ class PlatformRunner:
         if not external_allowed:
             summary["status"] = "skipped"
             summary["error"] = "external_processing_not_authorized"
+            progress.emit("finishing", "本轮巡查已跳过：外部检索未授权", _PROGRESS_DONE)
             self._finish(scan_id, summary, started)
             return summary
 
@@ -354,9 +424,14 @@ class PlatformRunner:
         if not resolved:
             summary["status"] = "completed"
             summary["warnings"].append("没有启用中的监控词（可在平台页添加）")
+            progress.emit("finishing", "本轮巡查结束：没有启用中的监控话题", _PROGRESS_DONE)
             self._finish(scan_id, summary, started)
             return summary
         summary["counters"]["queries"] = len(resolved)
+        query_total = len(resolved)
+        progress.emit("preparing",
+                      f"准备完成：共 {query_total} 个监控话题，开始采集与初筛",
+                      _PROGRESS_PREPARE_END)
 
         # 整轮巡查使用单调时钟截止点，0 表示不限制。它能阻止启动新的 query、
         # provider、candidate 与深查，并夹紧本模块 RSS/page 的 socket timeout；
@@ -375,16 +450,28 @@ class PlatformRunner:
             scope_s = min(scope_s, scan_left) if scope_s > 0 else scan_left
         from mylocalai.llm import llm_cache
         with llm_cache.deadline_scope(scope_s if scope_s > 0 else None):
-            for query_id, query in resolved:
+            slot_size = (_PROGRESS_REPORT_START - _PROGRESS_PREPARE_END) / query_total
+            for q_index, (query_id, query) in enumerate(resolved, 1):
                 if _cancelled(cancel_check):
                     cancelled = True
                     break
                 if _deadline_expired(state) and not unlimited_deep_verify:
                     state["deadline_exhausted"] = True
                     break
+                slot_base = _PROGRESS_PREPARE_END + (q_index - 1) * slot_size
+                progress.emit("collecting",
+                              f"正在检索第 {q_index}/{query_total} 个话题「{query}」…",
+                              slot_base + slot_size * 0.02,
+                              query=query, query_index=q_index,
+                              query_total=query_total)
+                progress_ctx = {
+                    "emit": progress.emit, "query": query,
+                    "query_index": q_index, "query_total": query_total,
+                    "slot_base": slot_base, "slot_size": slot_size,
+                }
                 try:
                     if self._scan_query(query_id, query, summary, persist, state,
-                                        cancel_check):
+                                        cancel_check, progress=progress_ctx):
                         cancelled = True     # 候选循环里取消：已完成的条目保留
                         break
                 except _ExternalProcessingRevoked:
@@ -418,17 +505,38 @@ class PlatformRunner:
             summary["status"] = "completed"
         # 报告阶段：status 定稿后才生成（scan_status 要如实进 payload）。
         # 增益面——任何失败只落 warning，不影响下面落账与返回。
+        progress.emit("reporting",
+                      "模型正在整理本轮叙述、发现与六类分析（最长约 10 分钟）…",
+                      _PROGRESS_REPORT_START)
         self._build_report(summary, scan_id, persist, cancel_check,
                            unlimited_deadline=bool(unlimited_deep_verify))
+        report_obj = summary.get("report")
+        report_status = (str(report_obj.get("llm_status") or "")
+                         if isinstance(report_obj, dict) else "")
+        progress.emit("reporting",
+                      ("报告已生成，正在收尾…" if report_status == "ok"
+                       else f"报告阶段结束（{report_status or '未生成'}），正在收尾…"),
+                      _PROGRESS_REPORT_DONE)
+        progress.emit("finishing", "正在落库巡检记录并收尾…", _PROGRESS_FINISH_START)
         self._finish(scan_id, summary, started)
+        status_label = _SCAN_STATUS_LABELS.get(str(summary.get("status") or ""),
+                                               str(summary.get("status") or "结束"))
+        progress.emit("finishing", f"巡查结束（{status_label}）", _PROGRESS_DONE)
         return summary
 
     # ---- 单监控词 ----
 
     def _scan_query(self, query_id: int, query: str, summary: Dict[str, Any],
                     persist: bool, state: Dict[str, int],
-                    cancel_check: Optional[Callable[[], bool]]) -> bool:
+                    cancel_check: Optional[Callable[[], bool]],
+                    progress: Optional[Dict[str, Any]] = None) -> bool:
         """处理一条监控词。返回 True 表示处理途中被取消（已完成的条目已保留）。"""
+        pctx = progress or {}
+        emit = pctx.get("emit")
+        q_index = int(pctx.get("query_index") or 0)
+        q_total = int(pctx.get("query_total") or 0)
+        slot_base = float(pctx.get("slot_base") or 0.0)
+        slot_size = float(pctx.get("slot_size") or 0.0)
         k = max(1, int(self.rules.get("max_candidates_per_query", 8)))
         # 领域解析在候选循环前：读监控词整行（用户手设领域 + 推断缓存），
         # 经 domains.resolve_domain 走「user > 缓存(TTL) > 文本分类 > 历史 > none」链。
@@ -468,6 +576,12 @@ class PlatformRunner:
         for cand in batch:
             if not near_duplicate(cand, kept, threshold):
                 kept.append(cand)
+        candidate_total = len(kept)
+        if emit:
+            emit("collecting",
+                 f"第 {q_index}/{q_total} 个话题「{query}」初筛得到 {candidate_total} 条候选",
+                 slot_base + slot_size * 0.22,
+                 query=query, query_index=q_index, query_total=q_total)
 
         # 候选漏斗计数（P0/P1）：命中 = 指纹去重后的候选数；新增 = 实际落库/
         # 返回的条目数；跨轮已见 = 命中里 URL 已在库的条数；批内 URL/指纹
@@ -521,7 +635,7 @@ class PlatformRunner:
         screen_e = float(self.rules.get("screen", {}).get("heat_screen_e", 40))
         entries_before = len(summary["entries"])
         try:
-            for cand, markers in ordered:
+            for cand_index, (cand, markers) in enumerate(ordered, 1):
                 if _cancelled(cancel_check):
                     return True
                 if _deadline_expired(state) and not state.get("unlimited_deep_verify"):
@@ -533,16 +647,33 @@ class PlatformRunner:
                     summary["counters"]["degraded"] += 1
                     summary["warnings"].append("监控词在巡检中途被删除，其余候选已跳过")
                     return False
+                cand_progress = None
+                if emit:
+                    span = slot_size * 0.78 / max(1, candidate_total)
+                    cbase = slot_base + slot_size * 0.22 + (cand_index - 1) * span
+                    cand_progress = {
+                        "emit": emit, "query": query,
+                        "query_index": q_index, "query_total": q_total,
+                        "candidate_index": cand_index,
+                        "candidate_total": candidate_total,
+                        "base": cbase, "end": cbase + span,
+                    }
                 self._process_candidate(query_id, cand, summary, persist, e_score,
                                         e_prev, growth, breadth, screen_e, state,
                                         domain, domain_source, cancel_check,
-                                        markers=markers)
+                                        markers=markers,
+                                        progress_ctx=cand_progress)
         finally:
             # 新增数按本 query 实际进入 summary 的条目统计（含测试包装
             # _process_candidate 的场景）；跨轮已见 = 命中 − 新增。
             new_entries = max(0, len(summary["entries"]) - entries_before)
             query_info["new_entries"] = new_entries
             query_info["existing_url_hits"] = max(0, len(kept) - new_entries)
+        if emit:
+            emit("collecting",
+                 f"第 {q_index}/{q_total} 个话题「{query}」采集与初筛完成：共 {candidate_total} 条候选",
+                 slot_base + slot_size,
+                 query=query, query_index=q_index, query_total=q_total)
         return False
 
     def _watch_query_row(self, query_id: int) -> Optional[Dict[str, Any]]:
@@ -611,12 +742,29 @@ class PlatformRunner:
                            state: Dict[str, int], domain: str = "",
                            domain_source: str = "",
                            cancel_check: Optional[Callable[[], bool]] = None,
-                           markers: Optional[Dict[str, Any]] = None) -> bool:
+                           markers: Optional[Dict[str, Any]] = None,
+                           progress_ctx: Optional[Dict[str, Any]] = None) -> bool:
         """处理单条候选：落库/跨轮去重 → 本地初扫 → 门槛 → 深查 → 风险 → 回填。
 
         返回 True 表示新条目（已计入 candidates/new_candidates）；False 表示
         URL 已在库（计入 deduped/existing_url_hits 并 touch 最近可见时间）。
         """
+        pc = progress_ctx or {}
+        emit = pc.get("emit")
+        cbase = cend = cspan = 0.0
+        if emit:
+            cbase = float(pc.get("base") or 0.0)
+            cend = float(pc.get("end") or cbase)
+            cspan = max(0.0, cend - cbase)
+            title = str(cand.title or "").strip()[:28] or "（无标题）"
+            emit("collecting",
+                 f"正在初筛第 {pc.get('query_index')}/{pc.get('query_total')} 个话题"
+                 f"第 {pc.get('candidate_index')}/{pc.get('candidate_total')} 条候选：{title}",
+                 cbase + cspan * 0.10,
+                 query=pc.get("query"), query_index=pc.get("query_index"),
+                 query_total=pc.get("query_total"),
+                 candidate_index=pc.get("candidate_index"),
+                 candidate_total=pc.get("candidate_total"))
         now = _now_iso()
         # 阶段一：本地初扫（零 LLM）——提前到 add 之前：marker_points 随首写
         # 落库，初扫结果复用给深查（共享 AnalysisState 缓存），排序阶段已预扫
@@ -680,9 +828,29 @@ class PlatformRunner:
                 deep_status = "deadline_exhausted"
                 deep_reason = "deadline_exhausted"
             else:
+                if emit:
+                    title = str(cand.title or "").strip()[:28] or "（无标题）"
+                    emit("verifying",
+                         f"正在深查第 {pc.get('query_index')}/{pc.get('query_total')} 个话题"
+                         f"第 {pc.get('candidate_index')}/{pc.get('candidate_total')} 条候选：{title}",
+                         cbase + cspan * 0.35,
+                         query=pc.get("query"), query_index=pc.get("query_index"),
+                         query_total=pc.get("query_total"),
+                         candidate_index=pc.get("candidate_index"),
+                         candidate_total=pc.get("candidate_total"))
                 status, rumor, deep_status, deep_reason = self._deep_verify(
                     cand, summary, state, domain, deep_trigger, markers,
                     cancel_check)
+                if emit:
+                    emit("verifying",
+                         f"深查完成：第 {pc.get('query_index')}/{pc.get('query_total')} 个话题"
+                         f"第 {pc.get('candidate_index')}/{pc.get('candidate_total')} 条候选"
+                         f"（{deep_status}）",
+                         cend,
+                         query=pc.get("query"), query_index=pc.get("query_index"),
+                         query_total=pc.get("query_total"),
+                         candidate_index=pc.get("candidate_index"),
+                         candidate_total=pc.get("candidate_total"))
             if deep_status in ("degraded", "deadline_exhausted"):
                 _record_failure(summary, "verification", deep_reason or deep_status,
                                 query_id=query_id)
@@ -875,12 +1043,12 @@ class PlatformRunner:
                 except Exception:  # noqa: BLE001  基准轮缺失只影响环比
                     summary["warnings"].append("上一轮巡检读取失败，报告不含环比")
             # 报告 LLM 调用有独立预算面（rules["report"]["deadline_s"]，默认
-            # 180s；<=0 不限）——与深查的 deadline scope 同一机制、互不占用。
+            # 600s（10 分钟）；<=0 不限）——与深查的 deadline scope 同一机制、互不占用。
             if unlimited_deadline:
                 scope_s = 0.0
             else:
                 try:
-                    scope_s = float((self.rules.get("report") or {}).get("deadline_s", 180) or 0)
+                    scope_s = float((self.rules.get("report") or {}).get("deadline_s", 600) or 0)
                 except (TypeError, ValueError):
                     scope_s = 0.0
             from mylocalai.llm import llm_cache
