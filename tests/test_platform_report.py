@@ -22,10 +22,13 @@ from mylocalai.platform.report import PatrolReport  # noqa: E402
 from mylocalai.platform.report.pipeline import (  # noqa: E402
     REPORT_LLM_STATUSES, _has_url, _overclaim_unsafe, _truth_verdict_unsafe)
 
-#: payload 冻结键（契约）
+#: payload 顶层键（report_schema=2：旧键保留 + 新契约 additive 字段）
 PAYLOAD_KEYS = {"scan_id", "as_of", "scan_status", "llm_status", "title", "summary",
                 "counts", "topic_stats", "highlights", "changes", "topic_notes",
-                "analysis", "risks", "followups", "gaps", "errors", "sections"}
+                "analysis", "risks", "followups", "gaps", "errors", "sections",
+                # ---- schema 2 additive ----
+                "report_schema", "narrative_source", "comparison", "data_quality",
+                "notices", "narrative", "events"}
 
 #: 一份合法的 LLM 返回（键名锁定契约）
 GOOD_LLM = {
@@ -57,6 +60,7 @@ def _entry(**kw):
     """一条信息流条目（runner 现状形状；字段可缺）。"""
     base = {"query_id": 1, "title": "某平台传言条目", "url": "https://a.example/x",
             "domain": "a.example", "domain_tier": "media",
+            "snippet": "这是一段用于测试的原文摘要，包含具体信息。",
             "topic_domain": "technology", "topic_domain_source": "inferred_text",
             "discovered_at": "2026-11-24T10:00:00+08:00", "e_score": 50.0,
             "e_prev": 40.0, "risk_level": "suspect", "risk_reasons": ["热度 E 50/100"],
@@ -75,7 +79,11 @@ def _query(**kw):
 
 
 def _entries():
-    """六条条目：notice×2、suspect×1、high×2、urgent×1（同属 query_id=1）。"""
+    """六条条目：notice×2（未深查）、suspect×1、high×2、urgent×1（同属 query_id=1）。
+
+    深查记账以条目为准：4 条 status=verified（深查完成），2 条 status=screened
+    （未进入深查）——与 COUNTERS 的"六条候选、四条已深查"口径一致。
+    """
     return [
         _entry(id=101, title="条目一", risk_level="suspect", e_score=50.0,
                verdict_label="存疑待核实", risk_score=42.0, topic_domain="technology"),
@@ -84,11 +92,11 @@ def _entries():
         _entry(id=103, title="条目三", risk_level="urgent", e_score=90.0,
                verdict_label="疑似谣言", risk_score=70.0, topic_domain="technology"),
         _entry(id=104, title="条目四", risk_level="notice", e_score=10.0,
-               verdict_label="", risk_score=None, topic_domain=""),
+               verdict_label="", risk_score=None, topic_domain="", status="screened"),
         _entry(id=105, title="条目五", risk_level="high", e_score=60.0,
                verdict_label="高风险谣言", risk_score=80.0, topic_domain="technology"),
         _entry(id=106, title="条目六", risk_level="notice", e_score=99.0,
-               verdict_label="", risk_score=None, topic_domain=""),
+               verdict_label="", risk_score=None, topic_domain="", status="screened"),
     ]
 
 
@@ -134,6 +142,8 @@ class TestAggregate(unittest.TestCase):
         counts = payload["counts"]
         self.assertEqual(counts["queries"], 1)
         self.assertEqual(counts["candidates"], 6)
+        # 新契约：counts.verified = 深查执行数（= counts.deep.executed，由条目推导），
+        # 不再直接取 counters.verified；fixture 中 4 条 verified、2 条未深查。
         self.assertEqual(counts["verified"], 4)
         self.assertEqual(counts["deduped"], 1)
         self.assertEqual(counts["degraded"], 0)
@@ -142,23 +152,66 @@ class TestAggregate(unittest.TestCase):
         self.assertEqual(counts["verdicts"],
                          {"存疑待核实": 1, "高风险谣言": 2, "疑似谣言": 1})
         self.assertEqual(counts["domains"], {"technology": 3, "finance": 1})
+        # ---- schema 2：候选漏斗 + deep 漏斗 + 事件 + 分阶段降级（additive）----
+        self.assertEqual(counts["candidate_hits"], 6)
+        self.assertEqual(counts["new_candidates"], 6)
+        self.assertEqual(counts["existing_url_hits"], 1)   # 旧 keys 缺席时回退 deduped
+        self.assertEqual(counts["batch_url_deduped"], 0)
+        self.assertEqual(counts["fingerprint_deduped"], 0)
+        self.assertEqual(counts["event_clusters"], 6)      # 6 条单条事件（标题互不相似）
+        self.assertEqual(counts["event_merged_entries"], 0)
+        self.assertEqual(counts["degraded_by_stage"], {
+            "provider": 0, "deep_degraded": 0, "deep_failed": 0,
+            "dossier": 0, "query": 0, "scan": 0})
+        self.assertEqual(counts["deep"], {
+            "triggered": 4, "attempted": 4, "executed": 4, "completed": 4,
+            "degraded": 0, "timeout_with_label": 0, "failed": 0, "not_triggered": 2,
+            "no_claim": 0, "valid_no_claim": 0, "unreliable_no_claim": 0,
+            "with_claim": 4, "risk_hits": 4})
 
     def test_growth_from_queries(self):
         payload, _ = _run(queries=[_query(growth=12.5)])
         self.assertEqual(payload["topic_stats"][0]["growth"], 12.5)
+        self.assertEqual(payload["topic_stats"][0]["growth_state"], "up")
 
     def test_growth_computed_from_entries(self):
-        # queries 无 growth：用条目 e=50 / e_prev=40 现算 → (50-40)/40*100 = 25.0
+        # queries 无 growth：话题级 E=55 对比条目 e_prev 给出的历史基准 40
+        # → (55-40)/40*100 = 37.5（旧口径用单条 e=50 现算 25.0 已废）
         payload, _ = _run(queries=[_query()])
-        self.assertEqual(payload["topic_stats"][0]["growth"], 25.0)
+        stat = payload["topic_stats"][0]
+        self.assertEqual(stat["e"], 55.0)
+        self.assertEqual(stat["baseline_e"], 40.0)
+        self.assertEqual(stat["growth"], 37.5)
+        self.assertEqual(stat["growth_state"], "up")
 
-    def test_growth_e_prev_none_is_zero(self):
+    def test_growth_e_prev_none_is_no_baseline(self):
+        # 无历史基准（e_prev 缺失）→ growth=None 且 growth_state=no_baseline（不再假装 0%）
         payload, _ = _run(entries=[_entry(id=101, e_score=50.0, e_prev=None)])
-        self.assertEqual(payload["topic_stats"][0]["growth"], 0.0)
+        stat = payload["topic_stats"][0]
+        self.assertIsNone(stat["growth"])
+        self.assertEqual(stat["growth_state"], "no_baseline")
+        self.assertIsNone(stat["baseline_e"])
 
-    def test_growth_e_none_is_zero(self):
-        payload, _ = _run(entries=[_entry(id=101, e_score=None, e_prev=40.0)])
-        self.assertEqual(payload["topic_stats"][0]["growth"], 0.0)
+    def test_growth_e_none_is_unknown(self):
+        # 本轮 E 缺失（query.e 与条目 e_score 都无）→ growth=None 且 growth_state=unknown
+        payload, _ = _run(entries=[_entry(id=101, e_score=None, e_prev=40.0)],
+                          queries=[_query(e=None)])
+        stat = payload["topic_stats"][0]
+        self.assertIsNone(stat["e"])
+        self.assertIsNone(stat["growth"])
+        self.assertEqual(stat["growth_state"], "unknown")
+
+    def test_growth_zero_baseline_is_no_baseline_and_flat_is_zero(self):
+        # 基准为 0 不可作除数 → growth=None/no_baseline
+        payload, _ = _run(queries=[_query(baseline_e=0)])
+        stat = payload["topic_stats"][0]
+        self.assertIsNone(stat["growth"])
+        self.assertEqual(stat["growth_state"], "no_baseline")
+        # 本轮与基准持平（55 vs 55）→ 真 0% 仍保留为 growth=0.0 + flat
+        payload, _ = _run(queries=[_query(baseline_e=55.0)])
+        stat = payload["topic_stats"][0]
+        self.assertEqual(stat["growth"], 0.0)
+        self.assertEqual(stat["growth_state"], "flat")
 
     def test_max_risk_level_no_entries(self):
         payload, _ = _run(queries=[_query(id=9, query="空话题", candidates=None)])
@@ -203,10 +256,19 @@ class TestAggregate(unittest.TestCase):
         self.assertEqual(payload["changes"],
                          {"prev_scan_id": 6, "candidates_delta": 1,
                           "verified_delta": 1, "degraded_delta": -2})
+        # 新 comparison 块：prev 缺 status/queries → 不可比，但旧 changes 四键照旧
+        comparison = payload["comparison"]
+        self.assertEqual(comparison["schema"], 2)
+        self.assertFalse(comparison["available"])
+        self.assertEqual(comparison["reason"], "previous_not_comparable")
+        self.assertEqual(comparison["metrics"], {})
 
     def test_changes_empty_without_prev(self):
         payload, _ = _run(prev_scan=None)
         self.assertEqual(payload["changes"], {})
+        self.assertFalse(payload["comparison"]["available"])
+        self.assertEqual(payload["comparison"]["reason"], "no_previous_scan")
+        self.assertFalse(payload["comparison"]["scope_changed"])
 
     def test_aggregate_gaps_degraded(self):
         payload, _ = _run(counters=dict(COUNTERS, degraded=1))
@@ -224,14 +286,20 @@ class TestNarrateOk(unittest.TestCase):
     def test_ok_all_fields(self):
         payload, stub = _run()
         self.assertEqual(payload["llm_status"], "ok")
+        self.assertEqual(payload["report_schema"], 2)
+        self.assertEqual(payload["narrative_source"], "llm")
+        self.assertEqual(payload["narrative"]["reason_code"], "ok")
+        self.assertEqual(payload["narrative"]["status"], "ok")
         self.assertEqual(payload["title"], GOOD_LLM["title"])
         self.assertEqual(payload["summary"], GOOD_LLM["summary"])
+        # LLM 成功时 clean 后的 items 统一带 source="llm"
         self.assertEqual(payload["topic_notes"],
                          [{"query": "话题A",
-                           "note": GOOD_LLM["topic_notes"][0]["note"]}])
+                           "note": GOOD_LLM["topic_notes"][0]["note"],
+                           "source": "llm"}])
         self.assertEqual(payload["analysis"],
                          [{"point": GOOD_LLM["analysis"][0]["point"],
-                           "entry_ids": [101, 102]}])
+                           "entry_ids": [101, 102], "source": "llm"}])
         self.assertEqual(payload["risks"], GOOD_LLM["risks"])
         self.assertEqual(payload["followups"], GOOD_LLM["followups"])
         self.assertEqual(len(stub.calls), 1)
@@ -255,16 +323,36 @@ class TestNarrateOk(unittest.TestCase):
         self.assertIn("来源条目记录", sections["core_information"]["topics"][0]["facts"][0]["source_note"])
         self.assertEqual(sections["core_information"]["topics"][0]["opinions"][0]["text"],
                          "当前样本可用于继续观察")
+        self.assertEqual(sections["core_information"]["topics"][0]["opinions"][0]["source"],
+                         "llm")
         executive = sections["executive_summary"]
         self.assertEqual(executive["summary"], GOOD_LLM["summary"])
         self.assertEqual(executive["main_recommendations"], GOOD_LLM["followups"])
+        self.assertEqual(executive["narrative_source"], "llm")
         self.assertEqual(executive["key_findings"], [{
             "query": "话题A", "text": "多条条目涉及同一监控话题",
-            "entry_ids": [101, 102]}])
-        self.assertEqual(sections["core_information"]["topics"][0]["key_events"][0]["entry_id"], 103)
-        self.assertEqual(sections["core_information"]["topics"][0]["key_events"][0]["risk_level"], "urgent")
+            "entry_ids": [101, 102], "source": "llm"}])
+        topic = sections["core_information"]["topics"][0]
+        # 新契约：key_events 过渡期置空，不再复制 facts；事件改由 events（cluster_events）给出
+        self.assertEqual(topic["key_events"], [])
+        self.assertIsInstance(topic["events"], list)
+        self.assertTrue(topic["events"])
+        self.assertEqual(set(topic["events"][0]), {
+            "event_id", "title", "event_stage", "time_range", "entry_ids",
+            "representative_entry_id", "sources", "entry_count", "source_count",
+            "risk_level", "e_score", "snippet", "method", "reasons"})
+        self.assertEqual(payload["events"], topic["events"])
+        self.assertEqual(sections["core_information"]["events"], payload["events"])
+        # facts 的原文摘要来自 entry.snippet，而不是 risk_reasons
+        fact = topic["facts"][0]
+        self.assertEqual(fact["snippet"], _entry()["snippet"])
+        self.assertNotIn(fact["snippet"], fact["risk_reasons"])
+        self.assertEqual(fact["risk_reasons"], ["热度 E 50/100"])
+        self.assertEqual(fact["source_tier"], "media")
+        self.assertIn("tier_rank", fact)
         self.assertEqual(sections["insights"]["topics"][0]["trends"][0]["text"],
                          "热度环比上升")
+        self.assertEqual(sections["insights"]["topics"][0]["trends"][0]["source"], "llm")
 
     def test_unknown_entry_id_removed_with_error(self):
         obj = dict(GOOD_LLM)
@@ -304,20 +392,20 @@ class TestNarrateOk(unittest.TestCase):
         self.assertEqual(payload["analysis"][1]["entry_ids"], [202])
         sections = payload["sections"]
         self.assertEqual(sections["executive_summary"]["core_conclusions"], [
-            {"query": "话题A", "text": "A观察", "entry_ids": [79, 80]},
-            {"query": "话题B", "text": "B观察", "entry_ids": [202]},
+            {"query": "话题A", "text": "A观察", "entry_ids": [79, 80], "source": "llm"},
+            {"query": "话题B", "text": "B观察", "entry_ids": [202], "source": "llm"},
         ])
         self.assertEqual(sections["executive_summary"]["key_findings"], [
-            {"query": "话题A", "text": "A发现", "entry_ids": [79]},
-            {"query": "话题B", "text": "B发现", "entry_ids": [202]},
+            {"query": "话题A", "text": "A发现", "entry_ids": [79], "source": "llm"},
+            {"query": "话题B", "text": "B发现", "entry_ids": [202], "source": "llm"},
         ])
         self.assertEqual(
             sections["core_information"]["topics"][0]["opinions"],
-            [{"text": "A观点", "entry_ids": [80]}])
+            [{"text": "A观点", "entry_ids": [80], "source": "llm"}])
         insights = sections["insights"]["topics"]
         self.assertEqual([row["query"] for row in insights], ["话题A", "话题B"])
         self.assertEqual(insights[0]["trends"],
-                         [{"text": "A趋势", "entry_ids": [79]}])
+                         [{"text": "A趋势", "entry_ids": [79], "source": "llm"}])
         # 跨话题引用仍然被拒绝（话题A 的 entry_ids 与 key_findings 各一次 E202）
         unknown = [e["detail"] for e in payload["errors"]
                    if e["category"] == "unknown_entry_id"]
@@ -356,10 +444,14 @@ class TestNarrateOk(unittest.TestCase):
         for key in ("trends", "comparisons", "causes", "impacts", "problems",
                     "opportunities"):
             self.assertEqual(len(insights[key]), 1, key)
-            self.assertEqual(set(insights[key][0]), {"text", "entry_ids"}, key)
+            # schema v2：六类洞察项统一带 source="llm"（字段形状仍是 {text, entry_ids}）
+            self.assertEqual(set(insights[key][0]),
+                             {"text", "entry_ids", "source"}, key)
+            self.assertEqual(insights[key][0]["source"], "llm", key)
         self.assertEqual(insights["problems"][0]["entry_ids"], [101, 102])
         self.assertEqual(insights["trends"][0],
-                         {"text": "热度环比上升", "entry_ids": [101]})
+                         {"text": "热度环比上升", "entry_ids": [101],
+                          "source": "llm"})
 
     def test_unknown_query_note_dropped_with_error(self):
         obj = dict(GOOD_LLM)
@@ -390,26 +482,55 @@ class TestNarrateOk(unittest.TestCase):
         self.assertEqual([t["query"] for t in core], ["话题A", "话题B"])
         self.assertEqual([f["title"] for f in core[0]["facts"]], ["A信息"])
         self.assertEqual([f["title"] for f in core[1]["facts"]], ["B信息"])
-        self.assertEqual(core[0]["metrics"], {
-            "e": 55.0, "growth_percent": 25.0, "candidates": 6, "verified": 1,
-            "max_risk_level": "suspect",
-            "risk_distribution": {"notice": 0, "suspect": 1, "high": 0, "urgent": 0},
-        })
+        # 话题 metrics 新契约：E/growth 为话题级；candidates=该话题新增落库数（len(group)），
+        # hits=query.hits（旧 runner 用 query.candidates 即 kept 数）；verification 由条目推导
+        metrics_a = core[0]["metrics"]
+        self.assertEqual(set(metrics_a), {
+            "e", "e_scope", "e_basis", "growth_percent", "growth_state", "baseline_e",
+            "baseline_scan_id", "candidates", "hits", "existing_url_hits", "verified",
+            "with_claim", "deep", "max_risk_level", "risk_scope", "risk_distribution"})
+        self.assertEqual(metrics_a["e"], 55.0)
+        self.assertEqual(metrics_a["e_scope"], "topic")
+        self.assertEqual(metrics_a["e_basis"], {
+            "x": None, "y": None, "z": None, "quality": "estimated", "estimated": True})
+        self.assertEqual(metrics_a["growth_percent"], 37.5)
+        self.assertEqual(metrics_a["growth_state"], "up")
+        self.assertEqual(metrics_a["baseline_e"], 40.0)
+        self.assertIsNone(metrics_a["baseline_scan_id"])
+        self.assertEqual(metrics_a["candidates"], 1)   # 话题 A 实际新增条目只有 E101
+        self.assertEqual(metrics_a["hits"], 6)          # query.candidates=6 视作命中
+        self.assertEqual(metrics_a["existing_url_hits"], 5)
+        self.assertEqual(metrics_a["verified"], 1)
+        self.assertEqual(metrics_a["with_claim"], 1)
+        self.assertEqual(metrics_a["deep"]["executed"], 1)
+        self.assertEqual(metrics_a["deep"]["completed"], 1)
+        self.assertEqual(metrics_a["max_risk_level"], "suspect")
+        self.assertEqual(metrics_a["risk_scope"], "topic")
+        self.assertEqual(metrics_a["risk_distribution"],
+                         {"notice": 0, "suspect": 1, "high": 0, "urgent": 0})
         self.assertEqual(core[1]["metrics"]["growth_percent"], 8.5)
+        self.assertEqual(core[1]["metrics"]["growth_state"], "down")
         self.assertEqual(core[1]["metrics"]["max_risk_level"], "urgent")
         self.assertEqual(sections["core_information"]["changes"], {
             "prev_scan_id": 6, "candidates_delta": 5,
             "verified_delta": 4, "degraded_delta": -1,
         })
+        # prev 缺 status/queries → comparison 不可比；旧 changes 数值不受影响
+        self.assertEqual(sections["core_information"]["comparison"]["reason"],
+                         "previous_not_comparable")
         self.assertEqual(sections["executive_summary"]["core_conclusions"], [
-            {"query": "话题A", "text": "A观察", "entry_ids": [101]},
-            {"query": "话题B", "text": "B观察", "entry_ids": [202]},
+            {"query": "话题A", "text": "A观察", "entry_ids": [101], "source": "llm"},
+            {"query": "话题B", "text": "B观察", "entry_ids": [202], "source": "llm"},
         ])
         self.assertEqual(sections["executive_summary"]["key_findings"], [
-            {"query": "话题A", "text": "A发现", "entry_ids": [101]},
-            {"query": "话题B", "text": "B发现", "entry_ids": [202]},
+            {"query": "话题A", "text": "A发现", "entry_ids": [101], "source": "llm"},
+            {"query": "话题B", "text": "B发现", "entry_ids": [202], "source": "llm"},
         ])
-        self.assertEqual([row["entry_id"] for row in core[1]["key_events"]], [202])
+        # 过渡期 key_events 置空（不再复制 facts）；话题事件由 events 承载
+        self.assertEqual(core[0]["key_events"], [])
+        self.assertEqual(core[1]["key_events"], [])
+        self.assertEqual([e["entry_ids"] for e in core[0]["events"]], [[101]])
+        self.assertEqual([e["entry_ids"] for e in core[1]["events"]], [[202]])
         self.assertTrue(any(e["category"] == "unknown_entry_id" for e in payload["errors"]))
         user = stub.calls[0][1]
         self.assertLess(user.index("【话题：话题A】"), user.index("[E101]"))
@@ -456,18 +577,41 @@ class TestNarrateOk(unittest.TestCase):
         self.assertEqual(sections["scope_methodology"]["time_range"],
                          {"start": "未提供", "end": "未提供"})
         self.assertIn("未提供", " ".join(sections["risks_limitations"]["scope_limitations"]))
+        scope = sections["scope_methodology"]
+        # 新契约：time_range 保留为 publication_span 的旧别名；缺失/无效时两者均显式不可用
+        self.assertEqual(scope["publication_span"], {
+            "start": "未提供", "end": "未提供", "basis": "published_at",
+            "available": False, "covered": 0, "total": 1})
+        self.assertEqual(scope["discovery_span"], {
+            "start": "未提供", "end": "未提供", "basis": "first_seen_at",
+            "available": False, "new_this_scan": 1})
+        self.assertTrue(any("时间范围未提供" in item
+                            for item in sections["risks_limitations"]["scope_limitations"]))
+        self.assertTrue(any("时间范围未提供" in gap
+                            for gap in sections["risks_limitations"]["data_gaps"]))
         metrics = sections["core_information"]["topics"][0]["metrics"]
         self.assertEqual(metrics["e"], "未提供")
-        self.assertEqual(metrics["growth_percent"], "未提供")
+        # 新契约：growth_percent 允许 None（缺失不再伪造 "未提供"/0%），用 growth_state 说明
+        self.assertIsNone(metrics["growth_percent"])
+        self.assertEqual(metrics["growth_state"], "no_baseline")
+        self.assertEqual(metrics["e_scope"], "topic")
         self.assertEqual(payload["llm_status"], "unavailable")
+        self.assertEqual(payload["narrative"]["reason_code"], "llm_unavailable")
+        self.assertEqual(payload["narrative_source"], "code_fallback")
 
     def test_time_range_uses_iso_instants_not_lexical_order(self):
         entries = [_entry(id=1, discovered_at="2026-01-01T10:00:00+05:00"),
                    _entry(id=2, discovered_at="2026-01-01T06:00:00Z")]
         payload, _ = _run(entries=entries)
-        self.assertEqual(payload["sections"]["scope_methodology"]["time_range"],
+        scope = payload["sections"]["scope_methodology"]
+        self.assertEqual(scope["time_range"],
                          {"start": "2026-01-01T10:00:00+05:00",
                           "end": "2026-01-01T06:00:00Z"})
+        # time_range 是 publication_span（basis=published_at）的旧别名
+        self.assertEqual(scope["publication_span"], {
+            "start": "2026-01-01T10:00:00+05:00",
+            "end": "2026-01-01T06:00:00Z",
+            "basis": "published_at", "available": True, "covered": 2, "total": 2})
 
     def test_time_range_invalid_or_mixed_timezone_is_unavailable(self):
         for timestamps in (("not-a-date", "2026-01-01T06:00:00Z"),
@@ -477,10 +621,17 @@ class TestNarrateOk(unittest.TestCase):
                            for i, stamp in enumerate(timestamps)]
                 payload, _ = _run(entries=entries)
                 sections = payload["sections"]
-                self.assertEqual(sections["scope_methodology"]["time_range"],
+                scope = sections["scope_methodology"]
+                self.assertEqual(scope["time_range"],
                                  {"start": "未提供", "end": "未提供"})
+                self.assertFalse(scope["publication_span"]["available"])
+                self.assertEqual(scope["publication_span"]["total"], 2)
+                self.assertGreaterEqual(scope["publication_span"]["covered"], 1)
+                # 新文案：时间范围未提供（发布跨度不可用）
                 self.assertTrue(any("时间范围未提供" in item
                                     for item in sections["risks_limitations"]["scope_limitations"]))
+                self.assertTrue(any("时间范围未提供" in item
+                                    for item in sections["risks_limitations"]["data_gaps"]))
 
     def test_entry_without_id_placeholder_not_whitelisted(self):
         entries = [_entry(id=101, title="落库条目"), _entry(title="未落库条目")]
@@ -613,20 +764,36 @@ class TestDegradation(unittest.TestCase):
         self.assertTrue(any("预算已用尽" in g for g in payload["gaps"]))
 
     def test_parse_failure_is_error_bad_output_not_unavailable(self):
-        """模型有响应但 JSON 无法解析：诚实记 error + llm_bad_output，不写“模型不可用”。"""
-        for err in ("模型返回无法解析的JSON", "模型未返回可用 JSON",
-                    "模型未返回正文（可能 max_tokens 不足或仅返回思考过程）"):
+        """模型有响应但正文不可用：诚实记 error + llm_bad_output，不写“模型不可用”。
+
+        纯输出层失败同 deadline 重试 1 次（默认 max_parse_retries=1）：2 次调用、2 条 error；
+        reason_code 按 err 文本细分（解析失败 / 仅思考）。
+        """
+        cases = (
+            ("模型返回无法解析的JSON", "llm_parse_error"),
+            ("模型未返回可用 JSON", "llm_parse_error"),
+            ("模型未返回正文（可能 max_tokens 不足或仅返回思考过程）",
+             "llm_reasoning_only"),
+        )
+        for err, reason_code in cases:
             with self.subTest(err=err):
                 payload, stub = _run(llm=StubLLM(obj=None, err=err))
-                self.assertEqual(len(stub.calls), 1)
+                self.assertEqual(len(stub.calls), 2)
                 self.assertEqual(payload["llm_status"], "error")
-                self.assertTrue(any(
-                    e["category"] == "llm_bad_output"
-                    and "模型输出无法解析" in e["detail"]
-                    for e in payload["errors"]))
+                self.assertEqual(payload["narrative"]["status"], "error")
+                self.assertEqual(payload["narrative"]["reason_code"], reason_code)
+                self.assertEqual(payload["narrative"]["attempts"], 2)
+                self.assertEqual(payload["narrative_source"], "code_fallback")
+                bad = [e for e in payload["errors"]
+                       if e["category"] == "llm_bad_output"]
+                self.assertEqual(len(bad), 2)
+                self.assertTrue(all(e["stage"] == "report" for e in bad))
+                self.assertEqual([e["detail"] for e in bad],
+                                 ["模型输出无法解析：" + err] * 2)
                 self.assertFalse(any(e["category"] == "llm_unavailable"
                                      for e in payload["errors"]))
-                self.assertTrue(any("模型输出无法解析" in g for g in payload["gaps"]))
+                self.assertEqual(
+                    payload["gaps"].count("本轮未生成叙述性报告：模型输出无法解析"), 1)
                 self.assertFalse(any("模型不可用" in g for g in payload["gaps"]))
                 # 代码汇总与兜底标题/摘要照常
                 self.assertEqual(payload["title"], "第 7 轮巡检报告")
@@ -634,39 +801,85 @@ class TestDegradation(unittest.TestCase):
                 self.assertEqual(payload["counts"]["candidates"], 6)
 
     def test_api_failure_mixed_with_empty_content_stays_unavailable(self):
-        """汇总错误里含真实 API 失败时保持 unavailable，不误归为输出解析失败。"""
+        """汇总错误里含真实 API 失败时保持 unavailable，不误归为输出解析失败；不重试。"""
         err = ("longcat: API 调用失败: HTTP 503 Service Unavailable；"
                "openai: 模型未返回正文（可能 max_tokens 不足或仅返回思考过程）")
-        payload, _ = _run(llm=StubLLM(obj=None, err=err))
+        payload, stub = _run(llm=StubLLM(obj=None, err=err))
+        self.assertEqual(len(stub.calls), 1)
         self.assertEqual(payload["llm_status"], "unavailable")
-        self.assertTrue(any(e["category"] == "llm_unavailable"
-                            for e in payload["errors"]))
+        self.assertEqual(payload["narrative"]["status"], "unavailable")
+        self.assertEqual(payload["narrative"]["reason_code"], "llm_http_error")
+        self.assertEqual(payload["narrative"]["attempts"], 1)
+        self.assertEqual(payload["narrative_source"], "code_fallback")
+        errors = payload["errors"]
+        self.assertEqual(len(errors), 1)
+        self.assertEqual(errors[0]["category"], "llm_unavailable")
+        self.assertTrue(errors[0]["detail"].startswith("模型不可用："))
+        self.assertIn("本轮未生成叙述性报告：模型不可用", payload["gaps"])
 
     def test_503_error_remains_unavailable(self):
-        payload, _ = _run(llm=StubLLM(obj=None, err="API 调用失败: HTTP 503 Service Unavailable"))
+        stub = StubLLM(obj=None, err="API 调用失败: HTTP 503 Service Unavailable")
+        payload, _ = _run(llm=stub)
         self.assertEqual(payload["llm_status"], "unavailable")
         self.assertTrue(any(e["category"] == "llm_unavailable" for e in payload["errors"]))
         self.assertTrue(any("模型不可用" in g for g in payload["gaps"]))
+        # 新 narrative：503 细分为 llm_http_error；HTTP 类错误不重试
+        self.assertEqual(payload["narrative"]["reason_code"], "llm_http_error")
+        self.assertEqual(payload["narrative"]["reason_text"], "模型服务 HTTP 调用失败")
+        self.assertEqual(payload["narrative"]["status"], "unavailable")
+        self.assertEqual(payload["narrative"]["attempts"], 1)
+        self.assertEqual(len(stub.calls), 1)
 
     def test_other_err_unavailable(self):
-        payload, _ = _run(llm=StubLLM(obj=None, err="boom"))
+        payload, stub = _run(llm=StubLLM(obj=None, err="boom"))
+        self.assertEqual(len(stub.calls), 1)
         self.assertEqual(payload["llm_status"], "unavailable")
-        self.assertTrue(any("模型不可用" in g for g in payload["gaps"]))
+        self.assertEqual(payload["narrative"]["status"], "unavailable")
+        self.assertEqual(payload["narrative"]["reason_code"], "llm_unavailable")
+        self.assertEqual(payload["narrative"]["attempts"], 1)
+        self.assertEqual(payload["narrative_source"], "code_fallback")
+        errors = payload["errors"]
+        self.assertEqual(len(errors), 1)
+        self.assertEqual(errors[0]["category"], "llm_unavailable")
+        self.assertTrue(errors[0]["detail"].startswith("模型不可用："))
+        self.assertIn("本轮未生成叙述性报告：模型不可用", payload["gaps"])
 
     def test_list_return_unavailable(self):
-        payload, _ = _run(llm=StubLLM(obj=[1, 2, 3], err=""))
+        payload, stub = _run(llm=StubLLM(obj=[1, 2, 3], err=""))
+        self.assertEqual(len(stub.calls), 1)
         self.assertEqual(payload["llm_status"], "unavailable")
+        self.assertEqual(payload["narrative"]["status"], "unavailable")
+        self.assertEqual(payload["narrative"]["reason_code"], "llm_parse_error")
+        self.assertEqual(payload["narrative"]["attempts"], 1)
+        self.assertEqual(payload["narrative_source"], "code_fallback")
+        self.assertEqual(len(payload["errors"]), 1)
+        self.assertEqual(payload["errors"][0]["category"], "llm_bad_shape")
+        self.assertIn("本轮未生成叙述性报告：模型返回形状不符", payload["gaps"])
 
     def test_missing_all_keys_unavailable(self):
-        payload, _ = _run(llm=StubLLM(obj={"foo": "bar"}, err=""))
+        payload, stub = _run(llm=StubLLM(obj={"foo": "bar"}, err=""))
+        self.assertEqual(len(stub.calls), 1)
         self.assertEqual(payload["llm_status"], "unavailable")
-        self.assertTrue(any(e["category"] == "llm_no_keys" for e in payload["errors"]))
+        self.assertEqual(payload["narrative"]["status"], "unavailable")
+        self.assertEqual(payload["narrative"]["reason_code"], "llm_unavailable")
+        self.assertEqual(payload["narrative"]["attempts"], 1)
+        self.assertEqual(payload["narrative_source"], "code_fallback")
+        errors = payload["errors"]
+        self.assertEqual(len(errors), 1)
+        self.assertEqual(errors[0]["category"], "llm_no_keys")
+        self.assertIn("缺少全部关键键", errors[0]["detail"])
+        self.assertIn("本轮未生成叙述性报告：模型返回缺少关键字段", payload["gaps"])
 
     def test_exception_is_error_and_no_raise(self):
         payload, stub = _run(llm=StubLLM(exc=RuntimeError("boom")))
         self.assertEqual(payload["llm_status"], "error")
         self.assertEqual(len(stub.calls), 1)
+        self.assertEqual(payload["narrative"]["status"], "error")
+        self.assertEqual(payload["narrative"]["reason_code"], "llm_exception")
+        self.assertEqual(payload["narrative"]["attempts"], 1)
+        self.assertEqual(payload["narrative_source"], "code_fallback")
         self.assertTrue(any(e["category"] == "llm_exception" for e in payload["errors"]))
+        self.assertIn("本轮未生成叙述性报告：模型调用异常", payload["gaps"])
         # title/summary 代码兜底
         self.assertEqual(payload["title"], "第 7 轮巡检报告")
         self.assertTrue(payload["summary"].startswith("本轮巡检覆盖"))
@@ -679,6 +892,98 @@ class TestDegradation(unittest.TestCase):
         self.assertIn("紧急 1 条", payload["summary"])
         self.assertEqual(payload["counts"]["risk"]["urgent"], 1)
         self.assertEqual(payload["counts"]["verdicts"]["高风险谣言"], 2)
+
+    def test_fallback_topic_reports_non_empty_with_sources(self):
+        """LLM 不可用：代码兜底生成完整六段 topic_reports，全部标 code_fallback。"""
+        payload, _ = _run(llm=StubLLM(obj=None, err="boom"))
+        self.assertEqual(payload["llm_status"], "unavailable")
+        self.assertEqual(payload["narrative_source"], "code_fallback")
+        self.assertEqual(payload["sections"]["executive_summary"]["narrative_source"],
+                         "code_fallback")
+        topic = payload["sections"]["core_information"]["topics"][0]
+        self.assertTrue(topic["opinions"])
+        self.assertTrue(all(o["source"] == "code_fallback" for o in topic["opinions"]))
+        executive = payload["sections"]["executive_summary"]
+        self.assertTrue(executive["core_conclusions"])
+        self.assertTrue(all(c["source"] == "code_fallback"
+                            for c in executive["core_conclusions"]))
+        self.assertTrue(executive["key_findings"])
+        self.assertTrue(all(f["source"] == "code_fallback"
+                            for f in executive["key_findings"]))
+        insight = payload["sections"]["insights"]["topics"][0]
+        for dim in ("trends", "comparisons", "problems"):
+            self.assertTrue(insight[dim], dim)
+            self.assertTrue(all(i["source"] == "code_fallback" for i in insight[dim]))
+        for dim in ("causes", "impacts", "opportunities"):
+            self.assertEqual(insight[dim], [])
+        self.assertTrue(payload["followups"])
+        self.assertLessEqual(len(payload["followups"]), 3)
+        self.assertTrue(any("未深查候选" in f for f in payload["followups"]))
+        self.assertTrue(any(n["code"] == "narrative_unavailable"
+                            for n in payload["notices"]))
+        self.assertEqual(payload["narrative"]["status"], "unavailable")
+        self.assertEqual(payload["narrative"]["impact"],
+                         "仅影响 LLM 叙述字段；计数、条目与来源事实仍为代码汇总")
+
+    def test_truncated_output_retries_once_then_falls_back(self):
+        """finish_reason=length：同 deadline 内重试 1 次（带纠正提示），仍失败 → error + 兜底。"""
+        err = "模型返回无法解析的JSON（finish_reason=length，输出疑似被截断，content_len=900）"
+        stub = StubLLM(obj=None, err=err)
+        payload, _ = _run(llm=stub)
+        self.assertEqual(len(stub.calls), 2)
+        self.assertIn("上次输出无法解析/被截断", stub.calls[1][1])
+        self.assertNotIn("上次输出无法解析/被截断", stub.calls[0][1])
+        self.assertEqual(payload["llm_status"], "error")
+        self.assertEqual(payload["narrative"]["reason_code"], "llm_truncated")
+        self.assertEqual(payload["narrative"]["status"], "error")
+        self.assertEqual(payload["narrative"]["attempts"], 2)
+        self.assertEqual(payload["narrative_source"], "code_fallback")
+        bad = [e for e in payload["errors"] if e["category"] == "llm_bad_output"]
+        self.assertEqual(len(bad), 2)
+        self.assertEqual([e["detail"] for e in bad],
+                         ["模型输出无法解析：" + err] * 2)
+        self.assertTrue(all(e["stage"] == "report" for e in bad))
+        self.assertEqual(
+            payload["gaps"].count("本轮未生成叙述性报告：模型输出无法解析"), 1)
+        self.assertFalse(any(e["category"] == "llm_unavailable"
+                             for e in payload["errors"]))
+        self.assertTrue(payload["sections"]["executive_summary"]["core_conclusions"])
+
+    def test_parse_error_classification_error(self):
+        err = "模型返回无法解析的JSON（content_len=20）"
+        payload, stub = _run(llm=StubLLM(obj=None, err=err))
+        self.assertEqual(payload["llm_status"], "error")
+        self.assertEqual(payload["narrative"]["reason_code"], "llm_parse_error")
+        self.assertEqual(payload["narrative"]["status"], "error")
+        self.assertEqual(payload["narrative"]["attempts"], 2)
+        self.assertEqual(len(stub.calls), 2)
+        self.assertEqual(payload["narrative_source"], "code_fallback")
+        bad = [e for e in payload["errors"] if e["category"] == "llm_bad_output"]
+        self.assertEqual(len(bad), 2)
+        self.assertEqual([e["detail"] for e in bad],
+                         ["模型输出无法解析：" + err] * 2)
+        self.assertFalse(any(e["category"] in ("llm_parse_error", "llm_unavailable")
+                             for e in payload["errors"]))
+        self.assertEqual(
+            payload["gaps"].count("本轮未生成叙述性报告：模型输出无法解析"), 1)
+
+    def test_reasoning_only_classification_error(self):
+        err = "模型返回无法解析的JSON（仅返回思考内容，无正文）"
+        payload, stub = _run(llm=StubLLM(obj=None, err=err))
+        self.assertEqual(payload["llm_status"], "error")
+        self.assertEqual(payload["narrative"]["reason_code"], "llm_reasoning_only")
+        self.assertEqual(payload["narrative"]["status"], "error")
+        self.assertEqual(payload["narrative"]["attempts"], 2)
+        self.assertEqual(len(stub.calls), 2)
+        self.assertEqual(payload["narrative_source"], "code_fallback")
+        bad = [e for e in payload["errors"] if e["category"] == "llm_bad_output"]
+        self.assertEqual(len(bad), 2)
+        self.assertEqual([e["detail"] for e in bad],
+                         ["模型输出无法解析：" + err] * 2)
+        self.assertFalse(any(e["category"] in ("llm_reasoning_only", "llm_unavailable")
+                             for e in payload["errors"]))
+        self.assertEqual(
+            payload["gaps"].count("本轮未生成叙述性报告：模型输出无法解析"), 1)
 
     def test_unexpected_exception_never_raises(self):
         """build 主体意外异常 → 兜底出口（合法空结果 + 如实标注）。"""
@@ -725,12 +1030,15 @@ class TestBadInputs(unittest.TestCase):
         self.assertTrue(any(e["category"] == "bad_entries" for e in payload["errors"]))
 
     def test_counters_none(self):
-        # None = "没带记账"（合法缺席，同 prev_scan=None 口径）：按零值处理，
-        # queries 兜底 len(queries)，不外抛、形状合法
+        # None = "没带记账"（合法缺席，同 prev_scan=None 口径）：不外抛、形状合法。
+        # queries 兜底 len(queries)；新契约下 candidates/new_candidates 按条目数兜底
+        # （与 deep 计数同源，不再记 0）；缺 deduped → 0。
         payload, _ = _run(counters=None)
         self.assertEqual(set(payload), PAYLOAD_KEYS)
         self.assertEqual(payload["counts"]["queries"], 1)
-        self.assertEqual(payload["counts"]["candidates"], 0)
+        self.assertEqual(payload["counts"]["candidates"], 6)
+        self.assertEqual(payload["counts"]["new_candidates"], 6)
+        self.assertEqual(payload["counts"]["deduped"], 0)
         self.assertEqual(payload["counts"]["risk"]["notice"], 2)
 
     def test_queries_not_list(self):
@@ -770,17 +1078,52 @@ class TestPayloadShape(unittest.TestCase):
     def test_shape_and_status_closed_set(self):
         payload, _ = _run()
         self.assertEqual(set(payload), PAYLOAD_KEYS)
+        self.assertEqual(payload["report_schema"], 2)
         self.assertIn(payload["llm_status"], REPORT_LLM_STATUSES)
+        self.assertEqual(payload["narrative_source"], "llm")
         self.assertEqual(set(payload["counts"]),
                          {"queries", "candidates", "verified", "deduped", "degraded",
-                          "risk", "verdicts", "domains"})
+                          "risk", "verdicts", "domains",
+                          # schema 2 additive
+                          "candidate_hits", "existing_url_hits", "new_candidates",
+                          "batch_url_deduped", "fingerprint_deduped", "event_clusters",
+                          "event_merged_entries", "deep", "degraded_by_stage"})
         self.assertEqual(set(payload["counts"]["risk"]),
                          {"notice", "suspect", "high", "urgent"})
+        self.assertEqual(set(payload["counts"]["deep"]), {
+            "triggered", "attempted", "executed", "completed", "degraded",
+            "timeout_with_label", "failed", "not_triggered", "no_claim",
+            "valid_no_claim", "unreliable_no_claim", "with_claim", "risk_hits"})
+        self.assertEqual(set(payload["counts"]["degraded_by_stage"]), {
+            "provider", "deep_degraded", "deep_failed", "dossier", "query", "scan"})
         self.assertEqual(set(payload["topic_stats"][0]),
-                         {"query", "e", "growth", "candidates", "max_risk_level",
-                          "top_titles"})
+                         {"query", "e", "growth", "growth_state", "baseline_e",
+                          "baseline_scan_id", "e_basis", "candidates", "hits",
+                          "existing_url_hits", "max_risk_level", "top_titles", "deep"})
         # 默认不传 prev_scan → changes 为空对象（首轮不假装有对比）
         self.assertEqual(payload["changes"], {})
+        comparison = payload["comparison"]
+        self.assertEqual(set(comparison), {
+            "schema", "available", "reason", "prev_scan_id", "this_scan_id",
+            "prev_status", "this_status", "prev_queries", "this_queries",
+            "scope_changed", "comparable", "notes", "metrics"})
+        self.assertFalse(comparison["available"])
+        self.assertEqual(comparison["reason"], "no_previous_scan")
+        self.assertEqual(set(payload["data_quality"]), {
+            "status", "degraded_events", "by_stage", "affected_entries",
+            "warnings_count", "coverage"})
+        self.assertEqual(payload["data_quality"]["status"], "ok")
+        self.assertEqual(set(payload["narrative"]), {
+            "status", "reason_code", "reason_text", "impact", "attempts"})
+        self.assertEqual(payload["narrative"]["reason_code"], "ok")
+        self.assertEqual(payload["narrative"]["attempts"], 1)
+        self.assertEqual(len(payload["events"]), 6)
+        for event in payload["events"]:
+            for key in ("event_id", "title", "event_stage", "time_range", "entry_ids",
+                        "representative_entry_id", "sources", "entry_count",
+                        "source_count", "risk_level", "e_score", "snippet", "method",
+                        "reasons"):
+                self.assertIn(key, event)
         for item in payload["errors"]:
             self.assertEqual(set(item), {"stage", "category", "detail"})
             self.assertEqual(item["stage"], "report")
@@ -825,7 +1168,9 @@ class TestDefaultLLMFn(unittest.TestCase):
         self.assertEqual(payload["llm_status"], "ok")
         self.assertEqual(payload["title"], "模型标题")
         self.assertEqual(seen["kw"]["temperature"], 0)
+        # 新合并默认：max_tokens=16000（mainline 预算）；显式 extra_params={} 关闭 reasoning
         self.assertEqual(seen["kw"]["max_tokens"], 16000)
+        self.assertEqual(seen["kw"]["extra_params"], {})
         self.assertEqual(seen["kw"]["namespace"], "platform_report")
 
     def test_import_failure_returns_unavailable(self):
@@ -868,7 +1213,7 @@ class TestReportRules(unittest.TestCase):
         self.assertEqual(pr.DEFAULT_RULES["report"],
                          {"enabled": True, "max_llm_calls": 1, "max_entries": 20,
                           "max_chars_per_entry": 300, "deadline_s": 180,
-                          "max_tokens": 16000})
+                          "max_tokens": 16000, "max_parse_retries": 1})
 
     def test_package_file_report_valid(self):
         loaded, warnings = pr.load_rules()
@@ -908,19 +1253,21 @@ class TestReportRules(unittest.TestCase):
                           "max_entries": 1,          # 0 夹取到 1
                           "max_chars_per_entry": 50,  # 10 夹取到 50
                           "deadline_s": 10,          # 5 夹取到 10
-                          "max_tokens": 200})        # 100 夹取到 200
+                          "max_tokens": 200,         # 100 夹取到 200
+                          "max_parse_retries": 1})   # 未提供 → 默认 1
         self.assertTrue(any("report.enabled" in w for w in warnings))
         self.assertTrue(any("report.max_llm_calls" in w for w in warnings))
 
     def test_report_valid_values_pass_through(self):
         path = self._write({"report": {"enabled": False, "max_llm_calls": 3,
                                        "max_entries": 5, "max_chars_per_entry": 120,
-                                       "deadline_s": 30, "max_tokens": 800}})
+                                       "deadline_s": 30, "max_tokens": 800,
+                                       "max_parse_retries": 2}})
         loaded, warnings = pr.load_rules(str(path))
         self.assertEqual(loaded["report"],
                          {"enabled": False, "max_llm_calls": 3, "max_entries": 5,
                           "max_chars_per_entry": 120, "deadline_s": 30,
-                          "max_tokens": 800})
+                          "max_tokens": 800, "max_parse_retries": 2})
         self.assertFalse(any("report" in w for w in warnings))
 
     def test_report_upper_bounds_clamped(self):
@@ -940,10 +1287,12 @@ class TestReportRules(unittest.TestCase):
     def test_patrol_report_coerces_rules(self):
         report = PatrolReport(rules={"max_llm_calls": 99, "max_entries": 0,
                                      "max_chars_per_entry": 10, "enabled": "x",
-                                     "deadline_s": 9999, "max_tokens": 32001})
+                                     "deadline_s": 9999, "max_tokens": 32001,
+                                     "max_parse_retries": 99})
         self.assertEqual(report.rules["max_llm_calls"], 5)
         self.assertEqual(report.rules["max_entries"], 1)
         self.assertEqual(report.rules["max_chars_per_entry"], 50)
+        self.assertEqual(report.rules["max_parse_retries"], 3)   # 99 夹取到 3
         self.assertTrue(report.rules["enabled"])   # 坏类型退默认 True
         self.assertEqual(report.rules["deadline_s"], 600)
         self.assertEqual(report.rules["max_tokens"], 32000)
@@ -955,7 +1304,8 @@ class TestReportRules(unittest.TestCase):
         report = PatrolReport(rules={})
         self.assertEqual(report.rules, {
             "enabled": True, "max_llm_calls": 1, "max_entries": 20,
-            "max_chars_per_entry": 300, "deadline_s": 180, "max_tokens": 16000})
+            "max_chars_per_entry": 300, "deadline_s": 180, "max_tokens": 16000,
+            "max_parse_retries": 1})
 
 
 class TestValidators(unittest.TestCase):

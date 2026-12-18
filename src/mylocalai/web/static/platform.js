@@ -1169,6 +1169,571 @@
     if (ul.childElementCount) parent.appendChild(ul);
   }
 
+  /* ---------- 报告渲染辅助（对比/来源层级/深查/事件/来源标识） ----------
+     全部纯 DOM textContent 构建；徽章复用全站 .badge 样式。 */
+  const GROWTH_STATE_TEXT = {
+    no_baseline: "暂无基准", flat: "持平", up: "上升", down: "下降", unknown: "未知",
+  };
+  const RECENCY_TEXT = {
+    within_7d: "7 天内", within_30d: "30 天内", older_30d: "超过 30 天", unknown: "时效未知",
+  };
+  const EVENT_STAGE_TEXT = { pre: "事前", post: "事后", other: "其他" };
+  const PAGE_KIND_TEXT = { aggregator: "聚合页", topic_hub: "话题页" };
+  const NOTICE_SEVERITY = {
+    info: { label: "提示", cls: "gray" },
+    warning: { label: "警告", cls: "amber" },
+    error: { label: "错误", cls: "red" },
+  };
+  const COMPARISON_ORDER = ["candidates", "verified", "degraded"];
+  const COMPARISON_LABELS = { candidates: "候选新增", verified: "深查执行", degraded: "降级事件" };
+
+  function makeBadge(text, cls) {
+    const span = document.createElement("span");
+    span.className = `badge ${cls || "gray"}`;
+    span.textContent = String(text || "");
+    return span;
+  }
+
+  function entryTag(id) {
+    const s = String(id == null ? "" : id);
+    return /^E/i.test(s) ? s : `E${s}`;
+  }
+
+  function riskBadge(level) {
+    const key = String(level || "");
+    const row = RISK_LEVELS[key];
+    return makeBadge(row ? row.label : (key || "未提供"), row ? row.cls : "gray");
+  }
+
+  function riskLabel(level) {
+    const key = String(level || "");
+    return (RISK_LEVELS[key] && RISK_LEVELS[key].label) || key || "未提供";
+  }
+
+  function riskDistText(dist) {
+    const d = (dist && typeof dist === "object") ? dist : {};
+    const keys = Object.keys(d);
+    if (!keys.length) return "未提供";
+    return keys.map((k) => `${riskLabel(k)} ${d[k]}`).join("；");
+  }
+
+  function tierBadgeClass(tier, rank) {
+    const r = (rank === null || rank === undefined || rank === "") ? NaN : Number(rank);
+    if (!Number.isNaN(r)) {
+      if (r <= 1) return "green";
+      if (r === 3) return "amber";
+      return "gray";
+    }
+    const t = String(tier || "");
+    if (/官方|权威/.test(t)) return "green";
+    if (/自媒体|UGC/.test(t)) return "amber";
+    return "gray";
+  }
+
+  function tierBadge(tier, rank) {
+    return makeBadge(String(tier || "未知来源"), tierBadgeClass(tier, rank));
+  }
+
+  /* 来源标识：新 payload 每条带 source（llm / code_fallback）；旧 payload 无 source，
+     llm_status=ok 时按模型生成标注，非 ok 时不臆测。 */
+  function sourceLabelOf(item, narrativeOk) {
+    const it = (item && typeof item === "object") ? item : {};
+    const src = String(it.source || "").trim();
+    if (src === "code_fallback") return "代码兜底";
+    if (src === "llm") return "模型";
+    if (src) return src;
+    return narrativeOk ? "模型" : "";
+  }
+
+  function fmtGrowthText(metrics) {
+    const m = (metrics && typeof metrics === "object") ? metrics : {};
+    const state = String(m.growth_state || "");
+    let text = GROWTH_STATE_TEXT[state] || "";
+    const gp = m.growth_percent;
+    const numeric = !(gp === null || gp === undefined || gp === "" || gp === "未提供"
+      || Number.isNaN(Number(gp)));
+    if (!text) {
+      if (numeric) {
+        const n = Number(gp);
+        text = n > 0 ? "上升" : (n < 0 ? "下降" : "持平");
+      } else {
+        text = state === "unknown" ? "未知" : "暂无基准";
+      }
+    }
+    if (numeric && (text === "上升" || text === "下降" || text === "持平")) {
+      const n = Number(gp);
+      return `${text}（${n > 0 ? "+" : ""}${n}%）`;
+    }
+    return text;
+  }
+
+  /* 单项对比：新 payload 的 text 是成品中文句，直接展示；缺 text 时按
+     this/prev/delta/direction/better 兜底拼；旧 payload 由 legacyComparison 反推。 */
+  function fmtComparisonMetric(m, key) {
+    if (!m || typeof m !== "object") return "";
+    if (m.text) return String(m.text);
+    const label = String(m.label || COMPARISON_LABELS[key] || key);
+    const curText = (m.this === null || m.this === undefined) ? "未统计" : String(m.this);
+    const prevText = (m.prev === null || m.prev === undefined) ? "上轮未提供" : `上轮 ${m.prev}`;
+    const d = (m.delta === null || m.delta === undefined || m.delta === "") ? NaN : Number(m.delta);
+    const better = String(m.better || "");
+    let deltaText;
+    if (Number.isNaN(d)) deltaText = "差值未统计";
+    else if (d === 0) deltaText = "持平";
+    else if (d > 0) {
+      deltaText = better === "bad" ? `+${d}，变差` : (better === "good" ? `+${d}，改善` : `+${d}`);
+    } else {
+      const amount = `减少 ${Math.abs(d)} 次`;
+      deltaText = better === "good" ? `${amount}，改善` : (better === "bad" ? `${amount}，变差` : amount);
+    }
+    return `${label} ${curText}（${prevText}，${deltaText}）`;
+  }
+
+  /* 轮次对比文案：优先新 comparison；旧 payload 用 changes + counts 反推上轮值，
+     套用同一套中文 delta 口径（不裸展示 "降级 -4"）。返回 {text, scope}。 */
+  function buildComparisonText(core, payload, counts, legacyChanges) {
+    const cmp = (core.comparison && typeof core.comparison === "object") ? core.comparison
+      : ((payload && payload.comparison && typeof payload.comparison === "object") ? payload.comparison : null);
+    if (cmp) {
+      if (cmp.available === false) {
+        const reason = String(cmp.reason || "");
+        const reasonText = {
+          no_previous_scan: "未提供上一轮基准",
+          previous_not_comparable: "上一轮基准不可比（上一轮状态非完成/部分完成）",
+        }[reason] || reason || "未提供上一轮基准";
+        return { text: reasonText, scope: "" };
+      }
+      const metrics = (cmp.metrics && typeof cmp.metrics === "object") ? cmp.metrics : {};
+      const parts = [];
+      COMPARISON_ORDER.forEach((key) => {
+        const row = metrics[key];
+        if (row && typeof row === "object") {
+          const t = fmtComparisonMetric(row, key);
+          if (t) parts.push(t);
+        }
+      });
+      const prevId = (cmp.prev_scan_id === null || cmp.prev_scan_id === undefined) ? "未提供" : cmp.prev_scan_id;
+      const base = parts.length ? parts.join("；") : "本轮未提供可对比的计数";
+      const scopeChanged = !!cmp.scope_changed || cmp.comparable === false;
+      let scope = "";
+      if (scopeChanged) {
+        const pq = Array.isArray(cmp.prev_queries) ? cmp.prev_queries.join("、") : "";
+        const tq = Array.isArray(cmp.this_queries) ? cmp.this_queries.join("、") : "";
+        scope = `范围已变化（上轮话题：${pq || "未提供"}；本轮话题：${tq || "未提供"}），数值对比仅供参考`;
+      }
+      return { text: `基准轮次 ${prevId}；${base}`, scope };
+    }
+    const changes = legacyChanges || ((core.changes && typeof core.changes === "object") ? core.changes : {});
+    if (Object.keys(changes).length) {
+      const num = (v) => (v === null || v === undefined || v === "" || Number.isNaN(Number(v))) ? null : Number(v);
+      const cnt = (counts && typeof counts === "object") ? counts : {};
+      const legacy = {};
+      [["candidates", "candidates", "candidates_delta"],
+        ["verified", "verified", "verified_delta"],
+        ["degraded", "degraded", "degraded_delta"]].forEach(([key, countKey, deltaKey]) => {
+        const d = num(changes[deltaKey]);
+        const cur = num(cnt[countKey]);
+        if (d === null && cur === null) return;
+        legacy[key] = {
+          label: COMPARISON_LABELS[key], this: cur,
+          prev: (cur !== null && d !== null) ? cur - d : null, delta: d,
+          better: key === "degraded" && d !== null ? (d < 0 ? "good" : (d > 0 ? "bad" : "neutral")) : "neutral",
+        };
+      });
+      const parts = COMPARISON_ORDER.map((key) => (legacy[key] ? fmtComparisonMetric(legacy[key], key) : "")).filter(Boolean);
+      return { text: `基准轮次 ${changes.prev_scan_id ?? "未提供"}；${parts.join("；")}`, scope: "" };
+    }
+    return { text: "未提供上一轮基准", scope: "" };
+  }
+
+  /* s3：信息来源带 tier 徽章与层级分布（source_details / source_tier_counts）。 */
+  function reportSourceDetails(parent, scope) {
+    const details = Array.isArray(scope.source_details) ? scope.source_details : [];
+    if (!details.length) {
+      reportLine(parent, "信息来源（域名）", (scope.sources || []).join("、") || "未提供");
+      return;
+    }
+    const p = document.createElement("p");
+    const strong = document.createElement("strong");
+    strong.textContent = "信息来源（域名与来源层级）：";
+    p.appendChild(strong);
+    details.forEach((raw, idx) => {
+      const d = (raw && typeof raw === "object") ? raw : {};
+      if (idx) p.appendChild(document.createTextNode("、"));
+      const domain = String(d.domain || "未提供");
+      p.appendChild(document.createTextNode(domain));
+      p.appendChild(document.createTextNode(" "));
+      p.appendChild(tierBadge(d.tier || "未知来源", d.tier_rank));
+      if (d.entry_count !== undefined && d.entry_count !== null) {
+        p.appendChild(document.createTextNode(`（${d.entry_count} 条）`));
+      }
+    });
+    parent.appendChild(p);
+    const tierCounts = scope.source_tier_counts;
+    if (tierCounts && typeof tierCounts === "object" && Object.keys(tierCounts).length) {
+      const text = Object.keys(tierCounts).map((k) => {
+        const v = tierCounts[k];
+        const n = (v && typeof v === "object") ? (v.count ?? v.entry_count ?? "未统计") : v;
+        return `${k} ${n}`;
+      }).join("；");
+      reportLine(parent, "来源层级分布", text);
+    }
+  }
+
+  function fmtSpan(span) {
+    if (!span || typeof span !== "object") return "未提供";
+    const start = span.start || "未提供";
+    const end = span.end || "未提供";
+    if (start === "未提供" && end === "未提供") return "未提供";
+    return `${start} 至 ${end}`;
+  }
+
+  /* s3：发布跨度（published_at）与本轮首次收录（first_seen_at）分开说；
+     旧 payload 无 span 时退回旧 time_range 行。 */
+  function reportTimeScope(parent, scope) {
+    const pub = scope.publication_span;
+    const disc = scope.discovery_span;
+    if (pub || disc) {
+      if (pub && typeof pub === "object") {
+        let pubText = pub.available === false ? "未提供" : fmtSpan(pub);
+        if (pub.covered !== undefined && pub.covered !== null && pub.total !== undefined && pub.total !== null) {
+          pubText += `（基于有发布时间的 ${pub.covered}/${pub.total} 条；口径 ${pub.basis || "published_at"}）`;
+        } else if (pub.basis) {
+          pubText += `（口径 ${pub.basis}）`;
+        }
+        reportLine(parent, "发布跨度", pubText);
+      }
+      if (disc && typeof disc === "object") {
+        let discText = disc.available === false ? "未提供" : fmtSpan(disc);
+        if (disc.new_this_scan !== undefined && disc.new_this_scan !== null) {
+          discText += `（本轮首次收录 ${disc.new_this_scan} 条；口径 ${disc.basis || "first_seen_at"}）`;
+        } else if (disc.basis) {
+          discText += `（口径 ${disc.basis}）`;
+        }
+        reportLine(parent, "本轮首次收录", discText);
+      }
+    } else {
+      const timeRange = scope.time_range || {};
+      reportLine(parent, "时间范围", `${timeRange.start || "未提供"} 至 ${timeRange.end || "未提供"}`);
+    }
+    const fresh = scope.freshness;
+    if (fresh && typeof fresh === "object") {
+      const bits = [];
+      if (fresh.as_of) bits.push(`截至 ${fmtTime(fresh.as_of)}`);
+      if (fresh.within_7d !== undefined) bits.push(`7 天内 ${fresh.within_7d}`);
+      if (fresh.within_30d !== undefined) bits.push(`8–30 天 ${fresh.within_30d}`);
+      if (fresh.older_30d !== undefined) bits.push(`超过 30 天 ${fresh.older_30d}`);
+      if (fresh.unknown !== undefined) bits.push(`未知 ${fresh.unknown}`);
+      if (bits.length) reportLine(parent, "发布时效分布", bits.join("；"));
+    }
+  }
+
+  function sampleScopeText(sample) {
+    const s = (sample && typeof sample === "object") ? sample : {};
+    const hasFunnel = s.candidate_hits !== undefined || s.new_candidates !== undefined
+      || s.existing_url_hits !== undefined;
+    if (hasFunnel) {
+      const bits = [`命中 ${s.candidate_hits ?? "未统计"} / 新增 ${s.new_candidates ?? "未统计"}`
+        + ` / 跨轮已见 ${s.existing_url_hits ?? "未统计"}`];
+      if (s.verified !== undefined && s.verified !== null) bits.push(`深查执行 ${s.verified}`);
+      if (s.degraded !== undefined && s.degraded !== null) bits.push(`降级 ${s.degraded}`);
+      return bits.join("；");
+    }
+    return `候选条目 ${s.candidate_rows ?? "未统计"}；深查 ${s.verified ?? "未统计"}；`
+      + `去重 ${s.deduped ?? "未统计"}；降级 ${s.degraded ?? "未统计"}`;
+  }
+
+  /* facts：原文摘要 + 来源 tier 徽章 + 风险档 + 深查状态（降级/时限耗尽/失败用不同徽章）。 */
+  function reportFactList(parent, label, items) {
+    const list = Array.isArray(items) ? items : [];
+    if (!list.length) return;
+    const heading = document.createElement("h4");
+    heading.textContent = label;
+    parent.appendChild(heading);
+    const ul = document.createElement("ul");
+    list.forEach((raw) => {
+      const f = (raw && typeof raw === "object") ? raw : {};
+      const li = document.createElement("li");
+      const newShape = Object.prototype.hasOwnProperty.call(f, "source_tier")
+        || Object.prototype.hasOwnProperty.call(f, "is_new_this_scan")
+        || Object.prototype.hasOwnProperty.call(f, "deep_status");
+      const idText = (f.entry_id === null || f.entry_id === undefined) ? "未落库条目" : entryTag(f.entry_id);
+      const head = document.createElement("div");
+      head.appendChild(document.createTextNode(`${idText}｜${String(f.title || "未提供")} `));
+      if (f.risk_level || f.risk) head.appendChild(riskBadge(f.risk_level || f.risk));
+      if (f.source_tier || f.tier_rank !== undefined) {
+        head.appendChild(document.createTextNode(" "));
+        head.appendChild(tierBadge(f.source_tier || "未知来源", f.tier_rank));
+      }
+      const dsRow = DEEP_STATUS[String(f.deep_status || "")];
+      if (dsRow) {
+        head.appendChild(document.createTextNode(" "));
+        head.appendChild(makeBadge(dsRow.label, dsRow.cls));
+      }
+      li.appendChild(head);
+
+      const metaParts = [];
+      if (f.source_domain) metaParts.push(`来源 ${f.source_domain}`);
+      if (f.published_at) metaParts.push(`发布 ${fmtTime(f.published_at)}`);
+      if (f.first_seen_at) metaParts.push(`本轮首次收录 ${fmtTime(f.first_seen_at)}`);
+      if (!f.published_at && !f.first_seen_at && f.discovered_at) metaParts.push(`发现 ${fmtTime(f.discovered_at)}`);
+      if (f.is_new_this_scan === true) metaParts.push("本轮新增");
+      if (f.seen_count !== undefined && f.seen_count !== null && Number(f.seen_count) > 1) {
+        metaParts.push(`跨轮已见 ${f.seen_count} 次`);
+      }
+      if (f.recency_bucket) metaParts.push(RECENCY_TEXT[f.recency_bucket] || String(f.recency_bucket));
+      if (f.page_kind) metaParts.push(`页面类型：${PAGE_KIND_TEXT[f.page_kind] || String(f.page_kind)}`);
+      if (f.deep_status) {
+        metaParts.push(`深查状态：${dsRow ? dsRow.label : String(f.deep_status)}`);
+        metaParts.push(`核查结论：${f.verdict_label || "未提供"}`);
+        if (f.risk_score !== undefined && f.risk_score !== null) metaParts.push(`风险分 ${f.risk_score}`);
+      } else if (f.deep_check_label) {
+        metaParts.push(`深查：${f.deep_check_label}`);
+      }
+      if (metaParts.length) {
+        const meta = document.createElement("div");
+        meta.className = "platform-report-note";
+        meta.textContent = metaParts.join("｜");
+        li.appendChild(meta);
+      }
+      const snip = document.createElement("div");
+      snip.className = "platform-report-note";
+      snip.textContent = `${newShape ? "原文摘要" : "摘要（旧口径）"}：${String(f.snippet || "").trim() || "未提供"}`;
+      li.appendChild(snip);
+      if (f.spread_risk_score !== undefined && f.spread_risk_score !== null) {
+        const riskLine = document.createElement("div");
+        riskLine.className = "platform-report-note";
+        riskLine.textContent = `传播风险分：${f.spread_risk_score}`;
+        li.appendChild(riskLine);
+      }
+      ul.appendChild(li);
+    });
+    if (ul.childElementCount) parent.appendChild(ul);
+  }
+
+  /* 事件卡：标题、阶段、成员 E id、来源按 tier、代表条、成员原文摘要可折叠。
+     成员详情只靠 entry_ids 从 facts 关联，不在事件里重复存全文。 */
+  function reportEventList(parent, events, facts, tierLookup) {
+    if (!Array.isArray(events) || !events.length) return;
+    const heading = document.createElement("h4");
+    heading.textContent = "事件卡（按事件聚合，非事实核验）";
+    parent.appendChild(heading);
+    const factById = {};
+    (Array.isArray(facts) ? facts : []).forEach((f) => {
+      if (f && f.entry_id !== null && f.entry_id !== undefined) factById[String(f.entry_id)] = f;
+    });
+    const wrap = document.createElement("div");
+    events.forEach((raw) => {
+      const ev = (raw && typeof raw === "object") ? raw : {};
+      const card = document.createElement("div");
+      card.className = "platform-report-topic";
+      const title = document.createElement("strong");
+      title.textContent = `${ev.event_id ? `【${ev.event_id}】` : ""}${String(ev.title || "未提供")}`;
+      card.appendChild(title);
+
+      const meta = document.createElement("div");
+      meta.className = "platform-report-note";
+      const countBits = [];
+      if (ev.entry_count !== undefined && ev.entry_count !== null) countBits.push(`${ev.entry_count} 条`);
+      if (ev.source_count !== undefined && ev.source_count !== null) countBits.push(`${ev.source_count} 个来源`);
+      meta.appendChild(document.createTextNode(`阶段：${EVENT_STAGE_TEXT[String(ev.event_stage || "")] || String(ev.event_stage || "未提供")}｜时间：${fmtSpan(ev.time_range)}｜`));
+      if (ev.risk_level) meta.appendChild(riskBadge(ev.risk_level));
+      const eVal = ev.e_score;
+      if (eVal !== undefined && eVal !== null && eVal !== "" && !Number.isNaN(Number(eVal))) {
+        meta.appendChild(document.createTextNode(` E=${Number(eVal).toFixed(1)}`));
+      }
+      if (countBits.length) meta.appendChild(document.createTextNode(`｜${countBits.join(" / ")}`));
+      if (ev.representative_entry_id !== null && ev.representative_entry_id !== undefined) {
+        meta.appendChild(document.createTextNode(`｜代表条 ${entryTag(ev.representative_entry_id)}`));
+      }
+      card.appendChild(meta);
+
+      const ids = Array.isArray(ev.entry_ids) ? ev.entry_ids : [];
+      const memberLine = document.createElement("div");
+      memberLine.className = "platform-report-note";
+      memberLine.textContent = `成员：${ids.length ? ids.map(entryTag).join("、") : "未提供"}`;
+      card.appendChild(memberLine);
+
+      const srcLine = document.createElement("div");
+      srcLine.className = "platform-report-note";
+      srcLine.appendChild(document.createTextNode("来源："));
+      const srcs = Array.isArray(ev.sources) ? ev.sources : [];
+      if (srcs.length) {
+        srcs.forEach((s, idx) => {
+          if (idx) srcLine.appendChild(document.createTextNode("、"));
+          if (s && typeof s === "object") {
+            const domain = String(s.domain || s.source_domain || s.name || "来源未提供");
+            srcLine.appendChild(document.createTextNode(`${domain} `));
+            const info = (s.tier || s.source_tier)
+              ? { tier: s.tier || s.source_tier, rank: s.tier_rank }
+              : (tierLookup[domain] || {});
+            if (info.tier) srcLine.appendChild(tierBadge(info.tier, info.rank));
+            if (s.entry_id !== undefined && s.entry_id !== null) {
+              srcLine.appendChild(document.createTextNode(`（${entryTag(s.entry_id)}）`));
+            }
+          } else {
+            const domain = String(s || "来源未提供");
+            srcLine.appendChild(document.createTextNode(`${domain} `));
+            const info = tierLookup[domain] || {};
+            if (info.tier) srcLine.appendChild(tierBadge(info.tier, info.tier_rank));
+          }
+        });
+      } else {
+        srcLine.appendChild(document.createTextNode("未提供"));
+      }
+      card.appendChild(srcLine);
+
+      const repSnippet = document.createElement("div");
+      repSnippet.className = "platform-report-note";
+      repSnippet.textContent = `代表条原文摘要：${String(ev.snippet || "").trim() || "未提供"}`;
+      card.appendChild(repSnippet);
+
+      const members = ids.map((id) => ({ id, fact: factById[String(id)] })).filter((m) => m.fact);
+      if (members.length) {
+        const details = document.createElement("details");
+        details.className = "patrol-report-topic-accordion";
+        const sum = document.createElement("summary");
+        sum.textContent = `成员条目与原文摘要（${members.length} 条，点击展开）`;
+        details.appendChild(sum);
+        members.forEach((m) => {
+          const row = document.createElement("div");
+          row.className = "platform-report-note";
+          const f = m.fact;
+          const tierText = f.source_tier ? `｜${f.source_tier}` : "";
+          row.textContent = `${entryTag(m.id)}｜${f.title || "未提供"}｜${f.source_domain || "来源未提供"}${tierText}｜${String(f.snippet || "").trim() || "原文摘要未提供"}`;
+          details.appendChild(row);
+        });
+        card.appendChild(details);
+      }
+      if (ev.method) {
+        const methodLine = document.createElement("div");
+        methodLine.className = "platform-report-note";
+        methodLine.textContent = `聚类方法：${ev.method}`;
+        card.appendChild(methodLine);
+      }
+      wrap.appendChild(card);
+    });
+    parent.appendChild(wrap);
+  }
+
+  function buildTierLookup(scope, topic) {
+    const lookup = {};
+    (Array.isArray(scope.source_details) ? scope.source_details : []).forEach((d) => {
+      if (d && d.domain) lookup[String(d.domain)] = { tier: d.tier, tier_rank: d.tier_rank };
+    });
+    (Array.isArray(topic && topic.facts) ? topic.facts : []).forEach((f) => {
+      if (f && f.source_domain && f.source_tier && !lookup[String(f.source_domain)]) {
+        lookup[String(f.source_domain)] = { tier: f.source_tier, tier_rank: f.tier_rank };
+      }
+    });
+    return lookup;
+  }
+
+  /* 观点/洞察条目：逐条标「模型」或「代码兜底」来源，不再按 llm_status 整块隐藏。 */
+  function reportSourceItems(parent, label, items, narrativeOk) {
+    const list = Array.isArray(items) ? items : [];
+    if (!list.length) return;
+    const heading = document.createElement("h4");
+    heading.textContent = label;
+    parent.appendChild(heading);
+    const ul = document.createElement("ul");
+    list.forEach((raw) => {
+      const item = (raw && typeof raw === "object") ? raw : { text: String(raw || "") };
+      const text = String(item.text || item.note || item.point || "").trim();
+      const ids = Array.isArray(item.entry_ids) ? item.entry_ids : [];
+      if (!text && !ids.length) return;
+      const li = document.createElement("li");
+      const srcText = sourceLabelOf(item, narrativeOk);
+      if (srcText) {
+        li.appendChild(makeBadge(srcText, srcText === "代码兜底" ? "amber" : "gray"));
+        li.appendChild(document.createTextNode(" "));
+      }
+      li.appendChild(document.createTextNode(text));
+      if (ids.length) {
+        const suffix = document.createElement("span");
+        suffix.className = "platform-report-note";
+        suffix.textContent = `（条目 ${ids.map(entryTag).join("、")}）`;
+        li.appendChild(suffix);
+      }
+      ul.appendChild(li);
+    });
+    if (ul.childElementCount) parent.appendChild(ul);
+  }
+
+  /* s6：notices 独立块；severity 徽章 + 成品 message + 可选的阶段/计数/条目。 */
+  function reportNoticeList(parent, label, items) {
+    const list = Array.isArray(items) ? items : [];
+    if (!list.length) return;
+    const heading = document.createElement("h4");
+    heading.textContent = label;
+    parent.appendChild(heading);
+    const ul = document.createElement("ul");
+    list.forEach((raw) => {
+      const n = (raw && typeof raw === "object") ? raw : {};
+      const li = document.createElement("li");
+      const sevKey = String(n.severity || "info");
+      const sev = NOTICE_SEVERITY[sevKey] || { label: sevKey, cls: "gray" };
+      li.appendChild(makeBadge(sev.label, sev.cls));
+      li.appendChild(document.createTextNode(` ${String(n.message || n.code || "未提供")}`));
+      const meta = [];
+      if (n.stage) meta.push(`阶段 ${n.stage}`);
+      if (Array.isArray(n.entry_ids) && n.entry_ids.length) {
+        meta.push(`条目 ${n.entry_ids.map(entryTag).join("、")}`);
+      }
+      if (meta.length) {
+        const span = document.createElement("span");
+        span.className = "platform-report-note";
+        span.textContent = `（${meta.join("；")}）`;
+        li.appendChild(span);
+      }
+      ul.appendChild(li);
+    });
+    if (ul.childElementCount) parent.appendChild(ul);
+  }
+
+  /* s6：deep_summary（W2 形状 = counts.deep 镜像 + text + coverage）。 */
+  function renderDeepSummary(parent, limits, counts) {
+    const ds = limits.deep_summary;
+    const deep = (counts && counts.deep && typeof counts.deep === "object") ? counts.deep : null;
+    if (!ds && !deep) return;
+    if (typeof ds === "string") {
+      reportLine(parent, "深查摘要", ds);
+      return;
+    }
+    if (Array.isArray(ds)) {
+      reportList(parent, "深查摘要", ds, (x) => (typeof x === "string" ? x : String((x && (x.text || x.message)) || "")));
+      return;
+    }
+    const obj = (ds && typeof ds === "object") ? ds : {};
+    const text = String(obj.text || obj.summary || "").trim();
+    const d = deep || obj;
+    if (text) reportLine(parent, "深查执行摘要", text);
+    const cov = (obj.coverage && typeof obj.coverage === "object") ? obj.coverage : null;
+    const bits = [];
+    if (cov) {
+      [["candidates", "候选"], ["deep_triggered", "触发"], ["deep_executed", "执行"],
+        ["deep_completed", "完成"], ["deep_degraded", "降级"], ["deep_failed", "失败"],
+        ["not_triggered", "未触发"]].forEach(([k, label]) => {
+        if (cov[k] !== undefined && cov[k] !== null) bits.push(`${label} ${cov[k]}`);
+      });
+    } else if (d && typeof d === "object") {
+      [["triggered", "触发"], ["executed", "执行"], ["completed", "完成"], ["degraded", "降级"],
+        ["failed", "失败"], ["with_claim", "有效核查"], ["not_triggered", "未触发"]].forEach(([k, label]) => {
+        if (d[k] !== undefined && d[k] !== null) bits.push(`${label} ${d[k]}`);
+      });
+    }
+    if (bits.length) reportLine(parent, "深查覆盖", bits.join("；"));
+    if (!text && d && typeof d === "object") {
+      const detail = [];
+      [["triggered", "触发"], ["attempted", "尝试"], ["executed", "执行"], ["completed", "完成"],
+        ["degraded", "降级"], ["timeout_with_label", "超时带标签"], ["failed", "失败"],
+        ["with_claim", "有效核查"], ["not_triggered", "未触发"]].forEach(([k, label]) => {
+        if (d[k] !== undefined && d[k] !== null) detail.push(`${label} ${d[k]}`);
+      });
+      if (detail.length) reportLine(parent, "深查摘要", detail.join("；"));
+    }
+  }
+
   function renderReportSections(payload, llmStatus, statusText) {
     const root = $("#platformReportSections");
     if (!root) return false;
@@ -1181,47 +1746,65 @@
     const core = sections.core_information || {};
     const insight = sections.insights || {};
     const limits = sections.risks_limitations || {};
+    const counts = (payload.counts && typeof payload.counts === "object") ? payload.counts : {};
+    const narrative = (payload.narrative && typeof payload.narrative === "object") ? payload.narrative : {};
+    const narrativeOk = llmStatus === "ok";
+    const narrativeReason = String(narrative.reason_text || narrative.reason_code || "").trim() || statusText;
+    const narrativeSource = String(exec.narrative_source || payload.narrative_source || "").trim();
 
     const s1 = reportSection(root, "1. 标题与基本信息");
     reportLine(s1, "标题", basic.title || payload.title);
     reportLine(s1, "轮次", basic.scan_id);
     reportLine(s1, "生成时间", basic.as_of || payload.as_of);
-    reportLine(s1, "巡检状态", basic.scan_status || payload.scan_status);
+    const rawScanStatus = String(basic.scan_status || payload.scan_status || "").trim();
+    reportLine(s1, "巡检状态", SCAN_STATUS[rawScanStatus] || rawScanStatus || "未提供");
     reportLine(s1, "话题", (basic.topics || []).join("、") || "未提供");
 
     const s2 = reportSection(root, "2. 执行摘要：核心结论、关键发现与主要建议");
-    reportLine(s2, "核心结论（总体）", llmStatus === "ok"
-      ? (exec.summary || payload.summary) : payload.summary);
-    if (llmStatus === "ok") {
-      const conclusions = Array.isArray(exec.core_conclusions) ? exec.core_conclusions : [];
-      const findings = Array.isArray(exec.key_findings) ? exec.key_findings : [];
-      [...new Set([...conclusions, ...findings].map((x) => String(x.query || "")))].forEach((query) => {
-        const block = document.createElement("details");
-        block.className = "patrol-report-topic-accordion";
-        if (s2.querySelectorAll(".patrol-report-topic-accordion").length === 0) block.open = true;
-        const h = document.createElement("summary"); h.textContent = query || "未命名话题";
-        block.appendChild(h);
-        [["关键结论", conclusions], ["关键发现", findings]].forEach(([label, rows]) => {
-          rows.filter((x) => x.query === query).forEach((x) => {
-            const p = document.createElement("p");
-            const ids = Array.isArray(x.entry_ids) && x.entry_ids.length
-              ? `（条目 ${x.entry_ids.join("、")}）` : "";
-            p.textContent = `${label}：${x.text || ""}${ids}`;
-            block.appendChild(p);
-          });
+    const conclusions = Array.isArray(exec.core_conclusions) ? exec.core_conclusions : [];
+    const findings = Array.isArray(exec.key_findings) ? exec.key_findings : [];
+    const recommendations = exec.main_recommendations || payload.followups;
+    const summaryValue = exec.summary || payload.summary;
+    reportLine(s2, "核心结论（总体）", summaryValue);
+    if (llmStatus !== "ok") {
+      const hasFallbackContent = !!String(summaryValue || "").trim() || conclusions.length > 0
+        || findings.length > 0 || (Array.isArray(recommendations) && recommendations.length > 0);
+      reportLine(s2, "叙述状态", `叙述总结未生成（${narrativeReason}）`
+        + (hasFallbackContent ? "；以下摘要、结论、发现与建议为代码兜底摘要" : ""));
+    } else if (narrativeSource === "code_fallback") {
+      reportLine(s2, "摘要来源", "代码兜底摘要");
+    } else if (narrativeSource === "llm") {
+      reportLine(s2, "摘要来源", "模型");
+    }
+    /* 无论 llm 是否 ok：只要后端给出（LLM 或代码兜底）结论/发现/建议就渲染。 */
+    [...new Set([...conclusions, ...findings].map((x) => String((x && x.query) || "")))].forEach((query) => {
+      const block = document.createElement("details");
+      block.className = "patrol-report-topic-accordion";
+      if (s2.querySelectorAll(".patrol-report-topic-accordion").length === 0) block.open = true;
+      const h = document.createElement("summary"); h.textContent = query || "未命名话题";
+      block.appendChild(h);
+      [["关键结论", conclusions], ["关键发现", findings]].forEach(([label, rows]) => {
+        rows.filter((x) => String((x && x.query) || "") === query).forEach((raw) => {
+          const x = (raw && typeof raw === "object") ? raw : { text: String(raw || "") };
+          const p = document.createElement("p");
+          const ids = Array.isArray(x.entry_ids) && x.entry_ids.length
+            ? `（条目 ${x.entry_ids.map(entryTag).join("、")}）` : "";
+          const src = String(x.source || "").trim();
+          const srcTag = src ? `〔${sourceLabelOf(x, narrativeOk)}〕` : "";
+          p.textContent = `${label}${srcTag}：${x.text || ""}${ids}`;
+          block.appendChild(p);
         });
-        s2.appendChild(block);
       });
-      reportList(s2, "主要建议", exec.main_recommendations || payload.followups);
-    } else reportLine(s2, "叙述状态", `本轮未生成叙述性内容（${statusText}）`);
+      s2.appendChild(block);
+    });
+    reportList(s2, "主要建议", recommendations);
 
     const s3 = reportSection(root, "3. 数据来源与范围口径");
-    reportLine(s3, "信息来源（域名）", (scope.sources || []).join("、") || "未提供");
-    const timeRange = scope.time_range || {};
-    reportLine(s3, "时间范围", `${timeRange.start || "未提供"} 至 ${timeRange.end || "未提供"}`);
+    reportSourceDetails(s3, scope);
+    reportTimeScope(s3, scope);
     reportLine(s3, "业务范围", (scope.business_scope || []).join("、") || "未提供");
     const sample = scope.sample_scope || {};
-    reportLine(s3, "样本范围", `候选条目 ${sample.candidate_rows ?? "未统计"}；深查 ${sample.verified ?? "未统计"}；去重 ${sample.deduped ?? "未统计"}；降级 ${sample.degraded ?? "未统计"}`);
+    reportLine(s3, "样本范围", sampleScopeText(sample));
     const defs = scope.indicator_definitions || {};
     Object.keys(defs).forEach((key) => reportLine(s3, `指标 ${key}`, defs[key]));
     reportLine(s3, "统计口径", scope.statistics_scope);
@@ -1229,72 +1812,103 @@
     const s4 = reportSection(root, "4. 核心信息总结：事实与观点分开");
     reportLine(s4, "事实说明", core.fact_opinion_note);
     const changes = core.changes && typeof core.changes === "object" ? core.changes : {};
-    if (Object.keys(changes).length) {
-      reportLine(s4, "与上一轮主要变化",
-        `基准轮次 ${changes.prev_scan_id ?? "未提供"}；候选 ${changes.candidates_delta ?? "未统计"}；`
-        + `深查 ${changes.verified_delta ?? "未统计"}；降级 ${changes.degraded_delta ?? "未统计"}`);
-    } else {
-      reportLine(s4, "与上一轮主要变化", "未提供上一轮基准");
-    }
+    const comparisonInfo = buildComparisonText(core, payload, counts, changes);
+    reportLine(s4, "与上一轮主要变化", comparisonInfo.text);
+    if (comparisonInfo.scope) reportLine(s4, "对比范围", comparisonInfo.scope);
     (Array.isArray(core.topics) ? core.topics : []).forEach((topic) => {
+      if (!topic || typeof topic !== "object") return;
       const block = document.createElement("details");
       block.className = "patrol-report-topic-accordion";
       if (s4.querySelectorAll(".patrol-report-topic-accordion").length === 0) block.open = true;
       const h = document.createElement("summary"); h.textContent = topic.query || "未命名话题";
       block.appendChild(h);
       const metrics = topic.metrics && typeof topic.metrics === "object" ? topic.metrics : {};
-      const riskLabels = {notice: "关注", suspect: "疑似", high: "高危", urgent: "紧急"};
-      const risk = riskLabels[metrics.max_risk_level] || metrics.max_risk_level || "未提供";
+      const risk = riskLabel(metrics.max_risk_level);
+      const eText = eScoreValid(metrics.e) ? Number(metrics.e).toFixed(1) : (metrics.e ?? "未提供");
+      const growthText = fmtGrowthText(metrics);
+      const hasNewMetrics = metrics.e_scope === "topic" || metrics.hits !== undefined
+        || metrics.existing_url_hits !== undefined || metrics.growth_state !== undefined;
+      const funnelText = hasNewMetrics
+        ? `命中 ${metrics.hits ?? "未统计"} / 新增 ${metrics.candidates ?? "未统计"} / 跨轮已见 ${metrics.existing_url_hits ?? "未统计"}`
+        : `候选 ${metrics.candidates ?? "未统计"} 条`;
+      const deepObj = (metrics.deep && typeof metrics.deep === "object") ? metrics.deep
+        : ((counts.deep && typeof counts.deep === "object") ? counts.deep : null);
+      const deepText = deepObj
+        ? `深查执行 ${deepObj.executed ?? "未统计"} / 完成 ${deepObj.completed ?? "未统计"} / 降级 ${deepObj.degraded ?? "未统计"} / 有效核查 ${deepObj.with_claim ?? "未统计"}`
+        : `深查 ${metrics.verified ?? "未统计"} 条（旧口径：完成深查数）`;
       reportLine(block, "核心数据",
-        `E=${metrics.e ?? "未提供"}；环比=${metrics.growth_percent === "未提供"
-          ? "未提供" : `${metrics.growth_percent ?? "未提供"}%`}；候选 ${metrics.candidates ?? "未统计"} 条；`
-        + `深查 ${metrics.verified ?? "未统计"} 条；最高风险 ${risk}；`+
-        `风险分布 ${JSON.stringify(metrics.risk_distribution || {})}`);
-      reportList(block, "来源记录（非独立核验）", topic.facts, (fact) => {
-        const f = fact || {};
-        return `${f.entry_id == null ? "未落库条目" : `E${f.entry_id}`}｜${f.title || "未提供"}｜${f.source_domain || "未提供"}｜${f.discovered_at || "未提供"}｜${f.snippet || "未提供"}｜深查：${f.deep_check_label || "未提供"}`;
-      });
-      reportList(block, "重点事件/条目（按风险与 E 排序，非事件聚类）", topic.key_events,
-        (event) => {
-          const e = event || {};
-          return `${e.entry_id == null ? "未落库条目" : `E${e.entry_id}`}｜${e.title || "未提供"}`
-            + `｜来源 ${e.source_domain || "未提供"}｜风险 ${e.risk_level || "未提供"}`
-            + `｜E=${e.e_score ?? "未提供"}｜${e.snippet || "未提供"}`
-            + `｜深查：${e.deep_check_label || "未提供"}`;
-        });
-      reportList(block, "观点/解释", llmStatus === "ok" ? topic.opinions : [],
-        (x) => `${x.text || ""}${x.entry_ids && x.entry_ids.length ? `（条目 ${x.entry_ids.join("、")}）` : ""}`);
+        `E=${eText}（话题级）；环比=${growthText}；${funnelText}；${deepText}；`
+        + `最高话题级传播风险 ${risk}；风险分布 ${riskDistText(metrics.risk_distribution)}`);
+      reportFactList(block, "来源记录（非独立核验）", topic.facts);
+      const tierLookup = buildTierLookup(scope, topic);
+      const hasEventsField = Array.isArray(topic.events);
+      if (hasEventsField) {
+        /* 新 payload：只渲染事件卡；key_events 仅旧 payload 兼容。 */
+        reportEventList(block, topic.events, topic.facts, tierLookup);
+      } else {
+        reportList(block, "重点事件/条目（按风险与 E 排序，非事件聚类）", topic.key_events,
+          (event) => {
+            const e = event || {};
+            return `${e.entry_id == null ? "未落库条目" : entryTag(e.entry_id)}｜${e.title || "未提供"}`
+              + `｜来源 ${e.source_domain || "未提供"}｜风险 ${e.risk_level || "未提供"}`
+              + `｜E=${e.e_score ?? "未提供"}｜${e.snippet || "未提供"}`
+              + `｜深查：${e.deep_check_label || "未提供"}`;
+          });
+      }
+      reportSourceItems(block, "观点/解释", topic.opinions, narrativeOk);
+      if (!(Array.isArray(topic.opinions) && topic.opinions.length) && !narrativeOk) {
+        reportLine(block, "观点/解释", `本轮未生成叙述性内容（${narrativeReason}）`);
+      }
       s4.appendChild(block);
     });
-    if (llmStatus !== "ok") reportLine(s4, "观点/解释", `本轮未生成叙述性内容（${statusText}）`);
+    /* 顶层 events 是镜像：只有在没有任何话题带话题级 events 字段时才兜底渲染，
+       不与 topics[].events 重复展示。 */
+    const topicEventsPresent = (Array.isArray(core.topics) ? core.topics : [])
+      .some((t) => t && Array.isArray(t.events));
+    if (!topicEventsPresent && Array.isArray(core.events) && core.events.length) {
+      const allFacts = [];
+      (Array.isArray(core.topics) ? core.topics : []).forEach((t) => {
+        if (t && Array.isArray(t.facts)) allFacts.push(...t.facts);
+      });
+      reportEventList(s4, core.events, allFacts, buildTierLookup(scope, {}));
+    }
 
     const s5 = reportSection(root, "5. 分析洞察");
     (Array.isArray(insight.topics) ? insight.topics : []).forEach((topic) => {
+      const tp = (topic && typeof topic === "object") ? topic : {};
       const block = document.createElement("details");
       block.className = "patrol-report-topic-accordion";
       if (s5.querySelectorAll(".patrol-report-topic-accordion").length === 0) block.open = true;
-      const h = document.createElement("summary"); h.textContent = topic.query || "未命名话题";
+      const h = document.createElement("summary"); h.textContent = tp.query || "未命名话题";
       block.appendChild(h);
-      if (llmStatus === "ok") {
-        const insightKeys = ["trends", "comparisons", "causes", "impacts", "problems", "opportunities"];
-        const hasInsight = insightKeys.some((key) => Array.isArray(topic[key]) && topic[key].length);
-        if (!hasInsight) {
-          /* llm_status=ok 只代表模型调用成功；六类洞察全空是"没有给出有依据的条目"，
+      let shownAny = false;
+      [["趋势", "trends"], ["对比", "comparisons"], ["原因", "causes"],
+        ["影响", "impacts"], ["问题", "problems"], ["机会", "opportunities"]]
+        .forEach(([label, key]) => {
+          const rows = Array.isArray(tp[key]) ? tp[key] : [];
+          if (rows.length) shownAny = true;
+          reportSourceItems(block, label, rows, narrativeOk);
+        });
+      const insightKeys = ["trends", "comparisons", "causes", "impacts", "problems", "opportunities"];
+      const hasInsight = shownAny
+        || insightKeys.some((key) => Array.isArray(tp[key]) && tp[key].length);
+      if (!hasInsight) {
+        if (narrativeOk) {
+          /* llm_status=ok 只代表模型调用成功；六类洞察全空是“没有给出有依据的条目”，
              不是模型不可用，也不冒充已生成分析。 */
           reportLine(block, "说明", "本轮模型调用成功，但该话题六类洞察均未给出有依据的条目（不代表模型不可用）；可参考核心信息总结与风险局限。");
         } else {
-          [["趋势", "trends"], ["对比", "comparisons"], ["原因", "causes"],
-            ["影响", "impacts"], ["问题", "problems"], ["机会", "opportunities"]]
-            .forEach(([label, key]) => reportList(block, label, topic[key],
-              (x) => `${x.text || ""}${x.entry_ids && x.entry_ids.length ? `（条目 ${x.entry_ids.join("、")}）` : ""}`));
+          reportLine(block, "分析状态", `本轮未生成叙述性内容（${narrativeReason}）`);
         }
-      } else reportLine(block, "分析状态", `本轮未生成叙述性内容（${statusText}）`);
+      }
       s5.appendChild(block);
     });
 
     const s6 = reportSection(root, "6. 风险与局限");
-    reportLine(s6, "风险分布", JSON.stringify(limits.risk_distribution || {}));
-    reportList(s6, "数据缺口", limits.data_gaps);
+    reportLine(s6, "风险分布（话题级传播风险）", riskDistText(limits.risk_distribution || counts.risk || {}));
+    reportNoticeList(s6, "通知与降级提示", limits.notices);
+    renderDeepSummary(s6, limits, counts);
+    reportList(s6, "数据缺口", Array.isArray(limits.data_gaps) ? limits.data_gaps : payload.gaps);
     reportLine(s6, "样本偏差", limits.sample_bias);
     reportList(s6, "口径限制", limits.scope_limitations);
     reportLine(s6, "不确定性", limits.uncertainty);
@@ -1329,9 +1943,11 @@
     sec.classList.remove("hidden");
     const payload = (report.payload && typeof report.payload === "object")
       ? report.payload : {};
-    const llmStatus = String(report.llm_status || "");
-    const narrativeOk = llmStatus === "ok";    // 非 ok：叙事四区强制隐藏
+    const narrative = (payload.narrative && typeof payload.narrative === "object") ? payload.narrative : {};
+    const llmStatus = String(report.llm_status || narrative.status || "");
+    const narrativeOk = llmStatus === "ok";
     const statusText = LLM_STATUS_TEXT[llmStatus] || llmStatus || "状态未知";
+    const narrativeReason = String(narrative.reason_text || narrative.reason_code || "").trim() || statusText;
     const hasSections = renderReportSections(payload, llmStatus, statusText);
 
     /* 标题 / 摘要：代码兜底字段，llm_status 非 ok 也照显 */
@@ -1351,30 +1967,29 @@
       if (el) el.classList.toggle("hidden", hasSections);
     });
 
-    /* 话题要点：每个监控词一条 LLM 整理note；非 ok 或无内容 → 整区隐藏 */
+    /* 话题要点：每个监控词一条 LLM 整理note；旧 flat payload 兼容：
+       只要 payload 里仍有内容就展示（新 payload 走六模块 sections，本区隐藏）。 */
     const topicsBox = $("#platformReportTopics");
     if (topicsBox) {
       const notes = Array.isArray(payload.topic_notes) ? payload.topic_notes : [];
       topicsBox.replaceChildren();
-      if (narrativeOk) {
-        notes.forEach((item) => {
-          const it = (item && typeof item === "object") ? item : {};
-          const row = document.createElement("div");
-          row.className = "platform-report-topic";
-          const query = document.createElement("strong");
-          query.textContent = String(it.query || "");
-          row.appendChild(query);
-          const note = String(it.note || "").trim();
-          if (note) {
-            const noteEl = document.createElement("span");
-            noteEl.className = "platform-report-note";
-            noteEl.textContent = note;
-            row.appendChild(noteEl);
-          }
-          topicsBox.appendChild(row);
-        });
-      }
-      topicsBox.classList.toggle("hidden", !(narrativeOk && notes.length));
+      notes.forEach((item) => {
+        const it = (item && typeof item === "object") ? item : {};
+        const row = document.createElement("div");
+        row.className = "platform-report-topic";
+        const query = document.createElement("strong");
+        query.textContent = String(it.query || "");
+        row.appendChild(query);
+        const note = String(it.note || "").trim();
+        if (note) {
+          const noteEl = document.createElement("span");
+          noteEl.className = "platform-report-note";
+          noteEl.textContent = note;
+          row.appendChild(noteEl);
+        }
+        topicsBox.appendChild(row);
+      });
+      topicsBox.classList.toggle("hidden", hasSections || !notes.length);
     }
 
     /* 分析：每条 = 观点文本 + 「条目 {entry_ids}」纯文本后缀（ids 以、连接；
@@ -1383,23 +1998,21 @@
     if (analysisBox) {
       const items = Array.isArray(payload.analysis) ? payload.analysis : [];
       analysisBox.replaceChildren();
-      if (narrativeOk) {
-        items.forEach((item) => {
-          const it = (item && typeof item === "object") ? item : {};
-          const ids = Array.isArray(it.entry_ids) ? it.entry_ids : [];
-          const point = String(it.point || "").trim();
-          if (!point && !ids.length) return;   // 空条目不摆空 bullet
-          const li = document.createElement("li");
-          li.textContent = point;
-          if (ids.length) {
-            const suffix = document.createElement("span");
-            suffix.textContent = `条目 ${ids.map(String).join("、")}`;
-            li.appendChild(suffix);
-          }
-          analysisBox.appendChild(li);
-        });
-      }
-      analysisBox.classList.toggle("hidden", !(narrativeOk && items.length));
+      items.forEach((item) => {
+        const it = (item && typeof item === "object") ? item : {};
+        const ids = Array.isArray(it.entry_ids) ? it.entry_ids : [];
+        const point = String(it.point || "").trim();
+        if (!point && !ids.length) return;   // 空条目不摆空 bullet
+        const li = document.createElement("li");
+        li.textContent = point;
+        if (ids.length) {
+          const suffix = document.createElement("span");
+          suffix.textContent = `条目 ${ids.map(String).join("、")}`;
+          li.appendChild(suffix);
+        }
+        analysisBox.appendChild(li);
+      });
+      analysisBox.classList.toggle("hidden", hasSections || !items.length);
     }
 
     /* 风险：LLM 整理的传播风险叙述（数组按；连接成段）；空 → 隐藏 */
@@ -1410,7 +2023,7 @@
         ? raw.map((r) => String(r || "").trim()).filter(Boolean).join("；")
         : String(raw || "").trim();
       risksEl.textContent = risksText;
-      risksEl.classList.toggle("hidden", !(narrativeOk && risksText));
+      risksEl.classList.toggle("hidden", hasSections || !risksText);
     }
 
     /* 跟进建议：逐条 li；空 → 隐藏 */
@@ -1419,18 +2032,16 @@
       const items = Array.isArray(payload.followups) ? payload.followups : [];
       followupsBox.replaceChildren();
       let shown = 0;
-      if (narrativeOk) {
-        items.forEach((item) => {
-          const text = typeof item === "string" ? item.trim()
-            : String((item && (item.text || item.note || item.point)) || "").trim();
-          if (!text) return;
-          const li = document.createElement("li");
-          li.textContent = text;
-          followupsBox.appendChild(li);
-          shown += 1;
-        });
-      }
-      followupsBox.classList.toggle("hidden", !(narrativeOk && shown));
+      items.forEach((item) => {
+        const text = typeof item === "string" ? item.trim()
+          : String((item && (item.text || item.note || item.point)) || "").trim();
+        if (!text) return;
+        const li = document.createElement("li");
+        li.textContent = text;
+        followupsBox.appendChild(li);
+        shown += 1;
+      });
+      followupsBox.classList.toggle("hidden", hasSections || !shown);
     }
 
     /* 口径行：代码汇总计数 + 证据截至 + 叙述报告状态（计数由后端代码算，
@@ -1444,8 +2055,24 @@
       const n = (v) => Number(v) || 0;
       const highUrgent = n(riskCounts.high) + n(riskCounts.urgent);
       const countsLine = document.createElement("p");
-      countsLine.textContent = `${n(counts.queries)} 个话题 · ${n(counts.candidates)} 条发现`
-        + ` · 深查 ${n(counts.verified)} · 高危+紧急 ${highUrgent} 条`;
+      const hasFunnel = counts.candidate_hits !== undefined || counts.new_candidates !== undefined
+        || counts.existing_url_hits !== undefined;
+      const deep = (counts.deep && typeof counts.deep === "object") ? counts.deep : null;
+      let countsText = `${n(counts.queries)} 个话题 · `;
+      if (hasFunnel) {
+        countsText += `命中 ${n(counts.candidate_hits)} / 新增 ${n(counts.new_candidates)}`
+          + ` / 跨轮已见 ${n(counts.existing_url_hits)}`;
+      } else {
+        countsText += `${n(counts.candidates)} 条发现`;
+      }
+      if (deep) {
+        countsText += ` · 深查执行 ${n(deep.executed)} / 完成 ${n(deep.completed)}`
+          + ` / 降级 ${n(deep.degraded)} / 有效核查 ${n(deep.with_claim)}`;
+      } else {
+        countsText += ` · 深查 ${n(counts.verified)}`;
+      }
+      countsText += ` · 高危+紧急 ${highUrgent} 条`;
+      countsLine.textContent = countsText;
       const asOfLine = document.createElement("p");
       /* as_of 口径：store 行没有顶层 as_of（payload 里才有），created_at 是
          落库时刻——三级回退，取不到就如实说缺失，不摆空时间 */
@@ -1454,8 +2081,8 @@
       const note = document.createElement("p");
       note.className = "platform-report-note";
       note.textContent = narrativeOk
-        ? `叙述报告：${statusText}`
-        : `本轮未生成叙述性报告（${statusText}），以下为代码汇总`;
+        ? `叙述总结：${statusText}`
+        : `叙述总结未生成（${narrativeReason}）；计数与来源事实为代码汇总，摘要、结论、发现与建议为代码兜底`;
       metaBox.replaceChildren(countsLine, asOfLine, note);
       metaBox.classList.remove("hidden");
     }

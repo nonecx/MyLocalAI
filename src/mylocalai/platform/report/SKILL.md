@@ -79,7 +79,11 @@
 | `followups` | 后续建议，至多 5 条：可执行的观察/核实动作，不评价、不承诺结果 |
 | `topic_reports` | 按监控词分组的结论/关键发现/观点/六类洞察；`key_findings`、`opinions` 与六类洞察数组元素一律为 `{"text": "...", "entry_ids": [...]}`；所有 entry_ids 由代码限定在该话题的条目白名单内 |
 
-`sections.executive_summary` 同时提供 `summary` 和 `main_recommendations`，方便各出口以“核心结论 → 关键发现 → 主要建议”顺序呈现。`sections.core_information.topics[]` 的 `key_events` 是代码按风险档与 E 排序的可追溯重点条目，不由模型挑选或聚类；没有条目时为空列表。事实（facts/key_events）与模型观点（opinions）始终分开。
+`sections.executive_summary` 同时提供 `summary` 和 `main_recommendations`，方便各出口以“核心结论 → 关键发现 → 主要建议”顺序呈现。`sections.core_information.topics[]` 的 `events` 为代码确定性事件聚类（`method:"rule_v1"`，不由模型挑选或聚类；页面类条目不进事件，仅在其 facts 上标 `page_kind`）；`key_events` 恒为空列表（过渡兼容键）。事实（`facts`/`events`）与模型观点（`opinions`）始终分开；每条 `opinions`/`key_findings`/`trends` 等条目带 `source`（`"llm"` 或 `"code_fallback"`），`sections.executive_summary.narrative_source` 标明整轮叙述来源。
+
+`facts[]` 的 `snippet` 只取条目原文摘要（`entry.snippet`），缺失写"未提供"，不再用 `risk_reasons` 冒充摘要；`risk_reasons`、`source_tier`/`tier_rank`、`published_at`/`first_seen_at`、`is_new_this_scan`/`seen_count`、`recency_bucket`、`spread_risk_score`/`spread_risk_factors`、`deep_status`/`verdict_label`/`risk_score`/`e_score` 为并列字段。时间拆成 `publication_span`（来源发布日期，`time_range` 保留为其 legacy 别名）与 `discovery_span`（本轮首次收录），`freshness` 按 as_of 分桶；`sources` 保留域名列表，另给 `source_details`（含 tier/tier_rank/entry_count/entry_ids）与 `source_tier_counts`。
+
+计数口径（`counts`/`topic_stats`/`metrics` 一致）：`candidate_hits` = 本轮命中（Σ hits）= 新增落库 `new_candidates`（= `candidates`，也等于该话题 `len(topic_entries)`）+ 跨轮 URL 已见 `existing_url_hits`（= 旧 `deduped`）；`batch_url_deduped`/`fingerprint_deduped` 单列。`verified` 保持旧值 = 深查执行数（`deep.executed`，含降级/超时带标签）；`counts.deep`/`metrics.deep` 给出 triggered/attempted/executed/completed/degraded/timeout_with_label/failed/not_triggered/with_claim/valid_no_claim/unreliable_no_claim/risk_hits。E 为话题级热度代理（`e_scope:"topic"`、`e_basis`、`growth_percent` 可为 null、`growth_state` 五态），风险为话题级传播风险（`risk_scope:"topic"`）。`comparison` 为跨轮结构化对比（`available/reason/comparable/metrics`，不改变旧 `changes` 四键）；`data_quality`/`notices`/`narrative` 分别承载数据完整性、结构化提示与叙述状态（`reason_code` 细分截断/仅思考/解析失败/HTTP 失败/预算/异常等）。`sections.risks_limitations.data_gaps` 只放纯数据缺口，`notices`/`deep_summary` 单独给出；顶层 `gaps` 过渡期保留旧并集。
 
 ## 3. 语言组织的口径
 
@@ -125,21 +129,42 @@
 
 ## 6. 预算与降级
 
-- 每轮最多一次 LLM 调用（`report.max_llm_calls`，默认 1）；预算不足/耗尽 →
-  `budget_exhausted`，只出代码汇总；
-- `report.enabled=false` → `disabled`，完全不调 LLM，报告只有代码汇总
-  （counts/topic_stats/highlights/changes/gaps）；
-- entries 为空 → `skipped_empty`：没有候选可组织，合法空结果，不是失败；
-- 生成前取消 → `cancelled`；
-- 模型服务/API/连接/鉴权/未配置类错误、返回形状不符、缺全部关键键 → `unavailable`；
-- 模型输出无法解析（如 `chat_json` 返回「模型返回无法解析的JSON」）→ `error`
-  （error category=`llm_bad_output`，gap 写「模型输出无法解析」）——这不是
-  "模型不可用"，不能记成 `unavailable`；
-- 模型输出预算耗尽（思考过程吃光输出预算，`finish_reason=length` 且没有正文）→
-  `budget_exhausted`；high 推理档会先占用输出预算，需要给足 `report.max_tokens`
-  （默认 16000，上限 32000）；调用抛异常 → `error`；
+- 每轮最多一次 LLM 调用（`report.max_llm_calls`，默认 1）；报告调用 `max_tokens` 默认 16000
+  （上限 32000）、`deadline_s` 默认 180（上限 600），并显式 `extra_params={}` 关闭 reasoning
+  （避免推理占满输出预算）；high 推理档会先占用输出预算，需要给足 `report.max_tokens`；
+- **解析重试**：仅当输出无法解析/被截断/仅返回思考内容时，在同一个 `deadline_s` 内最多重试
+  `report.max_parse_retries` 次（默认 1）；第二次 user 追加“上次输出无法解析/被截断；请只输出
+  合法 JSON，压缩篇幅确保闭合”。传输错误/预算耗尽/调用异常/返回形状不符不重试。每次尝试都
+  记入 `errors` 与 `narrative.attempts`；
+- 预算不足/耗尽 → `budget_exhausted`（`narrative.reason_code="llm_budget"`）；`report.enabled=false`
+  → `disabled`，完全不调 LLM，报告只有代码汇总（counts/topic_stats/highlights/changes/gaps）；
+  entries 为空 → `skipped_empty`：没有候选可组织，合法空结果，不是失败；生成前取消 → `cancelled`；
+- 模型服务/API/连接/鉴权/未配置类错误、返回形状不符、缺全部关键键 → `unavailable`
+  （`narrative.reason_code` 按 err 文本细分 `llm_http_error` / `llm_unavailable` 等）；
+- 模型输出无法解析（如 `chat_json` 返回「模型返回无法解析的JSON」「模型未返回可用 JSON」
+  「模型未返回正文」「无法解析的JSON」「JSON 解析失败」）→ `error`
+  （error category=`llm_bad_output`，detail 写「模型输出无法解析：{err}」，gap 写
+  「本轮未生成叙述性报告：模型输出无法解析」）——这不是"模型不可用"，不能记成 `unavailable`；
+  `narrative.reason_code` 按 err 文本细分 `llm_truncated` / `llm_reasoning_only` /
+  `llm_parse_error`，`narrative.status` 跟随最终 `llm_status`；
+- 模型输出预算耗尽（思考过程吃光输出预算，`finish_reason=length` 且没有正文；客户端报
+  「模型输出预算耗尽…」）→ `budget_exhausted`，不重试；调用抛异常 → `error`。`narrative`
+  给出 `{status, reason_code, reason_text, impact, attempts}`，`reason_code` 细分
+  `ok/disabled/skipped_empty/cancelled/llm_budget/llm_exception/llm_truncated/
+  llm_reasoning_only/llm_parse_error/llm_http_error/llm_unavailable`；legacy `gaps` 记
+  「本轮未生成叙述性报告：{原因}」（如「模型输出无法解析」「模型不可用」「模型调用预算已用尽」）；
 - 以上降级都会在 gaps 里写明原因，title/summary 由代码兜底（"第 N 轮巡检报告" +
   确定性概述），counts 等代码汇总不受影响——**降级不等于编一个报告顶上**。
+- **确定性 fallback（关键）**：LLM 非 ok 时由代码为每个话题生成 `topic_reports`（`source:"code_fallback"`）：
+  `opinions`（1 条，按实际新增数/风险档/未深查数陈述，不判断内容可信度）、`conclusion`
+  （新增/命中/E/环比状态/最高传播风险/深查执行·完成·降级/有效核查）、`key_findings`（风险最高·
+  E 最高的至多 3 条 `《title》（domain，tier）` 带 entry_ids）、`insights`（`trends`/`comparisons`/
+  `problems` 各 1 条，其余维度空）、`followups`（由覆盖缺口/降级生成，至多 3 条）；`summary` 用
+  `_fallback_summary`，`narrative_source="code_fallback"`。LLM `ok` 但某话题缺 `topic_report`
+  时该话题同样走 fallback，不留空；若 `topic_report` 存在但 `conclusion`/`key_findings`/
+  `opinions`/`trends`/`comparisons`/`problems` 个别为空（缺失、被安全闸整组丢弃等），只对这些
+  空字段用确定性 fallback 补齐（非空 LLM 内容原样保留），逐项 `source` 标注 `"llm"` 或
+  `"code_fallback"`——**降级不等于编一个报告顶上：所有数值仍来自代码汇总**。
 
 ## 7. 与代码校验的关系（重要）
 
@@ -155,8 +180,10 @@
   白名单校验、去重；未知/越界/占位 id 移除并记 `unknown_entry_id` error，
   跨话题引用同样被拒绝；
 - **followups** 至多 5 条；
+- **来源标注**：LLM 校验通过的 `topic_notes`/`analysis`/`topic_reports` 条目加 `source:"llm"`；
+  代码兜底的条目加 `source:"code_fallback"`，前端据此区分模型观点与代码兜底；
 - 丢弃不等于失败：被丢的字段由代码兜底或留空，`llm_status` 仍按"模型是否正常
-  组织出报告"如实记账。
+  组织出报告"如实记账。某话题 `topic_report` 被整组丢弃/缺失时由确定性 fallback 接管。
 
 > 记忆点：数字原样转述，条目靠 id 回溯；判真假、下断论、造数据，三条都不归这个技能管。
 

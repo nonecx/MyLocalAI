@@ -1018,18 +1018,71 @@ class TestReportWiring(_RunnerTestBase):
         self.assertNotIn("report", summary)
 
     def test_queries_carry_growth(self):
-        """queries 带 growth（百分比口径）：首轮无基准为 0，次轮热度变化 > 0。"""
+        """queries 带 growth（有符号百分比口径）：首轮无基准为 None+no_baseline，
+        次轮有基准且热度上升 → > 0，并带基准轮元数据与候选漏斗字段。"""
         provider = StubProvider([_cand("话题甲", "https://news.example.com/1")])
         runner = self._runner(providers=[provider])
         summary1 = runner.scan(queries=["话题"])
-        self.assertEqual(summary1["queries"][0]["growth"], 0.0)
+        q1 = summary1["queries"][0]
+        self.assertIsNone(q1["growth"])                   # 无历史基准：不把 0 当增速
+        self.assertEqual(q1["growth_state"], "no_baseline")
+        self.assertIsNone(q1["baseline_e"])
+        self.assertIsNone(q1["baseline_scan_id"])
+        self.assertEqual(q1["hits"], 1)
+        self.assertEqual(q1["new_entries"], 1)
+        self.assertEqual(q1["existing_url_hits"], 0)
+        self.assertEqual(summary1["counters"]["candidate_hits"], 1)
+        self.assertEqual(summary1["counters"]["new_candidates"], 1)
+        self.assertEqual(q1["e_basis"]["quality"], q1["quality"])
+        self.assertTrue(q1["e_basis"]["estimated"])
         # 同一监控词、热度抬高（摘要带公开阅读量）：e_prev 有基准 → 环比 > 0
         provider.candidates = [_cand("话题甲", "https://news.example.com/2",
                                      snippet="阅读量 1200万")]
         summary2 = runner.scan(queries=["话题"])
-        growth = summary2["queries"][0]["growth"]
+        q2 = summary2["queries"][0]
+        growth = q2["growth"]
         self.assertGreater(growth, 0.0)
-        self.assertLessEqual(growth, 100.0)       # relative_change∈[0,1] × 100
+        self.assertEqual(q2["growth_state"], "up")
+        self.assertEqual(q2["baseline_e"], q1["e"])
+        self.assertEqual(q2["baseline_scan_id"], summary1["scan_id"])
+        self.assertTrue(q2["baseline_at"])
+
+    def test_clamp_growth_bounds(self):
+        """传 risk 前的 growth 夹取：None 保持 None；超出 [-1,1] 夹到边界。"""
+        th = runner_mod._clamp_growth
+        self.assertIsNone(th(None))
+        self.assertEqual(th(1.6666666666666667), 1.0)
+        self.assertEqual(th(-3.25), -1.0)
+        self.assertEqual(th(0.25), 0.25)
+        self.assertEqual(th(-1.0), -1.0)
+        self.assertEqual(th(1.0), 1.0)
+
+    def test_growth_over_100_percent_is_clamped_for_risk(self):
+        """E 较上轮翻倍以上：signed_change > 1，risk 仅接受 [-1,1]。
+        runner 传 risk 前夹取（不抛 ValueError、增速因素封顶 100），
+        queries[].growth 仍保留原始有符号百分比（166.67）用于展示。"""
+        def heat(e):
+            return {"e": float(e), "x": 1, "y": 0.0, "z": 0.0,
+                    "quality": "estimated", "estimated": True, "error": ""}
+
+        provider = StubProvider([_cand("话题甲", "https://news.example.com/1")])
+        runner = self._runner(providers=[provider])
+        with mock.patch.object(runner_mod, "estimate_heat",
+                               side_effect=[heat(30), heat(80)]):
+            summary1 = runner.scan(queries=["话题"])
+            provider.candidates = [_cand("话题甲", "https://news.example.com/2")]
+            summary2 = runner.scan(queries=["话题"])
+        self.assertEqual(summary1["status"], "completed")
+        self.assertEqual(summary2["status"], "completed")
+        q2 = summary2["queries"][0]
+        self.assertEqual(q2["baseline_e"], 30.0)
+        self.assertEqual(q2["growth_state"], "up")
+        self.assertAlmostEqual(q2["growth"], 166.67, places=2)   # 原始值，不夹取
+        entry = summary2["entries"][0]
+        self.assertEqual(entry["e_score"], 80.0)
+        self.assertEqual(entry["e_prev"], 30.0)
+        self.assertEqual(entry["spread_risk_factors"]["growth"], 100.0)  # 夹到 1 → 100
+        self.assertTrue(entry["risk_level"])
 
     def test_stub_domain_store_records_report_calls(self):
         """桩 store（领域用例同款）也走报告接线：previous_scan_run 被调用、

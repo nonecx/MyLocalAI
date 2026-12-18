@@ -23,6 +23,15 @@ v12（巡检报告）追加覆盖面（TestScanReports）：
   - 删 scan_runs 行 → 报告经 ON DELETE CASCADE 一并消失；
   - previous_scan_run：无上一轮 → None，有 → 上一轮行（id 严格小于传入值）；
   - save_report 到不存在的 scan_id → 外键 IntegrityError 原样抛。
+
+v15（时间/存量/深查结论字段）追加覆盖面（TestV15Migration / TestFeedTimeFields）：
+  - 迁移新增 10 列、默认值、旧行回填（published_at=discovered_at /
+    first_seen_at=created_at / last_seen_at=created_at）；v14 老库升级幂等且
+    重放回填不覆盖已写入的新值；
+  - add_feed_entry 新字段往返与缺省推导；update_feed_entry 白名单放行新列；
+  - touch_feed_entry：按原始 url 命中、seen_count 自增、只动"最近命中"三列；
+  - latest_e_record_for_query：{e_score, entry_id, created_at, scan_id} 形状与
+    "最近一条 e_score 非空"口径。
 """
 
 from __future__ import annotations
@@ -579,6 +588,315 @@ class TestFeedDomainFields(unittest.TestCase):
         self.assertEqual(self.store.domain_histogram(), {})
 
 
+class TestV15Migration(unittest.TestCase):
+    """v15：feed_entries 时间/存量/深查结论列；老库回填；幂等。"""
+
+    NEW_COLUMNS = ("published_at", "first_seen_at", "last_seen_at", "seen_count",
+                   "last_scan_id", "deep_trigger", "verdict_confidence",
+                   "has_factual_claim", "verdict_basis", "marker_points")
+
+    def setUp(self):
+        self.tmp = TemporaryDirectory()
+        self.db = Path(self.tmp.name) / "dossier.db"
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _make_v14_db(self, conn):
+        """手工跑到 v14（不跑 v15）：模拟升级前的存量库。"""
+        conn.execute("""CREATE TABLE IF NOT EXISTS schema_migrations (
+                            version    INTEGER PRIMARY KEY,
+                            applied_at TEXT NOT NULL)""")
+        for i, script in enumerate(MIGRATIONS[:14], start=1):
+            with conn:
+                conn.executescript(script)
+                conn.execute("INSERT INTO schema_migrations (version, applied_at)"
+                             " VALUES (?, '2026-12-01T00:00:00+08:00')", (i,))
+        self.assertEqual(
+            conn.execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0], 14)
+        self.assertNotIn("published_at", {r["name"] for r in conn.execute(
+            "PRAGMA table_info(feed_entries)")})
+
+    def _insert_legacy_row(self, conn, qid, *, url, discovered_at, created_at):
+        conn.execute(
+            "INSERT INTO feed_entries (query_id, title, url, discovered_at, created_at)"
+            " VALUES (?, 'legacy', ?, ?, ?)", (qid, url, discovered_at, created_at))
+
+    def test_fresh_migrate_creates_v15_columns(self):
+        conn = connect(self.db)
+        try:
+            self.assertEqual(SCHEMA_VERSION, 15)
+            self.assertEqual(migrate(conn), SCHEMA_VERSION)
+            cols = {r["name"]: r for r in conn.execute("PRAGMA table_info(feed_entries)")}
+            for c in self.NEW_COLUMNS:
+                self.assertIn(c, cols)
+            # 默认值 / 可空性按契约落库
+            for c in ("published_at", "first_seen_at", "last_seen_at", "deep_trigger",
+                      "verdict_confidence", "verdict_basis"):
+                self.assertEqual(cols[c]["notnull"], 1)
+                self.assertEqual(cols[c]["dflt_value"], "''")
+            self.assertEqual(cols["seen_count"]["notnull"], 1)
+            self.assertEqual(cols["seen_count"]["dflt_value"], "1")
+            self.assertEqual(cols["marker_points"]["notnull"], 1)
+            self.assertEqual(cols["marker_points"]["dflt_value"], "0")
+            self.assertEqual(cols["last_scan_id"]["notnull"], 0)
+            self.assertEqual(cols["has_factual_claim"]["notnull"], 0)
+            self.assertEqual(migrate(conn), 0)
+        finally:
+            conn.close()
+
+    def test_v14_database_upgrades_and_backfills(self):
+        conn = connect(self.db)
+        try:
+            self._make_v14_db(conn)
+            with conn:
+                qid = conn.execute(
+                    "INSERT INTO watch_queries (query, created_at) VALUES ('legacy', 't')"
+                ).lastrowid
+                self._insert_legacy_row(
+                    conn, qid, url="https://legacy.invalid/dated",
+                    discovered_at="2026-12-01T08:00:00+08:00",
+                    created_at="2026-12-01T09:00:00+08:00")
+                self._insert_legacy_row(
+                    conn, qid, url="https://legacy.invalid/undated",
+                    discovered_at="", created_at="2026-12-02T09:00:00+08:00")
+            self.assertEqual(migrate(conn), 1)                 # 只补 v15 一段
+            self.assertEqual(migrate(conn), 0)                 # 幂等
+            dated = conn.execute(
+                "SELECT * FROM feed_entries WHERE url = 'https://legacy.invalid/dated'"
+            ).fetchone()
+            self.assertEqual(dated["published_at"], "2026-12-01T08:00:00+08:00")
+            self.assertEqual(dated["first_seen_at"], "2026-12-01T09:00:00+08:00")
+            self.assertEqual(dated["last_seen_at"], "2026-12-01T09:00:00+08:00")
+            self.assertEqual(dated["seen_count"], 1)
+            self.assertIsNone(dated["last_scan_id"])
+            self.assertEqual(dated["deep_trigger"], "")
+            self.assertEqual(dated["verdict_confidence"], "")
+            self.assertIsNone(dated["has_factual_claim"])
+            self.assertEqual(dated["verdict_basis"], "")
+            self.assertEqual(dated["marker_points"], 0)
+            # 原文发布时间未知的旧行：published_at 保持空，不能拿 created_at 冒充
+            undated = conn.execute(
+                "SELECT * FROM feed_entries WHERE url = 'https://legacy.invalid/undated'"
+            ).fetchone()
+            self.assertEqual(undated["published_at"], "")
+            self.assertEqual(undated["first_seen_at"], "2026-12-02T09:00:00+08:00")
+            self.assertEqual(undated["last_seen_at"], "2026-12-02T09:00:00+08:00")
+        finally:
+            conn.close()
+
+    def test_backfill_replay_does_not_overwrite_new_values(self):
+        """账本丢了 v15 但列已在场时，migrate 只补账并重放带空值守卫的回填：
+        已写入的新时间值不被旧列覆盖。"""
+        conn = connect(self.db)
+        try:
+            self.assertEqual(migrate(conn), SCHEMA_VERSION)
+            with conn:
+                qid = conn.execute(
+                    "INSERT INTO watch_queries (query, created_at) VALUES ('q', 't')"
+                ).lastrowid
+                conn.execute(
+                    "INSERT INTO feed_entries (query_id, title, url, discovered_at,"
+                    " created_at, published_at, first_seen_at, last_seen_at, seen_count,"
+                    " marker_points) VALUES (?, 't', 'https://a.invalid/1',"
+                    " '2026-01-01', '2026-01-02', '2026-06-01T00:00:00+08:00',"
+                    " '2026-06-02T00:00:00+08:00', '2026-06-03T00:00:00+08:00', 4, 9)",
+                    (qid,))
+                conn.execute("DELETE FROM schema_migrations WHERE version = 15")
+            self.assertEqual(migrate(conn), 1)                 # 补记账，不重复 ALTER
+            row = conn.execute("SELECT * FROM feed_entries WHERE url ="
+                               " 'https://a.invalid/1'").fetchone()
+            self.assertEqual(row["published_at"], "2026-06-01T00:00:00+08:00")
+            self.assertEqual(row["first_seen_at"], "2026-06-02T00:00:00+08:00")
+            self.assertEqual(row["last_seen_at"], "2026-06-03T00:00:00+08:00")
+            self.assertEqual(row["seen_count"], 4)
+            self.assertEqual(row["marker_points"], 9)
+            self.assertEqual(migrate(conn), 0)
+        finally:
+            conn.close()
+
+
+class TestFeedTimeFields(unittest.TestCase):
+    """v15 信息流时间/存量/结论字段：写入、白名单更新、touch、最新 E 记录。"""
+
+    def setUp(self):
+        self.tmp = TemporaryDirectory()
+        self.store = PlatformStore(Path(self.tmp.name) / "dossier.db")
+        self.qid = self.store.add_watch_query("话题A")
+        self.sid = self.store.start_scan_run()
+
+    def tearDown(self):
+        self.store.close()
+        self.tmp.cleanup()
+
+    def _add(self, url="https://a.example.com/1", **kw):
+        return self.store.add_feed_entry(query_id=self.qid, title="标题", url=url, **kw)
+
+    def test_add_new_fields_roundtrip(self):
+        sid2 = self.store.start_scan_run()
+        eid = self._add(
+            url="https://a.example.com/new", scan_id=self.sid,
+            discovered_at="2026-12-18T10:00:00+08:00",
+            e_score=42.0, published_at="2026-12-17T08:00:00+08:00",
+            first_seen_at="2026-12-18T10:01:00+08:00",
+            last_seen_at="2026-12-18T10:05:00+08:00", seen_count=2,
+            last_scan_id=sid2, deep_trigger="marker_triggered",
+            verdict_confidence="high", has_factual_claim=True,
+            verdict_basis="有可核查事实陈述", marker_points=12)
+        row = self.store.get_feed_entry(eid)
+        self.assertEqual(row["published_at"], "2026-12-17T08:00:00+08:00")
+        self.assertEqual(row["first_seen_at"], "2026-12-18T10:01:00+08:00")
+        self.assertEqual(row["last_seen_at"], "2026-12-18T10:05:00+08:00")
+        self.assertEqual(row["seen_count"], 2)
+        self.assertEqual(row["last_scan_id"], sid2)
+        self.assertEqual(row["deep_trigger"], "marker_triggered")
+        self.assertEqual(row["verdict_confidence"], "high")
+        self.assertEqual(row["has_factual_claim"], 1)
+        self.assertEqual(row["verdict_basis"], "有可核查事实陈述")
+        self.assertEqual(row["marker_points"], 12)
+        self.assertEqual(row["discovered_at"], "2026-12-18T10:00:00+08:00")
+        self.assertEqual(row["scan_id"], self.sid)
+        self.assertTrue(row["created_at"])
+
+    def test_add_defaults_and_derivations(self):
+        eid = self._add(url="https://a.example.com/default",
+                        discovered_at="2026-12-01T08:00:00+08:00")
+        row = self.store.get_feed_entry(eid)
+        # published_at 缺省回退 discovered_at（不是 created_at）
+        self.assertEqual(row["published_at"], "2026-12-01T08:00:00+08:00")
+        # first_seen_at 缺省用入库时刻；last_seen_at 缺省回退 first_seen_at
+        self.assertTrue(row["first_seen_at"])
+        self.assertEqual(row["last_seen_at"], row["first_seen_at"])
+        self.assertEqual(row["seen_count"], 1)
+        self.assertIsNone(row["last_scan_id"])
+        self.assertEqual(row["deep_trigger"], "")
+        self.assertEqual(row["verdict_confidence"], "")
+        self.assertIsNone(row["has_factual_claim"])
+        self.assertEqual(row["verdict_basis"], "")
+        self.assertEqual(row["marker_points"], 0)
+        # 只给 first_seen_at：last_seen_at 跟它走
+        e2 = self._add(url="https://a.example.com/first",
+                       first_seen_at="2026-12-18T10:01:00+08:00")
+        r2 = self.store.get_feed_entry(e2)
+        self.assertEqual(r2["first_seen_at"], "2026-12-18T10:01:00+08:00")
+        self.assertEqual(r2["last_seen_at"], "2026-12-18T10:01:00+08:00")
+        self.assertEqual(r2["published_at"], "")          # discovered_at 也空 → 不猜
+        # 带 scan_id 新增即本轮命中：last_scan_id 未显式给出时回退 scan_id
+        e3 = self._add(url="https://a.example.com/scan", scan_id=self.sid)
+        r3 = self.store.get_feed_entry(e3)
+        self.assertEqual(r3["last_scan_id"], self.sid)
+        # has_factual_claim=False 落 0（不是 NULL）
+        e4 = self._add(url="https://a.example.com/false", has_factual_claim=False)
+        self.assertEqual(self.store.get_feed_entry(e4)["has_factual_claim"], 0)
+
+    def test_update_whitelist_new_columns(self):
+        eid = self._add(url="https://a.example.com/upd", scan_id=self.sid)
+        sid2 = self.store.start_scan_run()
+        self.assertTrue(self.store.update_feed_entry(
+            eid, published_at="2026-12-17T08:00:00+08:00",
+            first_seen_at="2026-12-18T10:01:00+08:00",
+            last_seen_at="2026-12-18T10:09:00+08:00", seen_count=3,
+            last_scan_id=sid2, deep_trigger="heat_threshold_met",
+            verdict_confidence="medium", has_factual_claim=False,
+            verdict_basis="仅观点表达", marker_points=7,
+            evil_column="should be ignored"))
+        row = self.store.get_feed_entry(eid)
+        self.assertEqual(row["published_at"], "2026-12-17T08:00:00+08:00")
+        self.assertEqual(row["first_seen_at"], "2026-12-18T10:01:00+08:00")
+        self.assertEqual(row["last_seen_at"], "2026-12-18T10:09:00+08:00")
+        self.assertEqual(row["seen_count"], 3)
+        self.assertEqual(row["last_scan_id"], sid2)
+        self.assertEqual(row["deep_trigger"], "heat_threshold_met")
+        self.assertEqual(row["verdict_confidence"], "medium")
+        self.assertEqual(row["has_factual_claim"], 0)
+        self.assertEqual(row["verdict_basis"], "仅观点表达")
+        self.assertEqual(row["marker_points"], 7)
+        self.assertNotIn("evil_column", row)
+        # has_factual_claim 可回到 NULL（未判定）
+        self.assertTrue(self.store.update_feed_entry(eid, has_factual_claim=None))
+        self.assertIsNone(self.store.get_feed_entry(eid)["has_factual_claim"])
+        # 非白名单的既有列（url/query_id/created_at/scan_id）仍不可经 update 注入
+        self.store.update_feed_entry(eid, url="https://evil.invalid/", query_id=999,
+                                     created_at="x", scan_id=999)
+        row = self.store.get_feed_entry(eid)
+        self.assertEqual(row["url"], "https://a.example.com/upd")
+        self.assertEqual(row["query_id"], self.qid)
+        self.assertNotEqual(row["created_at"], "x")
+        self.assertEqual(row["scan_id"], self.sid)
+
+    def test_touch_feed_entry_increments_and_keeps_history(self):
+        eid = self._add(url="https://a.example.com/touch",
+                        scan_id=self.sid,
+                        discovered_at="2026-12-01T08:00:00+08:00",
+                        published_at="2026-11-30T08:00:00+08:00",
+                        first_seen_at="2026-12-01T09:00:00+08:00",
+                        last_seen_at="2026-12-01T09:00:00+08:00")
+        before = self.store.get_feed_entry(eid)
+        sid2 = self.store.start_scan_run()
+        got = self.store.touch_feed_entry(
+            "https://a.example.com/touch", seen_at="2026-12-18T10:00:00+08:00",
+            scan_id=sid2)
+        self.assertEqual(got, eid)
+        row = self.store.get_feed_entry(eid)
+        self.assertEqual(row["last_seen_at"], "2026-12-18T10:00:00+08:00")
+        self.assertEqual(row["seen_count"], 2)
+        self.assertEqual(row["last_scan_id"], sid2)
+        # 首次收录/发布时间/入库时间/轮次是历史事实，重复命中不重写
+        for key in ("published_at", "first_seen_at", "discovered_at", "created_at",
+                    "scan_id", "query_id", "title", "url"):
+            self.assertEqual(row[key], before[key], key)
+        # 再命中一次：seen_count 原子自增到 3
+        self.assertEqual(self.store.touch_feed_entry(
+            "https://a.example.com/touch", seen_at="2026-12-19T10:00:00+08:00",
+            scan_id=self.sid), eid)
+        row = self.store.get_feed_entry(eid)
+        self.assertEqual(row["seen_count"], 3)
+        self.assertEqual(row["last_seen_at"], "2026-12-19T10:00:00+08:00")
+        self.assertEqual(row["last_scan_id"], self.sid)
+        self.assertEqual(len(self.store.list_feed_entries(limit=10)), 1)  # 不新建行
+
+    def test_touch_unknown_or_noncanonical_url_returns_none(self):
+        self._add(url="https://a.example.com/touch")
+        self.assertIsNone(self.store.touch_feed_entry(
+            "https://a.example.com/missing", seen_at="t", scan_id=None))
+        # 按原始 url 精确匹配：带跟踪参数/尾斜杠的不同写法不算同一条
+        self.assertIsNone(self.store.touch_feed_entry(
+            "https://a.example.com/touch?utm_source=x", seen_at="t", scan_id=None))
+        self.assertEqual(len(self.store.list_feed_entries(limit=10)), 1)
+        self.assertEqual(self.store.get_feed_entry(
+            self.store.list_feed_entries(limit=1)[0]["id"])["seen_count"], 1)
+
+    def test_latest_e_record_for_query(self):
+        other = self.store.add_watch_query("别的词")
+        self.assertIsNone(self.store.latest_e_record_for_query(self.qid))
+        self.assertIsNone(self.store.latest_e_for_query(self.qid))
+        # 只有 e_score 为空的条目 → 无基准
+        e_none = self._add(url="https://a.example.com/none")
+        self.assertIsNone(self.store.latest_e_record_for_query(self.qid))
+        e1 = self._add(url="https://a.example.com/1", e_score=30.0,
+                       scan_id=self.sid)
+        rec = self.store.latest_e_record_for_query(self.qid)
+        self.assertEqual(set(rec), {"e_score", "entry_id", "created_at", "scan_id"})
+        self.assertEqual(rec["e_score"], 30.0)
+        self.assertEqual(rec["entry_id"], e1)
+        self.assertEqual(rec["scan_id"], self.sid)
+        self.assertEqual(rec["created_at"],
+                         self.store.get_feed_entry(e1)["created_at"])
+        self.assertIsNone(self.store.latest_e_record_for_query(other))
+        # 后面插入 e_score 为空的条目不影响基准（取"最近一条非空"）
+        self._add(url="https://a.example.com/after-none")
+        self.assertEqual(self.store.latest_e_record_for_query(self.qid)["entry_id"], e1)
+        # 新一条有 e_score → 基准前移；latest_e_for_query 保持兼容口径
+        sid2 = self.store.start_scan_run()
+        e3 = self._add(url="https://a.example.com/3", e_score=55.0, scan_id=sid2)
+        rec = self.store.latest_e_record_for_query(self.qid)
+        self.assertEqual(rec["e_score"], 55.0)
+        self.assertEqual(rec["entry_id"], e3)
+        self.assertEqual(rec["scan_id"], sid2)
+        self.assertEqual(self.store.latest_e_for_query(self.qid), 55.0)
+        self.assertIsNotNone(e_none)
+
+
 class TestScanReports(unittest.TestCase):
     """巡检报告（v12 scan_reports）：迁移在场/老库升级、upsert、形状与顺序、
     封闭集、级联删除、上一轮基准、外键冲突原样抛。"""
@@ -619,7 +937,8 @@ class TestScanReports(unittest.TestCase):
             conn.close()
 
     def test_v11_database_upgrades_and_is_idempotent(self):
-        """v11 老库升级补 v12/v13/v14；存量条目深查状态留空表示历史未知。"""
+        """v11 老库升级补 v12/v13/v14/v15；存量条目深查状态留空表示历史未知，
+        v15 时间/存量/结论字段按回填规则补齐（不补造未知值）。"""
         conn = connect(self.db)
         try:
             # schema_migrations 由 migrate() 引导创建，不在迁移脚本里——手工补上。
@@ -646,20 +965,34 @@ class TestScanReports(unittest.TestCase):
                 conn.execute(
                     "INSERT INTO feed_entries (query_id, title, url, created_at)"
                     " VALUES (?, 'legacy title', 'https://legacy.invalid/1', 't')", (qid,))
-            # 升级：补 scan_reports v12、deep fields v13、轮次成本/批次到期 v14。
-            # （v14 属 2026-12-06 网页端与外发修复批次：turn_costs 表 +
-            #  batch_items.raw_input_expires_at 到期列，migrate 是顺序追加，故这里
-            #  从 v11 一次补 3 段；再次 migrate 必须 0 段＝幂等。）
-            self.assertEqual(migrate(conn), 3)
+            # 升级：补 scan_reports v12、deep fields v13、轮次成本/批次到期 v14、
+            # 信息流时间/存量/结论字段 v15。migrate 是顺序追加，故这里从 v11 一次
+            # 补 4 段；再次 migrate 必须 0 段＝幂等。
+            self.assertEqual(migrate(conn), 4)
             self.assertIsNotNone(conn.execute(
                 "SELECT name FROM sqlite_master WHERE type='table'"
                 " AND name='scan_reports'").fetchone())
             old = conn.execute(
-                "SELECT status, deep_status, deep_reason FROM feed_entries"
+                "SELECT status, deep_status, deep_reason, published_at, first_seen_at,"
+                " last_seen_at, seen_count, last_scan_id, deep_trigger,"
+                " verdict_confidence, has_factual_claim, verdict_basis, marker_points"
+                " FROM feed_entries"
                 " WHERE url = 'https://legacy.invalid/1'").fetchone()
             self.assertEqual(old["status"], "new")
             self.assertEqual(old["deep_status"], "")
             self.assertEqual(old["deep_reason"], "")
+            # v15 回填：discovered_at 为空 → published_at 保持空（不拿 created_at 冒充）；
+            # 首次/最近收录回退 created_at='t'；其余为默认值（未知不补造）。
+            self.assertEqual(old["published_at"], "")
+            self.assertEqual(old["first_seen_at"], "t")
+            self.assertEqual(old["last_seen_at"], "t")
+            self.assertEqual(old["seen_count"], 1)
+            self.assertIsNone(old["last_scan_id"])
+            self.assertEqual(old["deep_trigger"], "")
+            self.assertEqual(old["verdict_confidence"], "")
+            self.assertIsNone(old["has_factual_claim"])
+            self.assertEqual(old["verdict_basis"], "")
+            self.assertEqual(old["marker_points"], 0)
             self.assertEqual(migrate(conn), 0)          # 幂等：重复 migrate 不炸
         finally:
             conn.close()

@@ -42,10 +42,35 @@ from mylocalai.core.privacy import PrivacyPreferences, current_preferences
 from mylocalai.dossier.service import DossierService
 from mylocalai.platform.candidates import (FeedCandidate, dedup_candidates,
                                            near_duplicate)
-from mylocalai.platform.heat import estimate_heat, relative_change
+from mylocalai.platform.heat import estimate_heat
 from mylocalai.platform.risk import assess_spread_risk
 from mylocalai.platform.sources import SEARCH_PROVIDER_ID, build_providers
 from mylocalai.platform.store import PlatformStore
+
+# W4（heat.py）提供有符号环比与增长状态；在其落盘前的过渡窗口按契约口径
+# 本地兜底，W4 落盘后 import 成功即自动改用真实现（不在本模块另立口径）。
+try:
+    from mylocalai.platform.heat import growth_state, signed_change
+except ImportError:  # pragma: no cover - 过渡兜底
+    def signed_change(new: Any, old: Any) -> Optional[float]:
+        """(new-old)/old；old 为 None/0/非法/非有限或 new 非法 → None。"""
+        a, b = _finite_number(new), _finite_number(old)
+        if a is None or b is None or b == 0:
+            return None
+        return (a - b) / b
+
+    def growth_state(new: Any, old: Any) -> str:
+        """no_baseline（old 缺失/0）/ flat / up / down / unknown（new 缺失/非法）。"""
+        a, b = _finite_number(new), _finite_number(old)
+        if b is None or b == 0:
+            return "no_baseline"
+        if a is None:
+            return "unknown"
+        if a > b:
+            return "up"
+        if a < b:
+            return "down"
+        return "flat"
 
 __all__ = ["PlatformRunner", "AGENT_MAX_CHARS"]
 
@@ -285,7 +310,12 @@ class PlatformRunner:
         summary: Dict[str, Any] = {
             "scan_id": None, "status": "failed", "queries": [],
             "counters": {"queries": 0, "candidates": 0, "verified": 0,
-                         "deduped": 0, "degraded": 0},
+                         "deduped": 0, "degraded": 0,
+                         # 候选漏斗（P0/P1）：命中 / 跨轮已见 / 新增落库 /
+                         # 批内 URL 去重 / 批内指纹去重。
+                         "candidate_hits": 0, "existing_url_hits": 0,
+                         "new_candidates": 0, "batch_url_deduped": 0,
+                         "fingerprint_deduped": 0},
             "entries": [], "failures": [], "error": "",
             "warnings": list(self.rule_warnings),
         }
@@ -439,40 +469,80 @@ class PlatformRunner:
             if not near_duplicate(cand, kept, threshold):
                 kept.append(cand)
 
+        # 候选漏斗计数（P0/P1）：命中 = 指纹去重后的候选数；新增 = 实际落库/
+        # 返回的条目数；跨轮已见 = 命中里 URL 已在库的条数；批内 URL/指纹
+        # 去重差额各自记账（candidates 仍是新增落库数，deduped 仍是跨轮 URL 数）。
+        summary["counters"]["candidate_hits"] += len(kept)
+        summary["counters"]["batch_url_deduped"] += max(0, len(raw) - len(batch))
+        summary["counters"]["fingerprint_deduped"] += max(0, len(batch) - len(kept))
+
+        # 深查优先级（P1）：预算有限时先深查 marker 命中 → 权威档（tier_rank 小）
+        # → 摘要更长 → 原发现顺序。sorted 稳定，同键保持原序；marker 初扫结果
+        # 一并传给 _process_candidate，避免重复扫描。
+        from mylocalai.retrieval.sources import tier_rank
+        from mylocalai.rumor.patterns import scan_markers
+        ordered: List[Tuple[FeedCandidate, Dict[str, Any]]] = [
+            (cand, scan_markers(f"{cand.title}\n{cand.snippet}")) for cand in kept]
+        ordered.sort(key=lambda pair: (
+            0 if pair[1].get("risk_hits") else 1,
+            tier_rank(pair[0].domain_tier),
+            -len(pair[0].snippet or "")))
+
         # 话题热度：从本批发现结果估计（零额外检索）；RSS-only 时 x 即批大小
         heat = estimate_heat(query, [c.to_dict() for c in kept])
         e_score = float(heat.get("e") or 0.0) if not heat.get("error") else None
-        e_prev = self.store.latest_e_for_query(query_id) if persist else None
-        growth = relative_change(e_score, e_prev) if e_score is not None else 0.0
+        # 环比基准：W5 latest_e_record_for_query 带回 scan_id/created_at；
+        # 老 store 退回 latest_e_for_query（仅 e_score，基准元数据为 None）。
+        baseline = self._latest_e_baseline(query_id) if persist else None
+        e_prev = _finite_number(baseline.get("e_score")) if baseline else None
+        # signed_change：old 缺失/0 → None；有符号小数（可负，risk 用它定向
+        # 计增速；None 表示无历史基准）。报告要百分比，故 queries 里 ×100。
+        growth = signed_change(e_score, e_prev)
+        growth_state_value = growth_state(e_score, e_prev)
 
         breadth = _breadth_stats(kept)
-        # growth 进 queries 供报告的分监控词环比用：relative_change 是 [0,1]
-        # 相对变化（risk 的 growth 因素照旧吃这个小数），报告条目行要的是
-        # 「环比=X%」——同一语义两种单位，这里换算成百分比（×100，两位小数），
-        # 免得报告里出现「环比=0.12%」这种把小数当百分比的误导。
-        summary["queries"].append({"id": query_id, "query": query, "e": e_score,
-                                   "quality": heat.get("quality", "missing"),
-                                   "candidates": len(kept),
-                                   "growth": round(growth * 100.0, 2),
-                                   "domain": domain,
-                                   "domain_source": domain_source})
+        e_basis = {"x": heat.get("x"), "y": heat.get("y"), "z": heat.get("z"),
+                   "quality": heat.get("quality", "missing"),
+                   "estimated": bool(heat.get("estimated", True))}
+        query_info: Dict[str, Any] = {
+            "id": query_id, "query": query, "e": e_score,
+            "quality": heat.get("quality", "missing"),
+            "candidates": len(kept), "hits": len(kept),
+            "growth": (round(growth * 100.0, 2) if growth is not None else None),
+            "growth_state": growth_state_value,
+            "baseline_e": e_prev,
+            "baseline_scan_id": baseline.get("scan_id") if baseline else None,
+            "baseline_at": baseline.get("created_at") if baseline else None,
+            "e_basis": e_basis,
+            "new_entries": 0, "existing_url_hits": 0,
+            "domain": domain, "domain_source": domain_source}
+        summary["queries"].append(query_info)
 
         screen_e = float(self.rules.get("screen", {}).get("heat_screen_e", 40))
-        for cand in kept:
-            if _cancelled(cancel_check):
-                return True
-            if _deadline_expired(state) and not state.get("unlimited_deep_verify"):
-                state["deadline_exhausted"] = True
-                return False
-            # 巡检中途监控词可能被删（其下条目会级联消失）：诚实跳过其余候选，
-            # 记 degraded——不让外键冲突伪装成"去重"（冒烟测试抓到的真实 race）。
-            if persist and not self.store.watch_query_exists(query_id):
-                summary["counters"]["degraded"] += 1
-                summary["warnings"].append("监控词在巡检中途被删除，其余候选已跳过")
-                return False
-            self._process_candidate(query_id, cand, summary, persist, e_score,
-                                    e_prev, growth, breadth, screen_e, state,
-                                    domain, domain_source, cancel_check)
+        entries_before = len(summary["entries"])
+        try:
+            for cand, markers in ordered:
+                if _cancelled(cancel_check):
+                    return True
+                if _deadline_expired(state) and not state.get("unlimited_deep_verify"):
+                    state["deadline_exhausted"] = True
+                    return False
+                # 巡检中途监控词可能被删（其下条目会级联消失）：诚实跳过其余候选，
+                # 记 degraded——不让外键冲突伪装成"去重"（冒烟测试抓到的真实 race）。
+                if persist and not self.store.watch_query_exists(query_id):
+                    summary["counters"]["degraded"] += 1
+                    summary["warnings"].append("监控词在巡检中途被删除，其余候选已跳过")
+                    return False
+                self._process_candidate(query_id, cand, summary, persist, e_score,
+                                        e_prev, growth, breadth, screen_e, state,
+                                        domain, domain_source, cancel_check,
+                                        markers=markers)
+        finally:
+            # 新增数按本 query 实际进入 summary 的条目统计（含测试包装
+            # _process_candidate 的场景）；跨轮已见 = 命中 − 新增。
+            new_entries = max(0, len(summary["entries"]) - entries_before)
+            query_info["new_entries"] = new_entries
+            query_info["existing_url_hits"] = max(0, len(kept) - new_entries)
         return False
 
     def _watch_query_row(self, query_id: int) -> Optional[Dict[str, Any]]:
@@ -509,31 +579,83 @@ class PlatformRunner:
             summary["warnings"].append("领域解析失败（analysis_degraded）")
             return "", "none"
 
+    def _latest_e_baseline(self, query_id: int) -> Optional[Dict[str, Any]]:
+        """取环比基准记录：优先 W5 latest_e_record_for_query（带 scan_id/
+        created_at）；方法不存在时退回 latest_e_for_query（只有 e_score）。
+        读失败/无历史 → None（按无基准处理，不猜）。"""
+        getter = getattr(self.store, "latest_e_record_for_query", None)
+        if callable(getter):
+            try:
+                rec = getter(int(query_id))
+            except Exception:  # noqa: BLE001  基准读取失败只影响环比
+                rec = None
+            if isinstance(rec, dict):
+                return rec
+            if rec is None:
+                # W5 方法明确回答"无基准"：以它为准，不再用旧方法兜。
+                return None
+        try:
+            prev = self.store.latest_e_for_query(int(query_id))
+        except Exception:  # noqa: BLE001  基准读取失败只影响环比
+            return None
+        if prev is None:
+            return None
+        return {"e_score": prev, "entry_id": None,
+                "created_at": None, "scan_id": None}
+
     def _process_candidate(self, query_id: int, cand: FeedCandidate,
                            summary: Dict[str, Any], persist: bool,
                            e_score: Optional[float], e_prev: Optional[float],
-                            growth: float, breadth: Dict[str, int], screen_e: float,
-                            state: Dict[str, int], domain: str = "",
-                            domain_source: str = "",
-                            cancel_check: Optional[Callable[[], bool]] = None) -> None:
+                           growth: Optional[float], breadth: Dict[str, Any],
+                           screen_e: float,
+                           state: Dict[str, int], domain: str = "",
+                           domain_source: str = "",
+                           cancel_check: Optional[Callable[[], bool]] = None,
+                           markers: Optional[Dict[str, Any]] = None) -> bool:
+        """处理单条候选：落库/跨轮去重 → 本地初扫 → 门槛 → 深查 → 风险 → 回填。
+
+        返回 True 表示新条目（已计入 candidates/new_candidates）；False 表示
+        URL 已在库（计入 deduped/existing_url_hits 并 touch 最近可见时间）。
+        """
+        now = _now_iso()
+        # 阶段一：本地初扫（零 LLM）——提前到 add 之前：marker_points 随首写
+        # 落库，初扫结果复用给深查（共享 AnalysisState 缓存），排序阶段已预扫
+        # 的 markers 直接透传，避免重复扫描。
+        if markers is None:
+            from mylocalai.rumor.patterns import scan_markers
+            markers = scan_markers(f"{cand.title}\n{cand.snippet}")
         entry_id: Optional[int] = None
         if persist:
             topic_kwargs: Dict[str, Any] = {}
             if self._feed_topic_domain:
                 topic_kwargs = {"topic_domain": domain,
                                 "topic_domain_source": domain_source}
+            # W5 新字段按 store 实际签名显式透传：新 store 自动带上；老签名
+            # （或只有 **extra 的旧桩）不硬传，保持旧 store 的 extra 契约。
+            extra_kwargs = _supported_kwargs(self.store.add_feed_entry, {
+                "scan_id": summary.get("scan_id"),
+                "published_at": cand.published_at,
+                "first_seen_at": now, "last_seen_at": now, "seen_count": 1,
+                "last_scan_id": summary.get("scan_id"),
+                "marker_points": markers.get("marker_points", 0)})
             entry_id = self.store.add_feed_entry(
                 query_id=query_id, title=cand.title, url=cand.url,
                 snippet=cand.snippet, domain=cand.domain, domain_tier=cand.domain_tier,
-                discovered_at=cand.published_at, e_score=e_score, **topic_kwargs)
+                discovered_at=cand.published_at, e_score=e_score,
+                **topic_kwargs, **extra_kwargs)
             if entry_id is None:
                 summary["counters"]["deduped"] += 1     # URL 已在库：跨巡检去重
-                return
+                summary["counters"]["existing_url_hits"] += 1
+                touch = getattr(self.store, "touch_feed_entry", None)
+                if callable(touch):
+                    try:
+                        touch(cand.url, seen_at=now, scan_id=summary.get("scan_id"))
+                    except Exception:  # noqa: BLE001  触达记账失败不改变去重结果
+                        pass
+                return False
         summary["counters"]["candidates"] += 1
+        summary["counters"]["new_candidates"] += 1
 
-        # 阶段一：本地初扫（零 LLM）+ 深查门槛
-        from mylocalai.rumor.patterns import scan_markers
-        markers = scan_markers(f"{cand.title}\n{cand.snippet}")
         hot = e_score is not None and e_score >= screen_e
         needs_deep = hot or bool(markers.get("risk_hits"))
 
@@ -541,7 +663,13 @@ class PlatformRunner:
         status = "screened"
         deep_status = "not_triggered"
         deep_reason = "below_threshold"
+        # deep_trigger 独立于结果：记录"为什么进入深查"（marker_triggered /
+        # heat_threshold_met）；未触发为空串。预算/截止耗尽时 deep_status/
+        # deep_reason 照旧反映未执行原因，deep_trigger 仍说明门槛曾触发。
+        deep_trigger = ""
         if needs_deep:
+            deep_trigger = ("marker_triggered" if markers.get("risk_hits")
+                            else "heat_threshold_met")
             # 深查会发起检索/LLM 外发：开跑前再核验一次实时授权（BUG-04）。
             if not self._external_authorized_now():
                 raise _ExternalProcessingRevoked()
@@ -552,9 +680,8 @@ class PlatformRunner:
                 deep_status = "deadline_exhausted"
                 deep_reason = "deadline_exhausted"
             else:
-                trigger_reason = "marker_triggered" if markers.get("risk_hits") else "heat_threshold_met"
                 status, rumor, deep_status, deep_reason = self._deep_verify(
-                    cand, summary, state, domain, trigger_reason, markers,
+                    cand, summary, state, domain, deep_trigger, markers,
                     cancel_check)
             if deep_status in ("degraded", "deadline_exhausted"):
                 _record_failure(summary, "verification", deep_reason or deep_status,
@@ -562,19 +689,39 @@ class PlatformRunner:
 
         risk = assess_spread_risk(
             heat=e_score if e_score is not None else 0.0,
-            growth=growth, breadth=breadth,
+            # signed_change 无上界：E 较上轮翻倍以上时 (new-old)/old > 1，
+            # 而 risk 只收 [-1,1]（超出会抛 ValueError）。传 risk 前夹取，
+            # None（无基准）保持 None；queries[].growth 仍用未夹取的原始值展示。
+            growth=_clamp_growth(growth), breadth=breadth,
             rumor=rumor, rules=self.rules)
 
+        verdict = rumor or {}
+        dossier_id = verdict.get("dossier_id")
+        marker_points = markers.get("marker_points", 0)
         entry = {"query_id": query_id, "title": cand.title, "url": cand.url,
+                 "snippet": cand.snippet or "",
                  "domain": cand.domain, "domain_tier": cand.domain_tier,
+                 "source_tier": cand.domain_tier,
                  "topic_domain": domain, "topic_domain_source": domain_source,
-                 "discovered_at": cand.published_at, "e_score": e_score,
+                 "discovered_at": cand.published_at,
+                 "published_at": cand.published_at,
+                 "first_seen_at": now, "seen_count": 1, "is_new_this_scan": True,
+                 "e_score": e_score,
                  "e_prev": e_prev, "risk_level": risk["level"],
-                 "risk_reasons": risk["reasons"], "status": status,
+                 "risk_reasons": risk["reasons"],
+                 "spread_risk_score": risk["score"],
+                 "spread_risk_factors": risk["factors"],
+                 "status": status,
                  "deep_status": deep_status, "deep_reason": deep_reason,
-                 "verdict_label": (rumor or {}).get("label", ""),
-                 "risk_score": (rumor or {}).get("risk_score"),
-                 "dossier_id": None, "markers": markers.get("marker_points", 0)}
+                 "deep_trigger": deep_trigger,
+                 "verdict_label": verdict.get("label", ""),
+                 "verdict_confidence": verdict.get("confidence") or "",
+                 "has_factual_claim": verdict.get("has_factual_claim"),
+                 "verdict_basis": verdict.get("claim_basis") or "",
+                 "risk_score": verdict.get("risk_score"),
+                 "dossier_id": dossier_id,
+                 "markers": marker_points,
+                 "marker_hits": list((markers.get("risk_hits") or {}).keys())}
         if persist and entry_id is not None:
             self.store.update_feed_entry(
                 entry_id, status=status, risk_level=risk["level"],
@@ -582,9 +729,15 @@ class PlatformRunner:
                 verdict_label=entry["verdict_label"],
                 risk_score=entry["risk_score"], e_prev=e_prev,
                 topic_domain=domain, topic_domain_source=domain_source,
-                deep_status=deep_status, deep_reason=deep_reason)
+                deep_status=deep_status, deep_reason=deep_reason,
+                dossier_id=dossier_id, deep_trigger=deep_trigger,
+                verdict_confidence=entry["verdict_confidence"],
+                verdict_basis=entry["verdict_basis"],
+                has_factual_claim=entry["has_factual_claim"],
+                marker_points=marker_points)
             entry["id"] = entry_id
         summary["entries"].append(entry)
+        return True
 
     def _deep_verify(self, cand: FeedCandidate, summary: Dict[str, Any],
                       state: Dict[str, int], domain: str = "",
@@ -669,8 +822,22 @@ class PlatformRunner:
         else:
             deep_status = "degraded" if degraded else "completed"
             deep_reason = "analysis_degraded" if degraded else trigger_reason
-        return "verified", {"label": str(result.get("label") or ""),
-                            "risk_score": result.get("risk_score")}, deep_status, deep_reason
+        # rumor 元数据随结果回传：risk 用它计 rumor 因素；_process_candidate 把
+        # verdict 置信度/依据/是否有可核实陈述/建档 id 回写条目与表。
+        has_claim = result.get("has_factual_claim")
+        if not isinstance(has_claim, bool):
+            has_claim = None
+        raw_degraded = result.get("degraded_components")
+        rumor = {"label": str(result.get("label") or ""),
+                 "risk_score": result.get("risk_score"),
+                 "confidence": str(result.get("confidence") or ""),
+                 "has_factual_claim": has_claim,
+                 "claim_basis": str(result.get("claim_basis") or ""),
+                 "degraded_components": (list(raw_degraded)
+                                         if isinstance(raw_degraded, (list, tuple, set))
+                                         else []),
+                 "dossier_id": dossier_id}
+        return "verified", rumor, deep_status, deep_reason
 
     def _build_report(self, summary: Dict[str, Any], scan_id: Optional[int],
                       persist: bool,
@@ -717,16 +884,21 @@ class PlatformRunner:
                 except (TypeError, ValueError):
                     scope_s = 0.0
             from mylocalai.llm import llm_cache
+            build_kwargs: Dict[str, Any] = dict(
+                scan_id=scan_id,
+                scan_status=summary["status"],
+                entries=summary.get("entries") or [],
+                queries=summary.get("queries") or [],
+                counters=summary.get("counters") or {},
+                warnings=summary.get("warnings") or [],
+                prev_scan=prev_scan,
+                cancel_check=cancel_check)
+            # W2 build 新增 failures（阶段错误码聚合）；W2 未落盘/旧桩的
+            # build 不接受该参数时退回旧调用，报告阶段兼容过渡。
+            if _accepts_kwarg(report_skill.build, "failures"):
+                build_kwargs["failures"] = summary.get("failures") or []
             with llm_cache.deadline_scope(scope_s if scope_s > 0 else None):
-                report = report_skill.build(
-                    scan_id=scan_id,
-                    scan_status=summary["status"],
-                    entries=summary.get("entries") or [],
-                    queries=summary.get("queries") or [],
-                    counters=summary.get("counters") or {},
-                    warnings=summary.get("warnings") or [],
-                    prev_scan=prev_scan,
-                    cancel_check=cancel_check)
+                report = report_skill.build(**build_kwargs)
         except Exception:  # noqa: BLE001  报告是增益面：绝不炸 scan
             summary["warnings"].append("巡检报告生成失败（report_error）")
             return None
@@ -785,6 +957,56 @@ def _nonnegative_float(value: Any, default: float) -> float:
     except (TypeError, ValueError):
         return float(default)
     return out if out >= 0 else float(default)
+
+
+def _finite_number(value: Any) -> Optional[float]:
+    """有限实数转换；None/bool/非数值/NaN/Inf → None（不把坏值当 0）。"""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        out = float(value)
+    except (TypeError, ValueError):
+        return None
+    import math
+    return out if math.isfinite(out) else None
+
+
+def _clamp_growth(growth: Optional[float]) -> Optional[float]:
+    """传给 risk 的 growth：None 保持 None；有符号小数夹取到 [-1, 1]。
+
+    signed_change 的数学值可超出 [-1,1]（如 E 30→80 得 1.6667），risk 的
+    输入校验只接受 [-1,1]；夹取只影响 risk 的增速因素/文案，不影响
+    queries[].growth 的原始有符号百分比（展示用）。非有限/非法值退 None。
+    """
+    value = _finite_number(growth)
+    if value is None:
+        return None
+    return max(-1.0, min(1.0, value))
+
+
+def _signature_params(func: Any) -> Dict[str, Any]:
+    """取可调用对象的签名参数表；内建/不可检查对象返回空表（保守）。"""
+    try:
+        import inspect
+        return dict(inspect.signature(func).parameters)
+    except (AttributeError, TypeError, ValueError):
+        return {}
+
+
+def _accepts_kwarg(func: Any, name: str) -> bool:
+    """func 是否显式接受 name（或带 **kwargs）——可选参数透传用。"""
+    import inspect
+    params = _signature_params(func)
+    if name in params:
+        return True
+    return any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
+def _supported_kwargs(func: Any, extras: Dict[str, Any]) -> Dict[str, Any]:
+    """只保留 func 签名里**显式声明**的字段：W5 新字段落盘后自动透传；
+    只有 **extra 的老签名/旧桩不会被新字段污染（旧行为契约不变）。"""
+    params = _signature_params(func)
+    return {key: value for key, value in extras.items() if key in params}
 
 
 def _deadline_expired(state: Dict[str, Any]) -> bool:
@@ -861,12 +1083,36 @@ def _deadline_left() -> float:
         return 0.0
 
 
-def _breadth_stats(cands: List[FeedCandidate]) -> Dict[str, int]:
-    """覆盖面统计：独立条目数 + 官方/权威媒体档计数（risk 的 breadth 因素）。"""
+def _breadth_stats(cands: List[FeedCandidate]) -> Dict[str, Any]:
+    """覆盖面统计：条目数 + 去重域名数 + 各档计数 + 官方/权威媒体档计数。
+
+    - distinct_hosts：从 URL 取 hostname 小写去重，解析失败退回 cand.domain；
+      W4 risk 的 breadth 因素按 distinct_hosts（缺失才退回 total）计分。
+    - tier_counts：按 domain_tier 原样计数（展示用，不参与分数）。
+    - official=OFFICIAL_TIERS 计数；reliable=official+TIER_MEDIA 计数（仅展示）。
+    """
+    from urllib.parse import urlparse
+
     from mylocalai.retrieval.sources import OFFICIAL_TIERS, TIER_MEDIA
     official = sum(1 for c in cands if c.domain_tier in OFFICIAL_TIERS)
     media = sum(1 for c in cands if c.domain_tier == TIER_MEDIA)
-    return {"total": len(cands), "official": official, "reliable": official + media}
+    hosts = set()
+    tier_counts: Dict[str, int] = {}
+    for cand in cands:
+        host = ""
+        try:
+            host = (urlparse(str(cand.url or "")).hostname or "").lower()
+        except Exception:  # noqa: BLE001  URL 解析失败退回 domain
+            host = ""
+        if not host:
+            host = str(cand.domain or "").lower()
+        if host:
+            hosts.add(host)
+        tier = str(cand.domain_tier or "")
+        tier_counts[tier] = tier_counts.get(tier, 0) + 1
+    return {"total": len(cands), "official": official,
+            "reliable": official + media,
+            "distinct_hosts": len(hosts), "tier_counts": tier_counts}
 
 
 def _heat_detail_for_dossier(result: Dict[str, Any]) -> Optional[Dict[str, Any]]:

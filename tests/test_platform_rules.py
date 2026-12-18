@@ -43,9 +43,32 @@ class TestDefaults(unittest.TestCase):
         self.assertEqual(loaded["scan_interval_s"], 900)
         self.assertEqual(loaded["screen"]["heat_screen_e"], 30)
         self.assertEqual(loaded["deep_verify"]["max_per_scan"], 3)
+        self.assertEqual(loaded["deep_verify"]["deadline_s"], 180)
+        self.assertEqual(loaded["risk"]["breadth_full_sources"], 8)
         self.assertEqual(loaded["risk"]["levels"]["urgent"], 80)
+        self.assertEqual(loaded["report"], {
+            "enabled": True, "max_llm_calls": 1, "max_entries": 20,
+            "max_chars_per_entry": 300, "deadline_s": 180, "max_tokens": 16000,
+            "max_parse_retries": 1,
+        })
         self.assertEqual(loaded["watch_queries"], [])
         self.assertEqual(loaded["rss_sources"], [])
+        # 整份规则逐键同值（json 文件与内置默认不得漂移）
+        self.assertEqual(loaded, json.loads(json.dumps(pr.DEFAULT_RULES)))
+
+    def test_p0p1_default_values(self):
+        """合并后标定值：报告预算/时限采用 mainline 10fe1a8（16000/180，已验证），
+        max_parse_retries、深查时限、广度满值、初筛门槛保留 P0/P1 分支取值。"""
+        d = pr.DEFAULT_RULES
+        self.assertEqual(d["screen"]["heat_screen_e"], 30)
+        self.assertEqual(d["deep_verify"]["max_per_scan"], 3)
+        self.assertEqual(d["deep_verify"]["deadline_s"], 180)
+        self.assertEqual(d["risk"]["breadth_full_sources"], 8)
+        self.assertEqual(d["report"]["max_tokens"], 16000)
+        self.assertEqual(d["report"]["deadline_s"], 180)
+        self.assertEqual(d["report"]["max_parse_retries"], 1)
+        self.assertEqual(d["report"]["max_entries"], 20)
+        self.assertEqual(d["report"]["max_chars_per_entry"], 300)
 
     def test_load_never_raises_on_missing_file(self):
         """指向不存在的路径：退内置默认 + 告警，不抛。"""
@@ -128,6 +151,51 @@ class TestBadConfig(unittest.TestCase):
         self.assertEqual(loaded["rss_sources"],
                          [{"name": "s", "url": "https://example.com/feed.xml",
                            "enabled": True}])
+
+    def test_report_overrides_are_honored(self):
+        p = self._write({"report": {"enabled": False, "max_llm_calls": 2,
+                                    "max_entries": 12, "max_chars_per_entry": 180,
+                                    "deadline_s": 45, "max_tokens": 2048,
+                                    "max_parse_retries": 0},
+                         "risk": {"breadth_full_sources": 6},
+                         "deep_verify": {"max_per_scan": 4, "deadline_s": 240}})
+        loaded, _ = pr.load_rules(str(p))
+        self.assertEqual(loaded["report"], {
+            "enabled": False, "max_llm_calls": 2, "max_entries": 12,
+            "max_chars_per_entry": 180, "deadline_s": 45, "max_tokens": 2048,
+            "max_parse_retries": 0,
+        })
+        self.assertEqual(loaded["risk"]["breadth_full_sources"], 6)
+        self.assertEqual(loaded["deep_verify"], {"max_per_scan": 4, "deadline_s": 240.0})
+
+    def test_report_max_parse_retries_validation(self):
+        # 坏类型 → 默认 1 + issue
+        p = self._write({"report": {"max_parse_retries": "two"}})
+        loaded, warnings = pr.load_rules(str(p))
+        self.assertEqual(loaded["report"]["max_parse_retries"], 1)
+        self.assertTrue(any("max_parse_retries" in w for w in warnings))
+        # 越界夹取到 [0,3] + issue
+        p = self._write({"report": {"max_parse_retries": 9}})
+        loaded, warnings = pr.load_rules(str(p))
+        self.assertEqual(loaded["report"]["max_parse_retries"], 3)
+        self.assertTrue(any("max_parse_retries" in w and "夹取" in w for w in warnings))
+        p = self._write({"report": {"max_parse_retries": -1}})
+        loaded, warnings = pr.load_rules(str(p))
+        self.assertEqual(loaded["report"]["max_parse_retries"], 0)
+        self.assertTrue(any("max_parse_retries" in w and "夹取" in w for w in warnings))
+
+    def test_report_budget_bad_types_fall_back_and_clamp(self):
+        p = self._write({"report": {"max_tokens": 99999, "deadline_s": 1,
+                                    "max_entries": "many", "max_llm_calls": 0}})
+        loaded, warnings = pr.load_rules(str(p))
+        report = loaded["report"]
+        self.assertEqual(report["max_tokens"], 32000)      # 上界夹取（mainline 10fe1a8 上界）
+        self.assertEqual(report["deadline_s"], 10)         # 下界夹取
+        self.assertEqual(report["max_entries"], 20)        # 坏类型退默认
+        self.assertEqual(report["max_llm_calls"], 1)       # 下界夹取
+        joined = " ".join(warnings)
+        for key in ("max_tokens", "deadline_s", "max_entries", "max_llm_calls"):
+            self.assertIn(key, joined)
 
 
 if __name__ == "__main__":

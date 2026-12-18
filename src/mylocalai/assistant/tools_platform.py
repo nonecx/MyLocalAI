@@ -115,28 +115,148 @@ def _as_list(value: Any) -> List[Any]:
 def _report_view(row: Dict[str, Any]) -> Dict[str, Any]:
     """报告行（store.latest_report 项）→ 卡片视图。
 
-    payload 是 platform.report.PatrolReport 的产物（代码汇总 + LLM 语言整理）；
-    本工具只转述、不改写、不补造。缺键一律兜底（坏形状不炸对话），llm_status
-    越界原样透传（前端按封闭集映射，越界如实显示原值，不猜正常状态）。
+    payload 是 platform.report.PatrolReport 的产物（计数/来源事实由代码汇总，
+    叙述总结由模型组织、失败时退化为代码兜底）；本工具只转述、不改写、不补造。
+    缺键一律兜底（坏形状不炸对话），llm_status/narrative.status 越界原样透传
+    （前端按封闭集映射，越界如实显示原值，不猜正常状态）。
     as_of 用行的 created_at（报告落库/首建时刻），与其余视图同口径。
+
+    新增字段全部 additive、旧键保留：
+      - narrative：{status, reason_code, reason_text, impact}；旧 payload 没有
+        narrative 时按行上的 llm_status 归一成同形状（reason_text 取中文口径），
+        前端只需认这一份口径；旧 llm_status 仍保留。
+      - report_schema：新报告为 2，旧 payload 兜底 1（前端据此决定兼容分支）。
+      - data_quality / notices / narrative_source / facts / recommendations：
+        新报告才有；旧 payload 缺键时给安全空值。
     """
     payload = row.get("payload")
     if not isinstance(payload, dict):
         payload = {}
     counts = payload.get("counts")
+    counts = counts if isinstance(counts, dict) else {}
+    sections = payload.get("sections")
+    sections = sections if isinstance(sections, dict) else {}
+    executive = sections.get("executive_summary")
+    executive = executive if isinstance(executive, dict) else {}
+    core = sections.get("core_information")
+    core = core if isinstance(core, dict) else {}
+    limits = sections.get("risks_limitations")
+    limits = limits if isinstance(limits, dict) else {}
+
+    raw_narrative = payload.get("narrative")
+    raw_narrative = raw_narrative if isinstance(raw_narrative, dict) else {}
+    llm_status = str(row.get("llm_status") or raw_narrative.get("status") or "")
+    if raw_narrative:
+        narrative = {
+            "status": str(raw_narrative.get("status") or llm_status),
+            "reason_code": str(raw_narrative.get("reason_code") or ""),
+            "reason_text": str(raw_narrative.get("reason_text") or ""),
+            "impact": str(raw_narrative.get("impact") or ""),
+        }
+        if not narrative["reason_text"]:
+            narrative["reason_text"] = _LLM_STATUS_TEXT.get(
+                narrative["status"], narrative["status"] or "状态未知")
+    else:
+        narrative = {
+            "status": llm_status, "reason_code": "",
+            "reason_text": _LLM_STATUS_TEXT.get(llm_status,
+                                                llm_status or "状态未知"),
+            "impact": "",
+        }
+    narrative_ok = narrative["status"] == "ok"
+
+    summary_text = str(payload.get("summary") or "").strip()
+    if not summary_text:
+        summary_text = str(executive.get("summary") or "").strip()
+        if not summary_text and not narrative_ok:
+            summary_text = str(executive.get("fallback_summary") or "").strip()
+
+    # 旧 payload 顶层 analysis 优先；新 payload 顶层缺省时由执行摘要里的
+    # 核心结论/关键发现派生（code fallback 的结论/发现不是"模型叙事"，不隐藏，
+    # 由卡片按来源标注"代码兜底"）。
+    analysis = _as_list(payload.get("analysis"))
+    if not analysis:
+        derived: List[Dict[str, Any]] = []
+        for key, label in (("core_conclusions", "核心结论"),
+                           ("key_findings", "关键发现")):
+            for item in _as_list(executive.get(key)):
+                if not isinstance(item, dict):
+                    continue
+                point = str(item.get("text") or item.get("point") or "").strip()
+                if not point:
+                    continue
+                row_view: Dict[str, Any] = {
+                    "point": point,
+                    "label": label,
+                    "entry_ids": _as_list(item.get("entry_ids")),
+                }
+                if item.get("query"):
+                    row_view["query"] = str(item.get("query"))
+                if item.get("source"):
+                    row_view["source"] = str(item.get("source"))
+                derived.append(row_view)
+        analysis = derived
+
+    recommendations: List[str] = []
+    for item in _as_list(executive.get("main_recommendations")):
+        text = str(item.get("text") or "").strip() if isinstance(item, dict) \
+            else str(item or "").strip()
+        if text:
+            recommendations.append(text)
+
+    facts: List[Dict[str, Any]] = []
+    for fact in _as_list(payload.get("facts")):
+        if isinstance(fact, dict):
+            facts.append(dict(fact))
+    if not facts:
+        for topic in _as_list(core.get("topics")):
+            if not isinstance(topic, dict):
+                continue
+            for fact in _as_list(topic.get("facts")):
+                if isinstance(fact, dict):
+                    facts.append(dict(fact))
+
+    # 顶层与 risks_limitations 两处都可能带 notices：合并去重（保序），旧 payload
+    # 两处都没有就是空列表。
+    notices: List[Any] = []
+    seen_notices = set()
+    for bucket in (_as_list(payload.get("notices")), _as_list(limits.get("notices"))):
+        for notice in bucket:
+            if isinstance(notice, dict):
+                key = (str(notice.get("code") or ""), str(notice.get("message") or ""),
+                       str(notice.get("count") or ""))
+            else:
+                key = ("", str(notice), "")
+            if key in seen_notices:
+                continue
+            seen_notices.add(key)
+            notices.append(notice)
+    data_quality = payload.get("data_quality")
+
+    report_schema = payload.get("report_schema")
     return {
         "scan_id": row.get("scan_id"),
         "title": str(row.get("title") or ""),
-        "summary": str(payload.get("summary") or ""),
-        "llm_status": str(row.get("llm_status") or ""),
+        "summary": summary_text,
+        "llm_status": llm_status,
         "status": str(row.get("status") or ""),
         "as_of": str(row.get("created_at") or ""),
-        "counts": counts if isinstance(counts, dict) else {},
+        "counts": counts,
         "topic_notes": _as_list(payload.get("topic_notes")),
-        "analysis": _as_list(payload.get("analysis")),
+        "analysis": analysis,
         "risks": str(payload.get("risks") or ""),
         "followups": _as_list(payload.get("followups")),
         "gaps": _as_list(payload.get("gaps")),
+        # ---- additive：新报告口径（旧 payload 也有归一后的 narrative） ----
+        "report_schema": report_schema if report_schema is not None else 1,
+        "narrative": narrative,
+        "narrative_source": str(payload.get("narrative_source")
+                                or executive.get("narrative_source") or ""),
+        "data_quality": data_quality if isinstance(data_quality, dict) else None,
+        "notices": notices,
+        "facts": facts,
+        "recommendations": recommendations,
+        "fallback_summary": str(executive.get("fallback_summary") or ""),
     }
 
 
@@ -183,13 +303,41 @@ def _platform_feed(ctx: Any, kind: str) -> Dict[str, Any]:
             else:
                 view = _report_view(row)
                 data = view
-                llm_text = _LLM_STATUS_TEXT.get(view["llm_status"],
-                                                view["llm_status"] or "状态未知")
+                narrative = view["narrative"] if isinstance(view.get("narrative"), dict) else {}
+                llm_status = view["llm_status"]
+                reason_text = str(narrative.get("reason_text") or "").strip() \
+                    or _LLM_STATUS_TEXT.get(llm_status, llm_status or "状态未知")
+                # 叙述总结是可选增强：未生成时只说"叙述总结未生成（原因）"，
+                # 计数/来源事实仍由代码汇总，不把模型不可用说成整张报告失败。
+                narrative_text = "已生成" if llm_status == "ok" \
+                    else f"未生成（{reason_text}）"
                 counts = view["counts"]
+                deep = counts.get("deep") if isinstance(counts.get("deep"), dict) else {}
+                if ("candidate_hits" in counts or "new_candidates" in counts
+                        or "existing_url_hits" in counts or deep):
+                    # 新口径：命中 = 新增 + 跨轮已见；深查区分执行/完成/降级/有效核查。
+                    hits = counts.get("candidate_hits", counts.get("candidates", 0))
+                    new_n = counts.get("new_candidates", counts.get("candidates", 0))
+                    existing = counts.get("existing_url_hits", counts.get("deduped", 0))
+                    executed = deep.get("executed", counts.get("verified", 0))
+                    stats = (f"话题 {counts.get('queries', 0)} · 候选命中 {hits}"
+                             f"（新增 {new_n} · 跨轮已见 {existing}）"
+                             f" · 深查执行 {executed}")
+                    deep_extra = []
+                    if deep.get("completed") is not None:
+                        deep_extra.append(f"完成 {deep.get('completed')}")
+                    if deep.get("degraded") is not None:
+                        deep_extra.append(f"降级 {deep.get('degraded')}")
+                    if deep_extra:
+                        stats += "（" + " / ".join(deep_extra) + "）"
+                    if deep.get("with_claim") is not None:
+                        stats += f" · 有效核查 {deep.get('with_claim')}"
+                else:
+                    stats = (f"话题 {counts.get('queries', 0)}"
+                             f" · 候选 {counts.get('candidates', 0)}"
+                             f" · 深查 {counts.get('verified', 0)}")
                 digest = (f"[监测平台·巡检报告] {view['title']}"
-                          f"（LLM 整理：{llm_text}；话题 {counts.get('queries', 0)}"
-                          f" · 候选 {counts.get('candidates', 0)}"
-                          f" · 深查 {counts.get('verified', 0)}）｜{_REPORT_NOTE}")
+                          f"（叙述总结：{narrative_text}；{stats}）｜{_REPORT_NOTE}")
         else:   # kind_param 已限定封闭枚举，走到这里只可能是 scans
             rows = store.list_scan_runs(limit=_SCANS_LIMIT)
             data = [{"id": r.get("id"), "status": str(r.get("status") or ""),
