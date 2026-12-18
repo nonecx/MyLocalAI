@@ -7,7 +7,7 @@
   "max_candidates_per_query": 8,
   "screen": {
     "_comment": "初筛门槛：E 低于 heat_screen_e 且无话术特征命中的候选只登记不深查。",
-    "heat_screen_e": 30
+    "heat_screen_e": 20
   },
   "deep_verify": {
     "_comment": "深查（RumorAgent 全链路）预算：单次巡检最多深查几条、总时限多少秒。",

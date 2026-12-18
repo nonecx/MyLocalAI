@@ -39,7 +39,7 @@ DEFAULT_RULES: Dict[str, Any] = {
     "scan_deadline_s": 300,
     "max_queries_per_scan": 5,
     "max_candidates_per_query": 8,
-    "screen": {"heat_screen_e": 30},
+    "screen": {"heat_screen_e": 20},
     "deep_verify": {"max_per_scan": 3, "deadline_s": 180},
     "dedup": {"fingerprint_threshold": 0.72},
     "risk": {

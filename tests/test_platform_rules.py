@@ -41,7 +41,7 @@ class TestDefaults(unittest.TestCase):
         self.assertEqual(warnings, [])
         self.assertFalse(loaded["enabled"])
         self.assertEqual(loaded["scan_interval_s"], 900)
-        self.assertEqual(loaded["screen"]["heat_screen_e"], 30)
+        self.assertEqual(loaded["screen"]["heat_screen_e"], 20)
         self.assertEqual(loaded["deep_verify"]["max_per_scan"], 3)
         self.assertEqual(loaded["deep_verify"]["deadline_s"], 180)
         self.assertEqual(loaded["risk"]["breadth_full_sources"], 8)
@@ -60,7 +60,7 @@ class TestDefaults(unittest.TestCase):
         """合并后标定值：报告预算 100000 / 时限 600s（10 分钟），
         max_parse_retries、深查时限、广度满值、初筛门槛保留 P0/P1 分支取值。"""
         d = pr.DEFAULT_RULES
-        self.assertEqual(d["screen"]["heat_screen_e"], 30)
+        self.assertEqual(d["screen"]["heat_screen_e"], 20)
         self.assertEqual(d["deep_verify"]["max_per_scan"], 3)
         self.assertEqual(d["deep_verify"]["deadline_s"], 180)
         self.assertEqual(d["risk"]["breadth_full_sources"], 8)
