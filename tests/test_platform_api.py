@@ -676,15 +676,17 @@ class TestPlatformFrontendConsistency(unittest.TestCase):
         self.assertIn("loadReport", self.js)
         self.assertIn("renderReport", self.js)
         self.assertIn("reportLoadFailed", self.js)
-        # 七路并行（含信息源与巡检报告）：refreshAll 的 Promise.all 里七个
-        # 加载器一个不少
+        # 状态先取，报告随后按 last_scan.scan_id 精确加载，避免混入其它轮次。
         block = re.search(r"async function refreshAll\(\)\s*\{(.*?)\n  \}", self.js, re.S)
         self.assertIsNotNone(block, "platform.js 里找不到 refreshAll")
         for loader in ("loadStatus()", "loadWarnings()", "loadWatch()",
-                       "loadFeed()", "loadScans()", "loadSources()",
-                       "loadReport()"):
+                       "loadFeed()", "loadScans()", "loadSources()"):
             self.assertIn(loader, block.group(1),
                           f"refreshAll 的并行加载少了 {loader}（单路失败静默）")
+        self.assertIn("loadReport(scanId)", block.group(1))
+        self.assertIn("status.last_scan.scan_id", block.group(1))
+        self.assertIn("${PLATFORM_API.reports}/${encodeURIComponent(scanId)}", self.js)
+        self.assertIn("resp.status === 404", self.js)
         self.assertIn("Promise.all(", block.group(1))
 
     def test_topic_feed_and_six_section_report_renderer_wired(self):

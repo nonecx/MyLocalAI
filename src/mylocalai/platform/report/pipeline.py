@@ -639,6 +639,17 @@ class PatrolReport:
         scan_status_v = str(scan_status or "").strip()
         entries_s = _sanitize_entries(entries, errors)
         queries_s = _sanitize_queries(queries, errors)
+        known_query_ids = {_qkey(query.get("id")) for query in queries_s}
+        scoped_entries = [entry for entry in entries_s
+                          if _qkey(entry.get("query_id")) in known_query_ids]
+        excluded_entries = len(entries_s) - len(scoped_entries)
+        if excluded_entries:
+            # Keep diagnostics structural and count-only: query ids and entry fields
+            # may contain external text and must not be copied into errors or gaps.
+            errors.append({"stage": "report", "category": "entry_unknown_query",
+                           "detail": f"{excluded_entries} 条目引用了当前清单外的话题，已排除"})
+            gaps.append(f"{excluded_entries} 条目因话题归属不在当前清单中已排除")
+        entries_s = scoped_entries
         counters_s = _sanitize_counters(counters, errors)
         prev_s = _sanitize_prev_scan(prev_scan, errors)
         warn_list = _sanitize_warnings(warnings, errors)
