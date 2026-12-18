@@ -197,7 +197,7 @@ GOOD_LLM = {
 }
 
 
-class _Scan31Asserts(unittest.TestCase):
+class _Scan31Asserts:
     """两路（截断 fallback / 正常 JSON）都成立的代码汇总契约。"""
 
     payload: dict = {}
@@ -395,14 +395,10 @@ class _Scan31Asserts(unittest.TestCase):
         self.assertEqual(by_code["deep_degraded"]["entry_ids"], [89])
         self.assertEqual(by_code["deep_coverage_gap"]["count"], 6)
         self.assertEqual(by_code["deep_coverage_gap"]["severity"], "info")
-        # 叙述未生成是 info（不是 warning），并带原因
-        self.assertEqual(by_code["narrative_unavailable"]["severity"], "info")
-        self.assertEqual(by_code["narrative_unavailable"]["count"], 1)
-        self.assertIn("叙述总结未生成（", by_code["narrative_unavailable"]["message"])
         self.assertEqual(self.payload["sections"]["risks_limitations"]["notices"], notices)
 
 
-class TestScan31TruncatedFallback(_Scan31Asserts):
+class TestScan31TruncatedFallback(_Scan31Asserts, unittest.TestCase):
     """LLM 返回 finish_reason=length 截断错误：unavailable + 重试 1 次 + 代码兜底。"""
 
     @classmethod
@@ -452,6 +448,14 @@ class TestScan31TruncatedFallback(_Scan31Asserts):
                          "code_fallback")
         self.assertEqual(payload["sections"]["risks_limitations"]["narrative"],
                          payload["narrative"])
+        # 叙述未生成是 info（不是 warning），并带原因
+        notice = next(n for n in payload["notices"]
+                      if n["code"] == "narrative_unavailable")
+        self.assertEqual(notice["severity"], "info")
+        self.assertEqual(notice["count"], 1)
+        self.assertEqual(notice["stage"], "report")
+        self.assertIn("叙述总结未生成（模型输出被截断", notice["message"])
+        self.assertIn("计数与来源事实为代码汇总，仍有效", notice["message"])
 
     def test_fallback_core_conclusions_and_key_findings(self):
         executive = self.payload["sections"]["executive_summary"]
@@ -526,7 +530,7 @@ class TestScan31TruncatedFallback(_Scan31Asserts):
         self.assertEqual(self.payload["risks"], "")
 
 
-class TestScan31NormalJSON(_Scan31Asserts):
+class TestScan31NormalJSON(_Scan31Asserts, unittest.TestCase):
     """LLM 返回正常 JSON：叙述字段用 llm 原文并标 source="llm"，代码事实不变。"""
 
     @classmethod
@@ -550,10 +554,11 @@ class TestScan31NormalJSON(_Scan31Asserts):
         self.assertEqual(payload["followups"], GOOD_LLM["followups"])
         self.assertEqual(payload["errors"], [])
         self.assertEqual(payload["gaps"], ["本轮有 2 次降级"])
-        notice = next(n for n in payload["notices"]
-                      if n["code"] == "narrative_unavailable")
-        self.assertEqual(notice["severity"], "info")
-        self.assertIn("模型叙述已生成", notice["message"])
+        # 叙述成功生成 → 不产生 narrative_unavailable 提示（只有真实降级/缺口提示）
+        codes = [n["code"] for n in payload["notices"]]
+        self.assertNotIn("narrative_unavailable", codes)
+        self.assertEqual(codes, ["source_degraded", "deep_degraded",
+                                 "deep_coverage_gap"])
 
     def test_llm_items_marked_source_llm(self):
         payload = self.payload
