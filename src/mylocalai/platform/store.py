@@ -99,6 +99,18 @@ def _dump(value: Any) -> str:
     return json.dumps(value if value is not None else [], ensure_ascii=False)
 
 
+def _claim_flag(value: Any) -> Optional[int]:
+    """has_factual_claim 归一：None 保持 NULL（历史未知/未判定）；其余落 0/1。"""
+    if value is None:
+        return None
+    if isinstance(value, str):
+        v = value.strip().lower()
+        if not v:
+            return None
+        return 1 if v in ("1", "true", "yes") else 0
+    return 1 if bool(value) else 0
+
+
 class PlatformStore:
     """平台域三表读写门面。线程安全：内部一把写锁 + 独立连接（WAL 单写者）。"""
 
@@ -340,30 +352,60 @@ class PlatformStore:
                        deep_status: str = "not_triggered",
                        deep_reason: str = "below_threshold",
                        scan_id: Optional[int] = None,
-                       result_expires_at: Optional[str] = None) -> Optional[int]:
+                       result_expires_at: Optional[str] = None,
+                       published_at: str = "", first_seen_at: str = "",
+                       last_seen_at: str = "", seen_count: int = 1,
+                       last_scan_id: Optional[int] = None,
+                       deep_trigger: str = "",
+                       verdict_confidence: str = "",
+                       has_factual_claim: Optional[int] = None,
+                       verdict_basis: str = "",
+                       marker_points: int = 0) -> Optional[int]:
         """写入信息流条目；URL 已存在返回 None（去重第一道闸，调用方按 deduped 处理）。
 
         domain 是 v6 起就有的 **URL 主机域**（runner 传 cand.domain，展示用）；
         topic_domain/topic_domain_source 是 v7 新增的**信息流领域**及其来源。
         status 以及 deep_status/deep_reason 均有各自封闭集合。深查字段不接受任意文本，
         避免模型错误、URL、密钥或提示词进入数据库。
+
+        v15 时间/存量/深查结论字段（全部 additive）：
+          - published_at 原文发布时间，未知时回退 discovered_at（不拿入库时间冒充）；
+          - first_seen_at 首次收录时间，缺省用本次入库时刻；last_seen_at 最近命中时间，
+            缺省回退 first_seen_at；seen_count 至少为 1；
+          - last_scan_id 最近命中轮次，未显式给出时回退 scan_id（新条目即本轮命中）；
+          - deep_trigger 触发原因与 deep_reason（结果原因）分列；
+          - verdict_confidence / verdict_basis 原样存文本，has_factual_claim 归一为
+            NULL/0/1（None=未判定），marker_points 存整数计分（缺省 0）。
         """
         if status not in FEED_STATUSES:
             raise ValueError(f"feed 状态非法: {status}")
         _validate_deep_fields(deep_status, deep_reason)
+        now = _now()
+        first = str(first_seen_at or "") or now
+        last = str(last_seen_at or "") or first
+        published = str(published_at or "") or str(discovered_at or "")
+        seen = max(1, int(seen_count or 1))
+        last_scan = scan_id if last_scan_id is None else last_scan_id
         with self._lock, self._conn:
             try:
                 cur = self._conn.execute(
                     "INSERT INTO feed_entries (query_id, scan_id, title, url, snippet,"
                     " domain, domain_tier, topic_domain, topic_domain_source,"
                     " discovered_at, e_score, status, deep_status, deep_reason,"
-                    " result_expires_at, created_at)"
-                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    " result_expires_at, created_at, published_at, first_seen_at,"
+                    " last_seen_at, seen_count, last_scan_id, deep_trigger,"
+                    " verdict_confidence, has_factual_claim, verdict_basis,"
+                    " marker_points)"
+                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,"
+                    " ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (int(query_id), scan_id, str(title or "")[:200], str(url or ""),
                      str(snippet or "")[:2000], str(domain or ""), str(domain_tier or ""),
                      str(topic_domain or ""), str(topic_domain_source or ""),
                      str(discovered_at or ""), e_score, status, deep_status, deep_reason,
-                     result_expires_at, _now()))
+                     result_expires_at, now, published, first, last, seen, last_scan,
+                     str(deep_trigger or ""), str(verdict_confidence or ""),
+                     _claim_flag(has_factual_claim), str(verdict_basis or ""),
+                     int(marker_points or 0)))
             except sqlite3.IntegrityError as exc:
                 if "foreign key" in str(exc).lower():
                     raise                   # 外键冲突不是去重：上层按降级处理
@@ -372,14 +414,16 @@ class PlatformStore:
 
     def update_feed_entry(self, entry_id: int, **fields: Any) -> bool:
         """更新条目；仅白名单字段可写，其他键忽略（防任意列注入）。"""
-        allowed = {"dossier_id", "verdict_label", "risk_score", "risk_level",
+        columns = ("dossier_id", "verdict_label", "risk_score", "risk_level",
                    "risk_reasons", "e_prev", "status", "topic_domain",
-                   "topic_domain_source", "deep_status", "deep_reason"}
+                   "topic_domain_source", "deep_status", "deep_reason",
+                   "published_at", "first_seen_at", "last_seen_at", "seen_count",
+                   "last_scan_id", "deep_trigger", "verdict_confidence",
+                   "has_factual_claim", "verdict_basis", "marker_points")
+        allowed = set(columns)
         sets: List[str] = []
         args: List[Any] = []
-        for key in ("dossier_id", "verdict_label", "risk_score", "risk_level",
-                    "risk_reasons", "e_prev", "status", "topic_domain",
-                    "topic_domain_source", "deep_status", "deep_reason"):
+        for key in columns:
             if key not in fields or key not in allowed:
                 continue
             value = fields[key]
@@ -401,6 +445,19 @@ class PlatformStore:
                     raise ValueError(f"深查原因非法: {value}")
                 sets.append("deep_reason = ?")
                 args.append(value)
+            elif key == "has_factual_claim":
+                sets.append("has_factual_claim = ?")
+                args.append(_claim_flag(value))
+            elif key == "seen_count":
+                sets.append("seen_count = ?")
+                args.append(max(1, int(value or 1)))
+            elif key == "marker_points":
+                sets.append("marker_points = ?")
+                args.append(int(value or 0))
+            elif key in ("published_at", "first_seen_at", "last_seen_at",
+                         "deep_trigger", "verdict_confidence", "verdict_basis"):
+                sets.append(f"{key} = ?")
+                args.append(str(value or ""))
             else:
                 sets.append(f"{key} = ?")
                 args.append(value)
@@ -455,11 +512,47 @@ class PlatformStore:
 
     def latest_e_for_query(self, query_id: int) -> Optional[float]:
         """同监控词最近一次记录的热度 E（环比基准）；从无记录返回 None。"""
+        rec = self.latest_e_record_for_query(query_id)
+        return rec["e_score"] if rec else None
+
+    def latest_e_record_for_query(self, query_id: int) -> Optional[Dict[str, Any]]:
+        """同监控词最近一条 e_score 非空记录的基准信息；无记录返回 None。
+
+        返回 ``{"e_score", "entry_id", "created_at", "scan_id"}``：runner 用
+        e_score 算环比增速，用 entry_id/created_at/scan_id 把"基准是哪一轮、
+        哪一条、何时"如实写进报告（旧库 scan_id 可为 None=历史未知）。
+        与 latest_e_for_query 同口径：按 id 倒序取第一条（自增 id 即落库先后）。
+        """
         with self._lock:
             row = self._conn.execute(
-                "SELECT e_score FROM feed_entries WHERE query_id = ?"
+                "SELECT id, e_score, created_at, scan_id FROM feed_entries WHERE query_id = ?"
                 " AND e_score IS NOT NULL ORDER BY id DESC LIMIT 1", (int(query_id),)).fetchone()
-        return float(row["e_score"]) if row else None
+        if row is None:
+            return None
+        return {"e_score": float(row["e_score"]),
+                "entry_id": int(row["id"]),
+                "created_at": row["created_at"],
+                "scan_id": row["scan_id"]}
+
+    def touch_feed_entry(self, url: str, *, seen_at: str,
+                         scan_id: Optional[int]) -> Optional[int]:
+        """重复 URL 再次命中：按原始 url 定位条目，更新 last_seen_at / seen_count+1
+        / last_scan_id，返回条目 id；url 不存在返回 None（不新建行）。
+
+        只动"最近命中"三列，不改 first_seen_at/published_at/discovered_at/created_at
+        ——首次收录与原文发布时间是历史事实，重复命中不重写。seen_count 原子自增
+        （SQL 表达式而非读改写），单写锁内完成。
+        """
+        when = str(seen_at or "") or _now()
+        with self._lock, self._conn:
+            row = self._conn.execute(
+                "SELECT id FROM feed_entries WHERE url = ?", (str(url or ""),)).fetchone()
+            if row is None:
+                return None
+            cur = self._conn.execute(
+                "UPDATE feed_entries SET last_seen_at = ?, seen_count = seen_count + 1,"
+                " last_scan_id = ? WHERE id = ?", (when, scan_id, int(row["id"])))
+            return int(row["id"]) if cur.rowcount > 0 else None
 
     def purge_expired_feed(self, *, now: Optional[str] = None) -> int:
         """清理过期的 feed 条目（results 类别）；返回删除行数。幂等。"""

@@ -47,7 +47,7 @@
 │   │   ├── attn_rules.json / deep_read_rules.json / society_issues.json / prompts.json
 │   │   └── README.md           关注度、现象判读与深读的完整说明（公式、形态、触发、护栏、隔离）
 │   ├── dossier/                档案库（SQLite 单文件 + WAL）
-│   │   ├── store.py            连接工厂、schema_version 顺序迁移（v4 指纹表+话术标记表、v6 Profile 工作区、v7 材料批次、v8 监测订阅、v9 编排 plan/三轴列、v10 监测平台三表、v11 平台信息源与领域列、v12 巡检报告 scan_reports、v13 平台观测字段、v14 轮次成本 turn_costs + 批次原文到期列；双重判定 = 版本账本 + schema 实态核对，重编号/半途中断自愈补跑、UPDATE 回填不重放）、档案域七表 + 会话域三表 + 批次两表 + 轮次成本表
+│   │   ├── store.py            连接工厂、schema_version 顺序迁移（v4 指纹表+话术标记表、v6 Profile 工作区、v7 材料批次、v8 监测订阅、v9 编排 plan/三轴列、v10 监测平台三表、v11 平台信息源与领域列、v12 巡检报告 scan_reports、v13 平台观测字段、v14 轮次成本 turn_costs + 批次原文到期列、v15 平台信息流时间/存量/深查结论列；双重判定 = 版本账本 + schema 实态核对，重编号/半途中断自愈补跑、UPDATE 回填不重放）、档案域七表 + 会话域三表 + 批次两表 + 轮次成本表
 │   │   ├── profiles.py         Profile 工作区（多档案数据分家 + 角色，v6）
 │   │   ├── batches.py          材料批次存储（v7）
 │   │   ├── batch_summary.py    批次汇总纯函数（零 LLM，永不抛）
@@ -92,8 +92,9 @@
 │   │   ├── runner.py             两阶段巡检编排（发现 → 初筛 → 深查 → 风险 → 落库 → 报告）
 │   │   ├── report/               巡检报告技能（pipeline.py 三段式 + SKILL.md；LLM 只做语言组织与逻辑判断，不判真假）
 │   │   ├── sources.py            检索源与用户自建 RSS/页面源（候选归一化去重）
-│   │   ├── candidates.py         候选归一化/去重/热度输入（title_similarity 复用 dossier.store）
-│   │   ├── heat.py / risk.py     热度估计纯函数 / 传播风险分级纯函数（大模型不参与打分）
+│   │   ├── candidates.py         候选归一化/去重/热度输入（批内 URL 键只剥跟踪参数、保留身份参数；title_similarity 复用 dossier.store）
+│   │   ├── events.py             确定性事件聚类（rule_v1：同话题/阶段/时间窗 + 标题 2-gram/指纹；资料页/聚合页单列）
+│   │   ├── heat.py / risk.py     热度估计纯函数（有符号环比/五态增长状态）/ 传播风险分级纯函数（大模型不参与打分）
 │   │   ├── domains.py            监控词与信息流领域（JSON 可配，代码不写死领域名）
 │   │   ├── rules.py / scheduler.py / __main__.py  规则外置 / 巡检调度 / CLI 入口（python -m mylocalai.platform）
 │   │   └── platform_domains.json / platform_rules.json  领域表与预算开关——改这里而非改代码
@@ -1189,7 +1190,7 @@ E 分首末差，不外推）。
   测试：`tests.test_insights_api`（端点 + 前后端自洽）、`tests.test_insights`、
   `tests.test_source_profile_lift`。
 
-## 监测平台（2026-11-20 起；schema v10–v14）
+## 监测平台（2026-11-20 起；schema v10–v15）
 
 后台按监控词**自动发现**热门信息 → 本地初筛（零 LLM）→ 对过门槛候选联网深查 →
 **纯函数推导传播风险** → 平台页分级展示与预警；一轮巡检收尾再生成一份结构化
@@ -1226,7 +1227,11 @@ CLI + 计划任务是另一通道），隐私 fail-closed（外部检索未授�
 `completed`；平台页徽章与展开详情依服务端状态和原因码显示，不自行计算触发阈值。
 新巡检记录由服务端写入实际原因；v13 迁移不推断旧记录历史，新增字段留空。若旧记录
 字段为空或状态未知，平台页保留原徽章并标明“历史原因未知”。具体原因码、触发口径见
-`docs/监测平台规格-2026-11-20.md` 的“信息流深查状态字段”章节。
+`docs/监测平台规格-2026-11-20.md` 的“信息流深查状态字段”章节。v15 起新写条目另透出
+`deep_trigger`（进入深查的原因：`marker_triggered` / `heat_threshold_met`，未触发为空串），
+与 `deep_reason`（结果原因）分列；同时存储原文发布时间、首次收录/最近命中时间、累计命中
+次数与 `verdict_confidence` / `has_factual_claim` / `verdict_basis` / `marker_points` 等
+字段（见下文“P0/P1 巡查修复”小节）。
 
 信息流 API 同时保留兼容的扁平 `entries`，并新增按 `query_id` 分组的 `topics` 与每条目的
 `query_text`。平台页卡片显示监控话题标签，防止多话题条目在列表中失去归属；旧 API 没有
@@ -1244,18 +1249,18 @@ CLI + 计划任务是另一通道），隐私 fail-closed（外部检索未授�
 平台报告卡按状态接口返回的最近巡检 `scan_id` 读取对应报告；该轮没有持久化报告时显示空态，
 不回退展示其它轮次的报告内容。
 
-### 巡检报告（2026-11-24，schema v12：scan_reports；当前总 schema v14）
+### 巡检报告（2026-11-24，schema v12：scan_reports；当前总 schema v15，报告 schema v2）
 
 巡检收尾（status 定稿后、`scan_runs` 落账前）由 `platform/report` 技能生成一份
 结构化六模块报告：代码汇总（计数/分布/环比，零 LLM）+ LLM 一次调用（只做语言组织与
-逻辑判断）+ 代码校验器（安全闸/截断/白名单）。条目输入按监控话题分块；报告摘要、发现、
+逻辑判断；解析失败/截断/仅思考时在同一 deadline 内最多重试一次）+ 代码校验器（安全闸/截断/白名单）。条目输入按监控话题分块；报告摘要、发现、
 事实记录与洞察均按话题归组，来源条目事实和模型观点分别呈现。**四个出口共用同一份 payload**，
 各出口只做呈现裁剪、不改写不补造：
 
 | 出口 | 入口 | 说明 |
 |---|---|---|
-| 平台页 | `#platformReport` 报告卡（按状态中的 `scan_id` 请求 `GET /api/platform/reports/{scan_id}`） | 展示六模块：标题与基本信息、结论先行的执行摘要（核心结论→关键发现→主要建议）、数据来源与范围口径、核心信息总结（关键事实/核心数据/主要变化/重点事件条目与观点分开）、分析洞察、风险与局限；摘要/发现/事实/观点/洞察按话题收栏。`llm_status≠ok` 时仍展示代码汇总、来源记录与局限并注明叙述未生成；旧 payload 回退旧渲染；加载失败与"没有报告"分开呈现 |
-| CLI | `python -m mylocalai.platform --once` | 打印六模块和话题分组，执行摘要按核心结论→关键发现→主要建议呈现；重点事件为代码按风险与 E 排序的可追溯条目，不代表事件聚类或事实核验；非 ok 仍展示代码汇总、来源记录与局限并说明叙述未生成；旧 payload 回退旧输出；`--json` 路径不变 |
+| 平台页 | `#platformReport` 报告卡（按状态中的 `scan_id` 请求 `GET /api/platform/reports/{scan_id}`） | 展示六模块：标题与基本信息、结论先行的执行摘要（核心结论→关键发现→主要建议）、数据来源与范围口径、核心信息总结（关键事实/核心数据/主要变化/事件卡与观点分开）、分析洞察、风险与局限；摘要/发现/事实/观点/洞察按话题收栏。`llm_status≠ok` 时仍展示代码兜底摘要/结论/发现/建议（标“代码兜底”）、来源记录与局限，并注明“叙述总结未生成（原因）；计数与来源事实为代码汇总，仍有效”；新增来源档位徽章与层级分布、发布跨度与首次收录分开、候选漏斗、对比句与范围变化、事件卡、通知/降级提示与深查摘要；旧 payload 回退旧渲染；加载失败与"没有报告"分开呈现 |
+| CLI | `python -m mylocalai.platform --once` | 打印六模块和话题分组，执行摘要按核心结论→关键发现→主要建议呈现；事实行带原文摘要、来源档位、发布/首次收录时间、存量命中与深查状态；事件卡按确定性事件聚类输出（阶段、成员 E id、来源、代表条、原文摘要、方法与依据），不再把事件写成按风险/E 排序的条目；非 ok 仍展示代码兜底叙述（标来源）、代码汇总、来源记录与局限，并说明叙述未生成的原因；旧 payload 回退旧输出；`--json` 路径不变 |
 | REST | `GET /api/platform/reports?limit=10`（limit 夹取 1–50，空库合法输出）、`GET /api/platform/reports/{scan_id}`（404「巡检报告不存在: {id}」） | 只读 `scan_reports`，本模块不重组、不改写 |
 | 对话 | 助手工具 `platform_feed` kind=`report`（零 LLM 只读）+ `cards.js renderPlatformReport` | 轻量卡；空库合法空卡（「暂无巡检报告」）；坏库诚实降级 |
 
@@ -1263,25 +1268,211 @@ CLI + 计划任务是另一通道），隐私 fail-closed（外部检索未授�
   人能读的报告、连起点与点之间的逻辑关系）；**真假判断不给**（命中"是真的/是假的/
   属实"等真假判定词或"证明/无疑是"等过度断言词即整条丢弃）；**打分/分级/计数/选站
   也不给**（E、环比、风险档位、深查结论全部代码算，模型只原样转述，不补数值/URL）。
-- **六模块与分话题**：payload 新增可忽略的 `sections` 字段，原 16 个顶层字段保持不变，
-  旧 API/客户端继续兼容。模块顺序为：①标题与基本信息；②执行摘要（结论先行：总体核心结论、分话题关键发现、主要建议）；
-  ③数据来源与范围口径（来源、时间/业务/样本范围、指标定义、统计口径）；④核心信息总结
-  （代码列关键事实、核心数据、主要变化与按风险/E排序的重点事件条目，LLM 观点单列）；⑤分析洞察（趋势、对比、原因、影响、问题与机会）；
-  ⑥风险与局限（缺口、样本偏差、口径限制、不确定性、后续跟踪）。数据缺失写“未提供/未统计”，
-  不由模型补造；分话题条目与引用 ID 在代码校验中分别限定。
-- **核心数据与主要变化**：第 4 模块 `core_information.topics[]` 按话题展示代码计算的 E、
-  环比、候选/深查数、最高风险档与风险分布；有上一轮基准时显示候选/深查/降级变化，
-  无基准显示“未提供上一轮基准”。E 或环比缺乏依据时写“未提供”，不把缺失值冒充为 0。
+  模型不可用时，叙述字段改由代码按同一事实口径确定性兜底（`source:"code_fallback"`），
+  不改变上述分工。
+- **六模块与分话题**：payload 新增可忽略的 `sections` 字段，原 16 个顶层字段保持兼容
+  （报告新增字段全部 additive，`report_schema: 2`；旧 payload 缺省按 1）。模块顺序为：
+  ①标题与基本信息；②执行摘要（结论先行：总体核心结论、分话题关键发现、主要建议）；
+  ③数据来源与范围口径（来源与来源档位、发布跨度/首次收录跨度/时效、业务/样本范围、指标定义、统计口径）；
+  ④核心信息总结（代码列关键事实、核心数据、主要变化、确定性事件聚类的事件卡，LLM/代码兜底观点单列）；
+  ⑤分析洞察（趋势、对比、原因、影响、问题与机会）；
+  ⑥风险与局限（缺口、通知/降级提示、深查摘要、样本偏差、口径限制、不确定性、后续跟踪）。
+  数据缺失写“未提供/未统计”，不由模型补造；分话题条目与引用 ID 在代码校验中分别限定。
+- **核心数据与主要变化**：第 4 模块 `core_information.topics[]` 按话题展示代码计算的
+  话题级热度代理 E（带 `e_scope:"topic"`、`e_basis` 与基准轮 `baseline_e/baseline_scan_id`）、
+  环比状态（`no_baseline/flat/up/down/unknown`，有符号增幅，无基准为 `null` 而非 0%）、
+  候选漏斗（命中/新增/跨轮已见）、深查执行/有效核查/深查子漏斗、最高话题级传播风险与风险分布；
+  跨轮对比由结构化 `comparison` 给出候选新增/深查执行/降级事件三项（含上轮值、差值、方向、
+  降级改善/恶化判定与范围变化提示），旧 `changes` 四键仍保留。E 或环比缺乏依据时写“未提供”，
+  不把缺失值冒充为 0。
 - **enabled 开关**：`platform_rules.json` 的 `report.enabled`（默认 `true`）——
-  `false` 时完全不调 LLM，报告只有代码汇总；`llm_status` 七态封闭集
+  `false` 时完全不调 LLM，报告只有代码汇总与代码兜底叙述；`llm_status` 七态封闭集
   （ok/disabled/unavailable/budget_exhausted/cancelled/skipped_empty/error）如实记账，
-  每种降级都有中文原因，title/summary 由代码兜底（「第 N 轮巡检报告」+ 确定性概述），
+  `narrative`（`status/reason_code/reason_text/impact/attempts`）给出细分原因与影响面；
+  每种降级都有中文原因，title/summary 与每个话题的 `topic_reports` 由代码兜底
+  （LLM 正常但个别话题缺失时也按话题字段级兜底，标 `source:"code_fallback"`），
   **绝不为有输出而编**。
 - **报告是增益面**：报告技能不可用 / LLM 失败 / 落库失败都只留 warning，巡检状态与
   返回绝不被拖累；`skipped`（未授权/无监控词）两条早退路径没有可汇总的一轮，不产报告。
 - 平台内部技能 `patrol-report`（`platform/report/SKILL.md`）**不占十三项用户能力
   枚举**、不新开对话 action；对话侧只经既有只读工具 `platform_feed` 触达。
-- 测试：`tests/test_platform_report.py`（64 例：聚合/分话题隔离/六模块与时间范围/叙述/安全闸/截断/七态降级/坏输入/payload 兼容），`tests/test_platform_scheduler.py` 覆盖 CLI 六模块输出；另有 `test_platform_store` / `test_platform_runner` / `test_platform_api` / `test_platform_tool` 的既有接线与持久化回归。
+- 测试：`tests/test_platform_report.py`（聚合/分话题隔离/六模块与时间范围/叙述/安全闸/截断/七态降级与代码兜底/深查拆分/候选漏斗/comparison/data_quality/notices/时间跨度/坏输入/payload 兼容），`tests/test_platform_scheduler.py` 覆盖 CLI 六模块输出；事件聚类见 `tests/test_platform_events.py`，URL 去重键见 `tests/test_platform_dedup.py`，v15 时间/存量字段与回填见 `tests/test_platform_time_fields.py`，LLM 完成诊断与默认关闭 reasoning 见 `tests/test_llm_json_diagnostics.py`；另有 `test_platform_heat` / `test_platform_risk` / `test_platform_rules` / `test_platform_store` / `test_platform_runner` / `test_platform_api` / `test_platform_tool` 的既有接线与持久化回归。
+
+### P0/P1 巡查修复（2026-12-18，报告 schema v2；总 schema v15）
+
+针对巡查报告“叙述一挂就空、热度/风险口径含混、候选数与深查数对不上”的问题，本批次把
+叙述可靠性、指标口径、事件视图和存储时间字段一起校正。报告仍遵守上面的分工与安全闸：
+计数/分级/来源事实由代码汇总，模型只做语言组织；新增 payload 字段全部 additive，
+旧客户端按 `report_schema` 缺省 1 兼容。
+
+**LLM 调用与诊断（截断/仅思考不再混成一句解析失败）**
+
+- `report` 默认规则：`max_tokens=3000`（原 1200）、`deadline_s=90`（原 60）、
+  `max_parse_retries=1`（新增，夹取 0–3）；`deep_verify.deadline_s` 默认 120→180；
+  `report.enabled`、`max_llm_calls=1`、`max_entries=20`、`max_chars_per_entry=300` 不变。
+- 报告默认调用 `chat_json(..., extra_params={})`，显式不发送模型注册表的 reasoning 档位；
+  `chat_json` 默认 `enable_thinking=False` 且未传 `extra_params` 时同样不应用注册表
+  reasoning 参数（传 `{}`），只有 `enable_thinking=True` 或显式 `extra_params` 才按
+  调用方/注册表发送。目标是给正文留足输出预算，避免推理把 JSON 挤到截断。
+- 解析失败/被截断/仅返回思考内容时，在同一报告 deadline 内重试一次（`max_parse_retries`）：
+  第二次的 user 末尾追加“上次输出无法解析/被截断；请只输出合法 JSON，压缩篇幅确保闭合”，
+  `narrative.attempts` 如实记尝试次数；预算耗尽、取消、HTTP/异常不重试。
+- `chat_json` 解析失败保留前缀“模型返回无法解析的JSON”，并追加完成诊断：
+  `finish_reason=length` → “（finish_reason=length，输出疑似被截断，content_len=N）”；
+  正文为空、仅返回思考内容 → “（仅返回思考内容，无正文）”。`last_completion_meta()`
+  可读线程本地最近一次真实响应的 `finish_reason/content_len/reasoning_only/usage`
+  （缓存命中、预算耗尽、HTTP 失败不产生新完成，返回空口径）；pipeline 据此把失败归因为
+  `llm_truncated/llm_reasoning_only/llm_parse_error/llm_http_error/...`。
+
+**兜底叙述与 `narrative`**
+
+- 新增顶层 `narrative`：`{status, reason_code, reason_text, impact, attempts}`；`status`
+  与 `llm_status` 同七态；`reason_code` 细分 `ok/disabled/skipped_empty/cancelled/llm_budget/
+  llm_exception/llm_truncated/llm_reasoning_only/llm_parse_error/llm_http_error/llm_unavailable`；
+  `impact` 说明“仅影响 LLM 叙述字段；计数、条目与来源事实仍为代码汇总”。
+- LLM 非 ok 时，每个话题仍产出确定性 `topic_reports`（条目 `source:"code_fallback"`）：
+  `conclusion`、`opinions`、`key_findings`（最多 3 条，`《标题》（来源域名，档位）`，带 entry_ids）、
+  `trends/comparisons/problems`（按 `growth_state`、基准轮/范围变化、覆盖率缺口生成），
+  其余维度空数组；`followups` 由未深查/降级/失败等缺口生成，名额未满时补“关注下轮热度变化”
+  等跟踪建议（最多 3 条）。
+- LLM 成功时清洗后的条目带 `source:"llm"`；若整体 ok 但某话题没有 `topic_report`，该话题
+  单独用代码兜底，不留空。`narrative_source`（顶层与 `sections.executive_summary`）
+  为 `llm` 或 `code_fallback`；`summary` 缺失时仍用确定性代码概述。
+
+**话题级 E；有符号环比与增长五态；风险计分与来源档位**
+
+- `E` 是**话题级热度代理**（不是单条文章热度，也不是内容可信度）：`topic_stats[]` 带
+  `e_basis:{x,y,z,quality,estimated}` 与 `baseline_e/baseline_scan_id`；`core_information.topics[].metrics`
+  另标 `e_scope:"topic"`（风险为 `risk_scope:"topic"`）并带 `e_basis`、`growth_state` 等
+  （runner 的 `queries[]` 另带 `baseline_at`）。
+- 环比改用有符号 `signed_change(new, old) = (new−old)/old`（old 缺失/0/非法或 new 非法 →
+  `None`，不猜 0）；`growth_state` 为封闭五态 `no_baseline/flat/up/down/unknown`，
+  报告按“暂无基准/上升/下降/持平/未知”展示。`queries[].growth` 为百分数（×100、两位小数）
+  或 `null`；报告 `growth_percent` 允许 `null`。无基准不再显示成 0%。
+- `assess_spread_risk`：`growth` 接受 `None` 或签名小数（下降为负），增速因子
+  `max(0, min(1, g))×100`——只有正向增长加分，回落/无基准记 0，不因回落抬高传播风险；
+  reasons 对应“热度环比增幅 +x%”“热度较上次回落 x%”“热度较上次持平”“无历史基准（不计增速）”。
+- 覆盖面按**去重域名数** `distinct_hosts` 计分（缺失才退回 `total`），
+  `risk.breadth_full_sources` 默认 10→8；`official` / `reliable`（官方权威档 + 权威媒体/辟谣平台档计数）
+  只进 `reasons` 展示、不进分数。reasons 不再写“独立信源”，改为
+  “相关条目 N 条（去重域名 D 个；权威及以上 R 条）”；条目仍保存 `spread_risk_score` 与
+  `spread_risk_factors`。
+- 来源档位贯穿展示：facts 带 `source_tier/tier_rank`，`scope_methodology.source_details`
+  （`domain/tier/tier_rank/entry_count/entry_ids`）与 `source_tier_counts` 给出按档位的来源明细；
+  平台页、CLI、对话报告卡以档位徽章/文本展示（官方权威、权威媒体/辟谣平台、一般门户媒体、
+  自媒体/UGC、未知来源），仅作来源画像，不参与打分，也不等于“独立信源”。
+
+**候选漏斗、URL 去重与深查口径**
+
+- 候选漏斗（`counts`/`queries[]`/`topic_stats[]`/`sample_scope` 同口径）：
+  `candidate_hits`（= `hits`，批内 URL 去重与标题指纹去重后进入本轮处理的候选数）=
+  `new_candidates`（新增落库数，旧 `counts.candidates` 保留同值）+ `existing_url_hits`
+  （跨轮 URL 已见数，旧 `counts.deduped` 保留同值）。批内 URL 重复计 `batch_url_deduped`、
+  标题指纹合并计 `fingerprint_deduped`，两者不计入命中。`topic_stats[].candidates` 改为该话题
+  新增落库数，另带 `hits/existing_url_hits`；`counts.queries` 等旧键保留。
+- `deduped` **只统计跨轮 URL**（`feed_entries.url` 唯一约束命中），不再拿它充当候选总数或
+  批内去重；重复 URL 命中时调用 `touch_feed_entry` 更新 `last_seen_at`、`seen_count+1`、
+  `last_scan_id`，不改 `first_seen_at/published_at/discovered_at/created_at`。
+- URL 去重键 `url_dedup_key`：去 fragment、host 小写、path 去尾斜杠；query 只剥**跟踪/归因
+  白名单**（`utm_*`、`share_*` 前缀，以及 `spm`、`spm_id_from`、`from`、`scene`、`fbclid`、
+  `gclid`、`msclkid`、`dclid`、`mc_cid`、`mc_eid`、`igshid` 等），`id/__biz/mid/sn/idx/page`
+  等身份参数全部保留并按 (名, 值) 排序重编码。同一文章带不带 utm 仍同键；百家号 `?id=1`
+  与 `?id=2`、不同公众号文章不再被误合并。该键只用于批内 URL 去重，跨轮仍按原始 URL 精确串。
+- 深查优先级（预算有限时先查更值得的条目）：本地话术 marker 命中优先 → 来源档位更权威
+  （`tier_rank` 小）→ 摘要更长 → 原发现顺序（稳定排序）。
+- 深查结果与触发分列：`deep_status` 仍为 `not_triggered/budget_exhausted/deadline_exhausted/
+  failed/degraded/completed`；`deep_trigger` 记进入深查的原因（`marker_triggered` /
+  `heat_threshold_met`，未触发为空串），`deep_reason` 记结果原因，互不覆盖。新条目还落
+  `verdict_confidence`、`has_factual_claim`（NULL=未判定/0/1）、`verdict_basis`、`marker_points`、
+  `dossier_id`。
+- `counts.deep` 拆分深查漏斗：`triggered/attempted/executed/completed/degraded/
+  timeout_with_label/failed/not_triggered/no_claim/valid_no_claim/unreliable_no_claim/
+  with_claim/risk_hits`。**`counts.verified` 保留旧键但等于 `deep.executed`：深查执行数**
+  （状态 `verified`、产出核查结论标签的条目，含降级/超时带标签的结论，`timeout_with_label`
+  另计）；`attempted = executed + failed`；`completed` 为无降级完成；**`with_claim` 为有效核查**
+  （无降级完成且给出四档风险结论之一：高风险/疑似/存疑/低风险；`no_claim`=“无可核实陈述”另计，
+  `valid_no_claim` 为其中完成无降级者）；`risk_hits` 为核查命中风险档的数量。话题
+  `metrics.verified` 为深查执行、`metrics.with_claim` 为有效核查并带 `deep` 子漏斗；
+  `sections.risks_limitations.deep_summary` 汇总并附中文一句。
+
+**结构化对比、数据质量、通知与事件**
+
+- `comparison`（schema 2）：`available/reason/prev_scan_id/this_scan_id/prev_status/this_status/
+  prev_queries/this_queries/scope_changed/comparable/notes/metrics{candidates,verified,degraded}`，
+  每项 `{label,this,prev,delta,direction,better,text}`。无上一轮 → `available:false,
+  reason:"no_previous_scan"`；上一轮状态非 completed/partial 或话题数为 0 →
+  `previous_not_comparable`；缺可比计数 → `previous_missing_counts`；上一轮 partial →
+  `comparable:"previous_partial"` 并保留数值（若同时范围变化则 `scope_changed` 优先）；
+  `prev_queries != this_queries` →
+  `scope_changed:true`、`comparable:"scope_changed"`，数值仍给出但注明范围变化仅供趋势参考。
+  降级事件 `delta<0` 为 `better:"good"`、`>0` 为 `bad`、持平 neutral（其余指标 neutral）；
+  `text` 为成品中文句（如“候选新增 7（上轮 4，+3；较上轮增加 3 条）”“深查执行 1（上轮 1，持平）”
+  “降级事件 2（上轮 6，较上轮减少 4 次，改善）”）。旧 `changes` 四键（含 delta）不变。
+- `data_quality`：`{status: ok|degraded|insufficient, degraded_events, by_stage, affected_entries,
+  warnings_count, coverage}`；无降级事件 → ok，有降级且有条目 → degraded，有降级但无条目 →
+  insufficient。`by_stage` 六键 `provider/deep_degraded/deep_failed/dossier/query/scan` 由
+  runner `failures` 映射：`provider`→provider、`verification+analysis_degraded`→deep_degraded、
+  其他 `verification`→deep_failed，dossier/query/scan 各归其位；缺 failures 全 0。
+  `affected_entries` 为 `deep_status` 属 degraded/deadline_exhausted 或 status=`verify_failed`
+  的条目 id（升序）；`coverage` 给候选与深查触发、执行、完成、降级、失败、未触发。
+- `notices[]`（顶层与 `sections.risks_limitations.notices`）：`{code,severity,stage,count,
+  entry_ids?,message}`；`source_degraded/deep_degraded/deep_failed/dossier_error/query_degraded`
+  为 warning（其中 `deep_degraded`/`deep_failed` 带受影响条目 `entry_ids`），
+  `deep_coverage_gap` 与 `narrative_unavailable` 为 info
+  （叙述未生成不是 warning）。`sections.risks_limitations.data_gaps` 只放纯数据缺口
+  （如时间/来源缺失），`notices` 与 `deep_summary` 各自成块；顶层 `gaps` 为兼容旧客户端
+  保留旧并集（含覆盖缺口、叙述原因与巡检告警）。
+- `events`（确定性事件聚类，`platform/events.py` 的 `cluster_events`，`method:"rule_v1"`）：
+  每事件 `{event_id, title, event_stage, time_range, entry_ids, representative_entry_id,
+  sources, entry_count, source_count, risk_level, e_score, snippet, method, reasons}`；
+  `event_id` 按簇内最小成员 id 升序编号 EV1、EV2…，`entry_ids` 按发现时间升序，
+  `representative_entry_id` 优先 `status=="verified"` → 档位更权威 → 摘要更长 → id 小；
+  `sources` 为 `{domain, tier, tier_rank, entry_id}`，`source_count` 为去重域名数；
+  `risk_level` 取簇内最高档，`e_score` 取簇内最高 E。聚类条件：同一话题、同一阶段
+  （pre 选前 / post 选后 / other，按标题锚点词判定，pre 优先）、同一年、日期差 ≤30 天
+  （`discovered_at` 前 10 位 YYYY-MM-DD），且标题 2-gram 交集 ≥2 或 `title_similarity` ≥0.72；
+  缺日期条目只按标题指纹挂靠到已有簇（不桥接两簇，因此不跨年）。
+- 资料页/聚合页不进事件：URL path 含 `/subject/` 或“摘要为空/仅日期且归一化标题 ≤8 字” →
+  `topic_hub`；标题归一化后等于查询词，或含“最新相关消息/最新消息/相关消息” → `aggregator`。
+  这些条目仍在 facts 中并带 `page_kind`，只是不参与事件聚类。顶层 `events` 与
+  `core_information.topics[].events` 同步；旧 `key_events` 在新 payload 中置空（旧 payload 兼容）；
+  `counts.event_clusters = len(events)`，`counts.event_merged_entries = Σ(entry_count−1)`。
+  聚类模块不可用或失败时记 error 且 `events=[]`，不拖垮报告。
+
+**时间字段、存量与 DB v15**
+
+- `feed_entries` v15 迁移新增：`published_at`（原文发布时间，未知留空串，绝不拿发现时间冒充；
+  旧行回填为 `discovered_at`）、`first_seen_at`（本轮首次收录，旧行回填 `created_at`）、
+  `last_seen_at`（最近命中，旧行回填 `created_at`）、`seen_count`（跨轮命中次数，旧行按 1）、
+  `last_scan_id`（最近命中轮次，旧行 NULL=历史未知）、`deep_trigger`、`verdict_confidence`、
+  `has_factual_claim`（NULL=未判定/0/1）、`verdict_basis`、`marker_points`（旧行
+  `deep_trigger/verdict_confidence/verdict_basis` 为 `''`、`has_factual_claim` 为 NULL、
+  `marker_points` 为 0，表示历史未知或未计分，不补造）。
+  迁移随 `SCHEMA_VERSION=15` 顺序入账，回填 UPDATE 只在首次入账执行且带空值守卫，重复 migrate
+  不重放、不覆盖新值。`PlatformStore.add_feed_entry/update_feed_entry` 白名单接收新列；
+  `touch_feed_entry(url, seen_at, scan_id)` 只更新 `last_seen_at/seen_count/last_scan_id`；
+  `latest_e_record_for_query(query_id)` 返回最近一条 e_score 非空记录的
+  `{e_score, entry_id, created_at, scan_id}`（旧 `latest_e_for_query` 保留）。
+- 报告时间三分：`published_at` 原文发布、`first_seen_at` 本轮首次收录、`discovered_at` 兼容保留。
+  `scope_methodology.time_range` 仍为发布跨度别名；`publication_span{basis:"published_at",
+  available, covered, total}` 仅在全部条目发布日期可解析且时区口径一致时给出起止，否则写
+  “未提供”并进 `data_gaps`；`discovery_span{basis:"first_seen_at", available, new_this_scan}`
+  单列本轮首次收录；`freshness{as_of, within_7d, within_30d, older_30d, unknown}` 按发布日期
+  距报告生成日分桶（7 天内同时计入 `within_7d` 与 `within_30d`）。facts 带
+  `published_at/first_seen_at/discovered_at/recency_bucket/is_new_this_scan/seen_count`，
+  平台页把“发布跨度”与“本轮首次收录”分开展示，不把二者混用。
+
+**平台页、CLI 与对话卡**
+
+- 三端（`platform.js`、`platform/__main__.py`、`cards.js`/`assistant/tools_platform.py`）
+  共用同一 payload、只做呈现：扫描状态中文映射；叙述未生成时保留“叙述总结未生成（原因）”
+  但继续展示代码兜底摘要/结论/发现/建议（标“代码兜底”），不把模型不可用当整卡失败；
+  来源按档位徽章/层级分布展示；发布跨度与首次收录分开；候选显示“命中 H / 新增 N / 跨轮已见 K”；
+  指标口径显示话题级 E、增长状态、深查执行/完成/降级/有效核查；facts 用原文摘要（缺失明确
+  写“未提供/来源未提供摘要”，绝不回退成风险理由）；事件卡展示阶段/成员/来源档位/代表条/可折叠摘要，
+  不再重复渲染 `key_events`（旧 payload 才兼容）；风险标“话题级传播风险”；通知与降级提示、
+  深查摘要独立成块；观点/洞察逐条标“模型/代码兜底”。旧 payload 缺新字段时回退旧渲染/旧文案，
+  报告加载 token 与 `scan_id` 绑定逻辑不变。
 
 ## 移动端快捷入口（2026-11-24，PWA 添加到桌面 + 小屏适配）
 

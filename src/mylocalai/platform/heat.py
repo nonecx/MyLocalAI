@@ -11,13 +11,19 @@
 quality="missing"、E=0，由上层按"未取到"处理，不当成"不热"。
 
 **永不抛异常**：估计失败退 {"e": 0.0, "quality": "missing", ...} + error 说明。
+
+环比口径（与 assistant/reminders 的"变化幅度"区分开）：
+  - `relative_change(new, old)` 保留兼容：无符号相对变化幅度 |new−old|/max(|new|,|old|) ∈ [0,1]；
+  - `signed_change(new, old)`：有符号环比 (new−old)/old；无旧值/旧值为 0/非法 → None；
+  - `growth_state(new, old)`：no_baseline / flat / up / down / unknown 五态，供报告与
+    前端区分"首次收录（无基准）"与"有基准的 0%"。
 """
 
 from __future__ import annotations
 
 from typing import Any, Dict, List, Optional
 
-__all__ = ["estimate_heat", "relative_change"]
+__all__ = ["estimate_heat", "relative_change", "signed_change", "growth_state"]
 
 
 def estimate_heat(query: str, results: List[Any], *,
@@ -62,3 +68,51 @@ def relative_change(new: Any, old: Any) -> float:
     if denom <= 0:
         return 0.0
     return min(1.0, abs(a - b) / denom)
+
+
+def _finite_number(value: Any) -> Optional[float]:
+    """有限实数（int/float，排除 bool/NaN/±inf/字符串等）→ float；否则 None。"""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    out = float(value)
+    if out != out or out in (float("inf"), float("-inf")):
+        return None
+    return out
+
+
+def signed_change(new: Any, old: Any) -> Optional[float]:
+    """有符号环比：(new − old) / old；无法计算 → None（不猜 0）。
+
+    - old 为 None / 0 / 非法 / 非有限 → None（没有可用基准，不产生假零）；
+    - new 为 None / 非法 / 非有限 → None（本轮没有可比值）；
+    - 否则返回 (new − old) / old：上升为正、下降为负、持平为 0.0。
+      E 分非负且 old > 0 时结果落在 [-1, +∞)；下跌最多 -100%。
+    """
+    old_v = _finite_number(old)
+    if old_v is None or old_v == 0:
+        return None
+    new_v = _finite_number(new)
+    if new_v is None:
+        return None
+    return (new_v - old_v) / old_v
+
+
+def growth_state(new: Any, old: Any) -> str:
+    """环比状态（封闭五态，给报告/前端按状态显示，而不是把无基准显示成 0%）。
+
+    - ``no_baseline``：old 缺失 / 为 0 / 非法（没有可比基准；即使 new 也缺失，
+      首先归类为"无基准"，因为"本轮是否有值"在无基准时不影响趋势判断）；
+    - ``unknown``：有合法基准但 new 缺失 / 非法 / 非有限；
+    - ``flat``：new == old；``up``：new > old；``down``：new < old。
+    """
+    old_v = _finite_number(old)
+    if old_v is None or old_v == 0:
+        return "no_baseline"
+    diff = signed_change(new, old)
+    if diff is None:
+        return "unknown"
+    if diff > 0:
+        return "up"
+    if diff < 0:
+        return "down"
+    return "flat"

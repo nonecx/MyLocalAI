@@ -12,7 +12,7 @@
   "deep_verify": {
     "_comment": "深查（RumorAgent 全链路）预算：单次巡检最多深查几条、总时限多少秒。",
     "max_per_scan": 3,
-    "deadline_s": 120
+    "deadline_s": 180
   },
   "dedup": {
     "_comment": "指纹去重阈值（与 assistant_rules.json 的 fingerprint_threshold 同口径）。",
@@ -21,7 +21,7 @@
   "risk": {
     "_comment": "传播风险分级：加权分（各因素 0-100）× 权重 → 档位阈值；floors 是最低档位规则。全部纯函数推导，大模型不参与。",
     "weights": {"heat": 0.4, "growth": 0.15, "breadth": 0.2, "rumor": 0.25},
-    "breadth_full_sources": 10,
+    "breadth_full_sources": 8,
     "levels": {"suspect": 35, "high": 60, "urgent": 80},
     "floors": [
       {"min_rumor_score": 60, "min_breadth": 50, "level": "high"},
@@ -34,8 +34,9 @@
     "max_llm_calls": 1,
     "max_entries": 20,
     "max_chars_per_entry": 300,
-    "deadline_s": 60,
-    "max_tokens": 1200
+    "deadline_s": 90,
+    "max_tokens": 3000,
+    "max_parse_retries": 1
   },
   "watch_queries": [],
   "rss_sources": []

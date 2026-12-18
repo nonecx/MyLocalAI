@@ -17,7 +17,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from typing import Any, Dict, Iterable, List, Optional
-from urllib.parse import urlparse
+from urllib.parse import parse_qsl, urlencode, urlparse
 
 from mylocalai.dossier.store import title_similarity
 from mylocalai.retrieval.sources import classify_domain, extract_date, normalize_host
@@ -29,6 +29,17 @@ __all__ = ["FeedCandidate", "url_dedup_key", "dedup_candidates", "near_duplicate
 _MAX_TITLE_CHARS = 120
 #: 摘要入库上限（与 feed_entries.snippet 列宽一致）。
 _MAX_SNIPPET_CHARS = 2000
+
+#: 跟踪/归因参数白名单（精确名，小写比较）：只剥这些，其余 query 一律视为可能承载
+#: 文章身份（id / __biz / mid / sn / idx / chksm / page 等），保留并排序。
+_TRACKING_EXACT = frozenset({
+    "spm", "spm_id_from", "spmid", "from", "scene", "fbclid", "gclid",
+    "msclkid", "dclid", "gbraid", "wbraid", "yclid", "twclid", "ttclid",
+    "igshid", "mc_cid", "mc_eid", "_hsenc", "_hsmi", "mkt_tok",
+    "wfr", "isappinstalled", "vd_source",
+})
+#: 前缀匹配的跟踪参数（utm_source/utm_medium/...、share_token/share_source/...）。
+_TRACKING_PREFIXES = ("utm_", "share_")
 
 
 @dataclass
@@ -79,16 +90,45 @@ def candidate_from_search_result(result: Any, source: str = "search") -> Optiona
         published_at=date or (extract_date(snippet, url) or ""), source=source)
 
 
+def _is_tracking_param(name: str) -> bool:
+    """是否属于仅用于跟踪/归因、不影响文章身份的参数。"""
+    lower = str(name or "").lower()
+    return lower.startswith(_TRACKING_PREFIXES) or lower in _TRACKING_EXACT
+
+
 def url_dedup_key(url: str) -> str:
-    """URL 去重键：小写主机、去 fragment、去尾部斜杠（与检索层 _dedup_url 同口径）。"""
+    """URL 去重键：小写主机 + 去尾斜杠 path + 排序后的身份 query（只剥跟踪参数）。
+
+    - 去 fragment；host 小写；path 去尾部斜杠（空 path 记 "/"）；
+    - query 只剥**跟踪/归因白名单**参数（utm_*、share_*、spm、from、scene、
+      fbclid、gclid 等），其余参数（id、__biz、mid、sn、idx、page 等）全部保留，
+      按 (名, 值) 排序后重编码——百家号 `?id=1` 与 `?id=2`、不同公众号文章
+      （`__biz/mid/sn` 不同）不会再被误合并；同一文章带不带 utm 仍同键；
+    - 空白/无 host 的串原样（去首尾空白）返回，坏输入不抛。
+
+    注意：本键只用于批内 URL 去重（跨轮去重仍是 feed_entries.url 精确串唯一约束）。
+    """
+    raw = str(url or "").strip()
+    if not raw:
+        return ""
     try:
-        parsed = urlparse(str(url or "").strip())
+        parsed = urlparse(raw)
+        host = parsed.hostname
     except ValueError:
-        return str(url or "").strip()
-    if not parsed.hostname:
-        return str(url or "").strip()
-    path = parsed.path or "/"
-    return f"{parsed.hostname.lower()}{path.rstrip('/') or '/'}"
+        return raw
+    if not host:
+        return raw
+    path = (parsed.path or "/").rstrip("/") or "/"
+    try:
+        pairs = [(name, value)
+                 for name, value in parse_qsl(parsed.query, keep_blank_values=True)
+                 if not _is_tracking_param(name)]
+        pairs.sort()
+        query = urlencode(pairs, doseq=True)
+    except Exception:  # noqa: BLE001  坏 query 不拖垮去重键：退回原 query
+        query = parsed.query
+    key = f"{host.lower()}{path}"
+    return f"{key}?{query}" if query else key
 
 
 def dedup_candidates(candidates: Iterable[FeedCandidate]) -> List[FeedCandidate]:

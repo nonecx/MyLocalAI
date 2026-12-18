@@ -6,13 +6,17 @@
 谣言特征），不判定内容真伪；真伪由 rumor 引擎的证据链负责。
 
 模型（全部输入都是确定性/已落库值，无一来自大模型）：
-    score = w_heat·E + w_growth·(环比×100) + w_breadth·覆盖面 + w_rumor·核查风险分
+    score = w_heat·E + w_growth·(max(0, g)×100) + w_breadth·覆盖面 + w_rumor·核查风险分
     level = 阈值分档（notice/suspect/high/urgent），再应用 floors 保底规则
 
 输入契约（变异测试锁定）：
   - heat:     E 分，有限实数或 None（无热度信息按 0）；
-  - growth:   环比相对变化，有限实数 ∈ [0, 1]（heat.relative_change 的输出）；
-  - breadth:  {"total": int, "official": int, "reliable": int} 或 None；
+  - growth:   None（无历史基准）或有符号环比小数，有限实数 ∈ [-1, 1]
+              （heat.signed_change 的输出：上升为正、下降为负、持平为 0）；
+              **只奖励正向增长**：factor = max(0, min(1, g)) × 100，下降不增加风险分；
+  - breadth:  {"total": int, "distinct_hosts": int, "official": int, "reliable": int}
+              或 None；factor 用 distinct_hosts（缺该键时退回 total）；official /
+              reliable 只做 reasons 展示，不进分数；
   - rumor:    {"label": str, "risk_score": 实数} 或 None；label 必须在
               rumor.verdict.ALL_LABELS 内（确定性结论的封闭集，堵死"塞一段
               大模型文本冒充结论"的通道）；
@@ -113,22 +117,29 @@ def assess_spread_risk(heat: Any, growth: Any, breadth: Any, rumor: Any,
 
     # ---- 输入校验（坏输入即抛，不做"猜一个合理值"）----
     heat_v = _opt_num(heat, "heat", 0.0, 100.0)
-    growth_v = _opt_num(growth, "growth", 0.0, 1.0)
+    # growth: None（无基准）或签名小数 [-1, 1]；None 按 0 计分，但 reasons 区分文案。
+    growth_v = _opt_num(growth, "growth", -1.0, 1.0)
     if breadth is None:
-        total = official = reliable = 0
+        total = official = reliable = distinct_hosts = 0
     else:
         if not isinstance(breadth, dict):
             raise TypeError("breadth 必须是对象或 None")
         total = _count(breadth.get("total", 0), "breadth.total")
         official = _count(breadth.get("official", 0), "breadth.official")
         reliable = _count(breadth.get("reliable", 0), "breadth.reliable")
+        raw_hosts = breadth.get("distinct_hosts")
+        distinct_hosts = total if raw_hosts is None else _count(
+            raw_hosts, "breadth.distinct_hosts")
     rumor_score, rumor_name = _rumor_factor(rumor)
 
     # ---- 四因素（各自 0-100）----
-    breadth_factor = min(100.0, total / max(1, int(breadth_full)) * 100.0)
+    # 增速只取正向部分：下降/无基准记 0 分，绝不因热度回落加风险分。
+    growth_factor = max(0.0, min(1.0, growth_v)) * 100.0
+    # 覆盖面按去重域名数计（缺 distinct_hosts 时退回候选条数 total）。
+    breadth_factor = min(100.0, distinct_hosts / max(1, int(breadth_full)) * 100.0)
     factors = {
         "heat": heat_v,
-        "growth": growth_v * 100.0,
+        "growth": growth_factor,
         "breadth": breadth_factor,
         "rumor": rumor_score,
     }
@@ -155,7 +166,7 @@ def assess_spread_risk(heat: Any, growth: Any, breadth: Any, rumor: Any,
                 ok = False
             elif key == "min_breadth" and breadth_factor < float(value):
                 ok = False
-            elif key == "min_growth" and growth_v * 100.0 < float(value):
+            elif key == "min_growth" and growth_factor < float(value):
                 ok = False
             elif key == "min_heat" and heat_v < float(value):
                 ok = False
@@ -166,10 +177,17 @@ def assess_spread_risk(heat: Any, growth: Any, breadth: Any, rumor: Any,
     # ---- 可解释理由（呈现层，不参与打分）----
     reasons.append(f"热度 E {heat_v:g}/100")
     if growth_v > 0:
-        reasons.append(f"热度环比增幅 {growth_v * 100:g}%")
-    if total:
-        authority = f"，其中权威信源 {official} 个" if official else ""
-        reasons.append(f"独立信源 {total} 个{authority}")
+        reasons.append(f"热度环比增幅 +{growth_v * 100:g}%")
+    elif growth_v < 0:
+        reasons.append(f"热度较上次回落 {abs(growth_v) * 100:g}%")
+    elif growth is None:
+        reasons.append("无历史基准（不计增速）")
+    else:
+        reasons.append("热度较上次持平")
+    if total or distinct_hosts:
+        # 只呈现可核验的计数（候选条数 / 去重域名 / 权威及以上），不再声称"独立信源"。
+        reasons.append(
+            f"相关条目 {total} 条（去重域名 {distinct_hosts} 个；权威及以上 {reliable} 条）")
     reasons.append(f"核查结论：{rumor_name}"
                    + (f"（风险分 {rumor_score:g}）" if rumor is not None else ""))
 

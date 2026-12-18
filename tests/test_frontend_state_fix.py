@@ -480,6 +480,58 @@ class MonitorPausedUiTest(_FrontendFiles):
 # ---------------------------------------------------------------------------
 # 跨代理契约守护：本任务的改动不能把既有静态回归测试弄红
 # ---------------------------------------------------------------------------
+class PlatformReportV2StaticTest(_FrontendFiles):
+    """报告契约 v2（P0/P1）：新 payload 字段渲染 + 旧 payload 兼容分支。
+
+    纯静态守护 renderer 接线：新字段（comparison/notices/source_details/
+    publication_span/events/deep 拆分）有落点；旧 payload（changes+counts、
+    key_events、无 source 的 opinions/insights）仍有兼容路径；报告加载 token/
+    scan 绑定逻辑不被改动。
+    """
+
+    def test_new_payload_fields_are_rendered(self):
+        body = _function_body(self.platform, "renderReportSections")
+        self.assertTrue(body, "platform.js 缺少 renderReportSections")
+        for marker in (
+            "buildComparisonText(core, payload, counts, changes)",
+            "comparisonInfo.scope",
+            "reportSourceDetails(s3, scope)",
+            "reportTimeScope(s3, scope)",
+            "reportFactList(block, \"来源记录（非独立核验）\", topic.facts)",
+            "reportEventList(block, topic.events, topic.facts, tierLookup)",
+            "reportSourceItems(block, \"观点/解释\", topic.opinions, narrativeOk)",
+            "reportNoticeList(s6, \"通知与降级提示\", limits.notices)",
+            "renderDeepSummary(s6, limits, counts)",
+        ):
+            self.assertIn(marker, body, f"renderReportSections 缺少新 payload 渲染接线：{marker}")
+        self.assertIn('Array.isArray(topic.events)', body,
+                      "新 payload 有 events 时必须走事件卡而非 key_events")
+        self.assertIn("叙述总结未生成（${narrativeReason}）", body)
+        self.assertIn("代码兜底摘要", body)
+        for helper in ("buildComparisonText", "fmtComparisonMetric", "reportSourceDetails",
+                       "reportTimeScope", "reportFactList", "reportEventList",
+                       "reportSourceItems", "reportNoticeList", "renderDeepSummary"):
+            self.assertTrue(_function_body(self.platform, helper), f"platform.js 缺少辅助函数 {helper}")
+
+    def test_legacy_payload_and_guards_still_supported(self):
+        body = _function_body(self.platform, "renderReportSections")
+        self.assertIn("topic.key_events", body, "旧 payload key_events 兼容分支丢失")
+        self.assertIn("legacy[key] = {", self.platform,
+                      "旧 payload 缺 comparison 时未用 changes+counts 反推上轮值")
+        self.assertIn("no_baseline", self.platform)
+        self.assertIn("previous_not_comparable", self.platform)
+        self.assertNotIn("降级 ${changes.degraded_delta", self.platform,
+                         "旧 payload 仍裸展示「降级 -4」")
+        self.assertNotIn('llmStatus === "ok" ? topic.opinions : []', self.platform,
+                         "opinions 仍按 llm_status 全隐藏")
+        self.assertNotIn("if (llmStatus === \"ok\") {\n      const conclusions", self.platform,
+                         "结论/发现仍仅 llm ok 时渲染")
+        render = _function_body(self.platform, "renderReport")
+        self.assertIn('if (report === undefined) return;', render,
+                      "报告请求代号丢弃逻辑被破坏")
+        self.assertIn("hasSections || !summaryText", render)
+
+
 class CrossAgentContractTest(_FrontendFiles):
     """platform.js / settings.js 的静态契约仍满足其它代理锁定的结构。"""
 

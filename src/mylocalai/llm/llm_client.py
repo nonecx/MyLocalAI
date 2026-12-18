@@ -1080,6 +1080,129 @@ def _response_total_tokens(resp: Any) -> int:
 
 
 # ---------------------------------------------------------------------------
+# 最近一次真实响应的完成诊断（finish_reason / usage / 正文长度 / 是否仅思考）
+# ---------------------------------------------------------------------------
+# 背景（巡查 P0）：chat_json 解析失败原来只报固定一句"模型返回无法解析的JSON"，
+# finish_reason=length（输出截断）与"正文为空、只回了 reasoning_content"被折叠成同
+# 一类，排障与 pipeline 分类都无从下手。这里在唯一拿到响应对象的 `_chat_raw_once`
+# 里把完成态记进线程本地，chat_json 据此追加诊断文案；调用方也可用
+# `last_completion_meta()` 读取。
+# 口径：只记**真实上游响应**；每次 `_chat_raw`（或直接 `_chat_raw_providers`）开始前
+# 清空，缓存命中 / 预算耗尽 / HTTP 异常不产生新完成，meta 回到空口径。
+_completion_local = threading.local()
+
+
+def _blank_completion_meta() -> Dict[str, Any]:
+    return {"finish_reason": None, "content_len": 0, "reasoning_only": False, "usage": {}}
+
+
+def _reset_completion_meta() -> None:
+    _completion_local.meta = _blank_completion_meta()
+
+
+def _record_completion_meta(*, finish_reason: Optional[str], content_len: int,
+                            reasoning_only: bool, usage: Dict[str, Any]) -> None:
+    _completion_local.meta = {
+        "finish_reason": finish_reason,
+        "content_len": int(content_len),
+        "reasoning_only": bool(reasoning_only),
+        "usage": dict(usage),
+    }
+
+
+def last_completion_meta() -> Dict[str, Any]:
+    """本线程最近一次真实上游响应的完成诊断（返回副本，改它不影响内部记录）。
+
+    键：
+      - finish_reason: 上游 choices[0].finish_reason（小写；取不到为 None）
+      - content_len: 本次响应正文（去首尾空白后）的字符长度；正文为空/纯空白时为 0
+      - reasoning_only: 正文为空/空白、只返回了 reasoning_content（被当思考文本兜底）
+      - usage: {"completion_tokens", "reasoning_tokens"}（取不到为 None；另有
+        prompt_tokens/total_tokens 时一并带上）
+    缓存命中、预算耗尽、HTTP/网络失败都不产生新完成：本函数返回空口径
+    （finish_reason=None, content_len=0, reasoning_only=False, usage={}）。
+    """
+    meta = getattr(_completion_local, "meta", None)
+    if not isinstance(meta, dict):
+        return _blank_completion_meta()
+    out = _blank_completion_meta()
+    out["finish_reason"] = meta.get("finish_reason")
+    try:
+        out["content_len"] = int(meta.get("content_len") or 0)
+    except (TypeError, ValueError):
+        out["content_len"] = 0
+    out["reasoning_only"] = bool(meta.get("reasoning_only"))
+    usage = meta.get("usage")
+    out["usage"] = dict(usage) if isinstance(usage, dict) else {}
+    return out
+
+
+def _pick_field(obj: Any, name: str) -> Any:
+    """从对象或字典里取一个字段（响应可能是 SDK 对象，也可能是测试替身/字典）。"""
+    if obj is None:
+        return None
+    if isinstance(obj, dict):
+        return obj.get(name)
+    try:
+        return getattr(obj, name, None)
+    except Exception:  # noqa: BLE001  属性访问异常按"没有该字段"处理
+        return None
+
+
+def _optional_int(value: Any) -> Optional[int]:
+    """把 usage 里的数值字段转成 int；None/bool/非数值一律当作取不到（None）。"""
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, (int, float)):
+        try:
+            return int(value)
+        except (OverflowError, ValueError):
+            return None
+    return None
+
+
+def _response_finish_reason(resp: Any) -> Optional[str]:
+    """取 choices[0].finish_reason（小写归一）；响应缺失/形状不符返回 None。"""
+    try:
+        choices = getattr(resp, "choices", None)
+    except Exception:  # noqa: BLE001
+        choices = None
+    if not choices:
+        return None
+    raw = _pick_field(choices[0], "finish_reason")
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip().lower()
+    return None
+
+
+def _response_usage_detail(resp: Any) -> Dict[str, Any]:
+    """尽力读取本次响应的 usage 明细（取不到就是 None，绝不估算）。
+
+    - completion_tokens：usage.completion_tokens；
+    - reasoning_tokens：优先 usage.completion_tokens_details.reasoning_tokens
+      （OpenAI 兼容形状），其次部分提供方的 usage.reasoning_tokens；
+    - prompt_tokens / total_tokens：有则附带。
+    """
+    detail: Dict[str, Any] = {"completion_tokens": None, "reasoning_tokens": None}
+    usage = _pick_field(resp, "usage")
+    if usage is None:
+        return detail
+    detail["completion_tokens"] = _optional_int(_pick_field(usage, "completion_tokens"))
+    details = _pick_field(usage, "completion_tokens_details")
+    reasoning = _optional_int(_pick_field(details, "reasoning_tokens"))
+    if reasoning is None:
+        reasoning = _optional_int(_pick_field(usage, "reasoning_tokens"))
+    detail["reasoning_tokens"] = reasoning
+    prompt = _optional_int(_pick_field(usage, "prompt_tokens"))
+    total = _optional_int(_pick_field(usage, "total_tokens"))
+    if prompt is not None:
+        detail["prompt_tokens"] = prompt
+    if total is not None:
+        detail["total_tokens"] = total
+    return detail
+
+
+# ---------------------------------------------------------------------------
 # 空 content 连续计数器（P1-2，上游质量可观测）
 # ---------------------------------------------------------------------------
 # LongCat 有返回空 content 的前科（README 已知局限，2026-10-14 检验报告），运行期需要
@@ -1183,6 +1306,11 @@ def _chat_raw_once(
     客户端做回落，避免 `(max_retries × 2)` 的叠乘把一次调用放大成 4 个 HTTP。
     `extra_params`：模型注册表要求这次多带的参数（推理等级档位），与"关闭思维链"
     参数合进同一个 extra_body；为空表示不多带（没有 models.json 时正是如此）。
+
+    每次拿到真实响应后把完成诊断写进线程本地（见 `last_completion_meta`）：content_len
+    取去首尾空白后的正文字符数（空正文/纯空白为 0）；正文为空但 reasoning_content 非空时记 reasoning_only=True
+    （仍按既有行为把思考文本当正文返回，供 chat_text 兜底；chat_json 会拒绝它）；
+    两者皆空时正文为 "" 且 reasoning_only=False。
     """
     messages = [
         {"role": "system", "content": system_prompt},
@@ -1245,19 +1373,36 @@ def _chat_raw_once(
     except Exception as exc:  # noqa: BLE001
         return "", f"API 调用失败: {type(exc).__name__}: {exc}"
 
-    content = resp.choices[0].message.content if resp.choices else ""
+    finish_reason = _response_finish_reason(resp)
+    usage_detail = _response_usage_detail(resp)
+    try:
+        choice = resp.choices[0] if resp.choices else None
+    except Exception:  # noqa: BLE001  响应形状怪异时按"没有 choice"处理
+        choice = None
+    message = _pick_field(choice, "message")
+    raw_content = _pick_field(message, "content")
+    content = raw_content if isinstance(raw_content, str) else ""
     if content and content.strip():
         _note_nonempty_content()
+        _record_completion_meta(finish_reason=finish_reason, content_len=len(content.strip()),
+                                reasoning_only=False, usage=usage_detail)
         return content.strip(), ""
     # 既有"空 content"探测点（P1-2 计数接线处）：上游返回了空正文即 +1——即使下面的
     # 思考内容兜底救回了正文，"上游给了空 content"这个事实也如实计数（LongCat 前科）
     _note_empty_content()
+    reasoning = ""
     try:
-        reasoning = resp.choices[0].message.model_dump().get("reasoning_content") or ""
+        if message is not None:
+            dumped = message.model_dump() if hasattr(message, "model_dump") else message
+            reasoning = _pick_field(dumped, "reasoning_content") or ""
     except Exception:  # noqa: BLE001
         reasoning = ""
-    if reasoning.strip():
+    if isinstance(reasoning, str) and reasoning.strip():
+        _record_completion_meta(finish_reason=finish_reason, content_len=0,
+                                reasoning_only=True, usage=usage_detail)
         return reasoning.strip(), ""
+    _record_completion_meta(finish_reason=finish_reason, content_len=0,
+                            reasoning_only=False, usage=usage_detail)
     return "", "模型未返回正文（可能 max_tokens 不足或仅返回思考过程）"
 
 
@@ -1315,10 +1460,15 @@ def _chat_raw(
       否则一边会读到另一边的结果（把结论污染过去）。
     时限：若调用方用 llm_cache.deadline_scope() 设了总预算，预算用尽时立即返回错误
       （转降级），不再一轮轮等满超时。
-    `extra_params`：这次要多发给上游的模型参数（推理等级档位，规格 §5.4）。默认 None =
+    `extra_params`：这次要多发给上游的模型参数（推理等级档位，规格 §5.4）。None =
       按模型注册表即时推导（推导出的 max_tokens 与参数同时进缓存键和真实请求）；
-      显式传空字典表示“调用方已自行处理，不要推导”（测试与调试用）。
+      显式传空字典表示“调用方已自行处理，不要推导”。注意：公共入口 `chat_json` 在
+      默认 `enable_thinking=False` 时已先把它解析成 `{}`（不应用注册表 reasoning），
+      只有显式 `enable_thinking=True` 才会让本函数按注册表推导。
+    完成诊断：本函数开始前清空线程本地 meta（缓存命中不产生新完成），真实响应由
+      `_chat_raw_once` 记录，调用方用 `last_completion_meta()` 读取。
     """
+    _reset_completion_meta()
     if llm_cache.budget_exhausted():
         return "", "已超出本次分析的时限预算，未发起调用"
     # 孤立代理项在此处统一规整：它既进不了缓存键，也发不出去（json/HTTP 编码都会失败），
@@ -1381,6 +1531,7 @@ def _chat_raw_providers(
     N11：`enabled=false` 的提供方 / 模型不参与这条链——停用与"模型全部停用"都在
     隐私门与建客户端、任何 HTTP 之前 `continue`，只把中文原因记进错误汇总。
     """
+    _reset_completion_meta()
     errors: List[str] = []
     for index, name in enumerate(_provider_names()):
         # 每个提供方切换之前先看预算：否则预算已耗尽时仍会为备用提供方再发一次完整尝试
@@ -1452,6 +1603,7 @@ def chat_json(
     enable_thinking: bool = False,
     use_cache: bool = True,
     namespace: str = "",
+    extra_params: Optional[dict] = None,
 ) -> Tuple[Optional[Dict[str, Any]], str]:
     """
     调用大模型并解析 JSON 输出，供三个分析模块复用。
@@ -1461,15 +1613,34 @@ def chat_json(
       - 失败: (None, 错误信息)  —— 无密钥 / openai 未安装 / 网络 / 解析失败
     调用方据此返回默认值字典 + error 键，保证永不抛异常。
 
+    reasoning 语义（巡查 P0）：默认 `enable_thinking=False` 且未显式给 `extra_params`
+    时向 `_chat_raw` 透传 `{}`——**不应用**模型注册表里的 reasoning 档位（不再默认带
+    reasoning_effort=high）；`enable_thinking=True` 时才按注册表推导；显式传入
+    `extra_params`（含 `{}`）时按调用方给的原样发送。`extra_params` 同时进缓存键。
     use_cache=False：不读不写进程内缓存，但仍走 single-flight。用于"同一文本再取一个
     独立样本"的边界复核（core_judge 的档位边界），否则第二次调用只会命中缓存、
     拿不到独立样本。
     namespace：缓存分区名，见 `_cache_key`。不同链路复用同一份缓存时用它隔开。
+
+    解析失败时错误保留前缀“模型返回无法解析的JSON”，并按最近一次真实响应追加诊断：
+      - 仅返回思考内容（正文为空、只有 reasoning_content）：
+        `（仅返回思考内容，无正文）` —— 即使思考文本里碰巧有 JSON 也不算有效结果；
+      - finish_reason=length：
+        `（finish_reason=length，输出疑似被截断，content_len=N）`；
+      其余情况保持原固定文案。完整诊断（finish_reason/content_len/reasoning_only/
+      usage）也可通过 `last_completion_meta()` 读取。
     """
+    # 巡查 P0：默认调用不应用模型注册表的 reasoning 档位（显式 extra_params 原样透传）。
+    # 在入口处解析成 {} 而不是改 `_chat_raw` 的内部默认：`_chat_raw` 直接调用方与
+    # chat_text 的既有口径保持不变（tests/test_llm_client_model_settings.py 锁着）。
+    effective_extra_params = extra_params
+    if effective_extra_params is None and not enable_thinking:
+        effective_extra_params = {}
     try:
         content, err = _chat_raw(
             system_prompt, user_text, temperature, max_tokens,
             enable_thinking, use_cache, namespace,
+            extra_params=effective_extra_params,
             cache_accept=lambda result: (
                 isinstance(result, tuple) and len(result) == 2
                 and isinstance(result[0], str) and not result[1]
@@ -1480,8 +1651,17 @@ def chat_json(
         return None, f"调用异常: {type(exc).__name__}: {exc}"
     if err:
         return None, err
+    meta = last_completion_meta()
+    if meta.get("reasoning_only"):
+        # 正文为空、只有 reasoning_content：思考过程不能当 JSON 结果，按可识别文案报错。
+        return None, "模型返回无法解析的JSON（仅返回思考内容，无正文）"
     obj = extract_json_obj(content)
     if obj is None:
+        if meta.get("finish_reason") == "length":
+            return None, (
+                "模型返回无法解析的JSON"
+                f"（finish_reason=length，输出疑似被截断，content_len={meta.get('content_len', 0)}）"
+            )
         return None, "模型返回无法解析的JSON"
     return obj, ""
 

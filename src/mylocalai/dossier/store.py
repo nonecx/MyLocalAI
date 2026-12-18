@@ -30,7 +30,7 @@ logger = logging.getLogger("mylocalai.dossier.store")
 __all__ = ["SCHEMA_VERSION", "DEFAULT_DB_PATH", "connect", "migrate",
            "DossierStore", "default_db_path", "title_similarity"]
 
-SCHEMA_VERSION = 14
+SCHEMA_VERSION = 15
 
 #: 顺序迁移：索引 i 的脚本把库从版本 i 升到 i+1。永不修改已发布的条目，只允许追加。
 MIGRATIONS: List[str] = [
@@ -458,6 +458,33 @@ MIGRATIONS: List[str] = [
         UNIQUE (session_id, turn_id)
     );
     CREATE INDEX IF NOT EXISTS idx_turn_costs_session ON turn_costs(session_id, id);
+    """,
+    # v15：信息流时间/存量/深查结论字段（2026-12-18，巡查 P0/P1 修复）。
+    #   - 时间三分：published_at（原文发布时间，未知留空串，绝不拿入库时间冒充）、
+    #     first_seen_at（本轮首次收录）、last_seen_at（最近一次命中）；旧行回填：
+    #     published_at=discovered_at、first_seen_at=created_at、last_seen_at=created_at
+    #     （旧库没有更细的时间信息，只能如实回退到已有列）。
+    #   - 存量：seen_count（跨轮命中次数，旧行按 1 计）、last_scan_id（最近命中轮次，
+    #     旧行留 NULL=历史未知）。
+    #   - 深查结论：deep_trigger（触发原因，与 deep_reason 保留结果原因分列）、
+    #     verdict_confidence / has_factual_claim / verdict_basis / marker_points
+    #     （旧行分别为 '' / NULL / '' / 0，表示历史未知或未计分，不补造）。
+    # 回填 UPDATE 在 migrate() 中属 other 类：只在首次入账时执行，重复 migrate
+    # 不重放；WHERE 以空值守卫，即使重放也不会覆盖已写入的新值。
+    """
+    ALTER TABLE feed_entries ADD COLUMN published_at TEXT NOT NULL DEFAULT '';
+    ALTER TABLE feed_entries ADD COLUMN first_seen_at TEXT NOT NULL DEFAULT '';
+    ALTER TABLE feed_entries ADD COLUMN last_seen_at TEXT NOT NULL DEFAULT '';
+    ALTER TABLE feed_entries ADD COLUMN seen_count INTEGER NOT NULL DEFAULT 1;
+    ALTER TABLE feed_entries ADD COLUMN last_scan_id INTEGER;
+    ALTER TABLE feed_entries ADD COLUMN deep_trigger TEXT NOT NULL DEFAULT '';
+    ALTER TABLE feed_entries ADD COLUMN verdict_confidence TEXT NOT NULL DEFAULT '';
+    ALTER TABLE feed_entries ADD COLUMN has_factual_claim INTEGER;
+    ALTER TABLE feed_entries ADD COLUMN verdict_basis TEXT NOT NULL DEFAULT '';
+    ALTER TABLE feed_entries ADD COLUMN marker_points INTEGER NOT NULL DEFAULT 0;
+    UPDATE feed_entries SET published_at = discovered_at WHERE published_at = '';
+    UPDATE feed_entries SET first_seen_at = created_at WHERE first_seen_at = '';
+    UPDATE feed_entries SET last_seen_at = created_at WHERE last_seen_at = '';
     """,
 ]
 

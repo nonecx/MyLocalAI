@@ -931,6 +931,11 @@
     skipped_empty: "本轮无新发现", error: "生成异常",
   };
 
+  /* 传播风险档位中文名（与 platform/risk.py LEVEL_LABELS 同口径） */
+  const PLATFORM_RISK_TEXT = {
+    notice: "关注", suspect: "疑似", high: "高危", urgent: "紧急",
+  };
+
   const PLATFORM_META = {
     warnings: { icon: "🚨", title: "监测平台·预警", empty: "暂无预警（没有高危/紧急档信息）" },
     feed: { icon: "📰", title: "监测平台·信息流", empty: "暂无信息（还没有巡检记录）" },
@@ -992,38 +997,149 @@
     };
   }
 
-  /* 巡检报告轻量卡：徽章「巡检报告」+ 标题 + 摘要 + 分析前 3 条 + meta 一行
-     + 口径行。llm_status 非 ok 时叙事区（分析/话题要点/风险/跟进）整体不
-     渲染——后端此时给的也是空数组；只留代码兜底的标题/摘要与计数口径，
-     并如实注明未生成叙述性报告的原因，不为有输出而编。 */
+  /* 有限数值兜底：后端没给/给了非数字 → null（不拿 0 冒充统计值） */
+  function platformNum(value) {
+    if (value === null || value === undefined || value === "" || typeof value === "boolean") return null;
+    const n = Number(value);
+    return Number.isFinite(n) ? n : null;
+  }
+
+  /* 报告来源事实行：原文摘要只取 snippet；缺失时明确写"来源未提供摘要"，
+     绝不把风险说明/风险因子（risk_reasons/spread_risk_factors）当摘要，
+     风险说明只单独陈列在 meta 里。 */
+  function platformFactRow(fact) {
+    fact = fact || {};
+    const level = String(fact.risk_level || "notice");
+    const bits = [];
+    const snippet = String(fact.snippet || "").trim();
+    bits.push(snippet ? `摘要：${snippet}` : "摘要：来源未提供摘要");
+    if (fact.source_domain) {
+      bits.push(`来源：${fact.source_domain}${fact.source_tier ? `（${fact.source_tier}）` : ""}`);
+    }
+    const e = platformNum(fact.e_score);
+    if (e !== null) bits.push(`E=${e.toFixed(1)}`);
+    if (fact.recency_bucket) bits.push(`时效：${fact.recency_bucket}`);
+    if (fact.is_new_this_scan === true) bits.push("本轮新增");
+    else if (fact.is_new_this_scan === false) bits.push("存量命中");
+    const deepText = fact.deep_check_label || fact.verdict_label || fact.deep_status || "";
+    if (deepText) bits.push(`深查：${deepText}`);
+    const verdictLabel = String(fact.verdict_label || "").trim();
+    if (verdictLabel && verdictLabel !== deepText) bits.push(`核查结论：${verdictLabel}`);
+    const risks = Array.isArray(fact.risk_reasons)
+      ? fact.risk_reasons.map((r) => String(r || "").trim()).filter(Boolean) : [];
+    if (risks.length) bits.push(`风险说明：${risks.join("；")}`);
+    const entryId = fact.entry_id;
+    const title = String(fact.title || "（无标题）");
+    return {
+      badge: { cls: PLATFORM_RISK_CLS[level] || "gray",
+               text: `风险 ${PLATFORM_RISK_TEXT[level] || level}` },
+      title: (entryId !== null && entryId !== undefined) ? `E${entryId} ${title}` : title,
+      meta: bits.join(" · "),
+    };
+  }
+
+  /* 巡检报告轻量卡：徽章「巡检报告」+ 标题 + 摘要 + 分析前 3 条 + 事实折叠
+     + 计数/口径行。叙述总结是可选增强：
+       - 优先读 narrative（{status, reason_code, reason_text, impact}），旧 payload
+         只有 llm_status 时由后端归一成 narrative 同形状（旧 llm_status 仍兼容）；
+       - 非 ok 只说"叙述总结未生成（原因）"，计数与来源事实由代码汇总、仍有效，
+         不把模型不可用当整卡失败；新 schema（report_schema>=2）代码兜底的
+         结论/发现/建议照常展示并标"代码兜底"；旧 payload 非 ok 时维持旧行为
+         （不渲染旧 llm analysis，避免把模型文本冒充兜底）；
+       - 计数用新口径 candidate_hits/new_candidates/existing_url_hits 与
+         deep.executed/completed/degraded/with_claim，旧 payload 退回
+         counts.candidates/counts.verified；data_quality 单独成徽章。 */
   function renderPlatformReport(report) {
     report = (report && typeof report === "object") ? report : {};
-    const llmStatus = String(report.llm_status || "");
+    const narrative = (report.narrative && typeof report.narrative === "object") ? report.narrative : null;
+    const llmStatus = String((narrative && narrative.status) || report.llm_status || "");
     const narrativeOk = llmStatus === "ok";
     const statusText = PLATFORM_LLM_STATUS[llmStatus] || llmStatus || "状态未知";
+    const reasonText = String((narrative && narrative.reason_text) || "").trim() || statusText;
+    const schema = platformNum(report.report_schema);
+    const isNewSchema = schema !== null && schema >= 2;
     const counts = (report.counts && typeof report.counts === "object") ? report.counts : {};
     const risk = (counts.risk && typeof counts.risk === "object") ? counts.risk : {};
+    const deep = (counts.deep && typeof counts.deep === "object") ? counts.deep : {};
+    const dq = (report.data_quality && typeof report.data_quality === "object") ? report.data_quality : null;
     const highUrgent = (Number(risk.high) || 0) + (Number(risk.urgent) || 0);
     const title = String(report.title || "").trim() || "巡检报告";
-    const summary = String(report.summary || "").trim();
-    const analysis = (narrativeOk && Array.isArray(report.analysis)) ? report.analysis : [];
+    const summary = String(report.summary || report.fallback_summary || "").trim();
+    const summaryHtml = summary
+      ? `<p class="chat-insight-sub">${narrativeOk ? "" : '<span class="muted">代码兜底摘要：</span>'}${escapeHtml(summary)}</p>`
+      : "";
+    const analysis = ((narrativeOk || isNewSchema) && Array.isArray(report.analysis)) ? report.analysis : [];
     const analysisHtml = analysis.length ? platformList(analysis.slice(0, 3).map((an) => {
       an = an || {};
       const ids = Array.isArray(an.entry_ids) ? an.entry_ids.map(String) : [];
       const suffix = ids.length ? `（条目 ${ids.join("、")}）` : "";
+      const src = String(an.source || "");
+      const tag = src === "code_fallback" ? "（代码兜底）"
+        : (src === "llm" ? "（模型）" : (narrativeOk ? "" : "（代码兜底）"));
       /* 原文进 title，转义交给 platformRow 统一做（避免双重转义） */
-      return { title: `${an.point || ""}${suffix}`, meta: "" };
+      return { title: `${an.label ? `${an.label}：` : ""}${an.point || ""}${tag}${suffix}`,
+               meta: an.query ? `话题：${an.query}` : "" };
     })) : "";
+    const recommendations = Array.isArray(report.recommendations)
+      ? report.recommendations.map((r) => String((typeof r === "string" ? r : (r && r.text) || "") || "").trim()).filter(Boolean)
+      : [];
+    const recommendationsHtml = recommendations.length
+      ? `<p class="chat-insight-sub">${narrativeOk ? "" : '<span class="muted">代码兜底建议：</span>'}${escapeHtml(recommendations.slice(0, 3).join("；"))}</p>`
+      : "";
+    const facts = Array.isArray(report.facts) ? report.facts : [];
+    const factsHtml = facts.length
+      ? `<details class="chat-evidence-fold"><summary>来源事实 ${facts.length} 条（原文摘要 · 非独立核验）</summary>${platformList(facts.map(platformFactRow))}</details>`
+      : "";
+    /* 统计徽章：新口径优先，旧 payload 逐项退回旧 counts */
+    const statBits = [`话题 ${Number(counts.queries) || 0}`];
+    const hits = platformNum(counts.candidate_hits);
+    const newN = platformNum(counts.new_candidates);
+    const existing = platformNum(counts.existing_url_hits);
+    if (hits !== null || newN !== null || existing !== null) {
+      statBits.push(`候选命中 ${hits !== null ? hits : (Number(counts.candidates) || 0)}`
+        + `（新增 ${newN !== null ? newN : 0} · 跨轮已见 ${existing !== null ? existing : 0}）`);
+    } else {
+      statBits.push(`候选 ${Number(counts.candidates) || 0}`);
+    }
+    const executed = platformNum(deep.executed);
+    if (executed !== null) {
+      let deepText = `深查执行 ${executed}`;
+      const deepExtra = [];
+      const completed = platformNum(deep.completed);
+      const deepDegraded = platformNum(deep.degraded);
+      if (completed !== null) deepExtra.push(`完成 ${completed}`);
+      if (deepDegraded !== null) deepExtra.push(`降级 ${deepDegraded}`);
+      if (deepExtra.length) deepText += `（${deepExtra.join(" / ")}）`;
+      const withClaim = platformNum(deep.with_claim);
+      if (withClaim !== null) deepText += ` · 有效核查 ${withClaim}`;
+      statBits.push(deepText);
+    } else {
+      statBits.push(`深查 ${Number(counts.verified) || 0}`);
+    }
+    statBits.push(`高危+紧急 ${highUrgent} 条`);
+    /* 数据质量单独成徽章（与 scan_status / 叙述状态分开，不混为一谈） */
+    const DQ_TEXT = { ok: "数据质量正常", degraded: "数据质量降级", insufficient: "数据不足" };
+    const DQ_CLS = { ok: "green", degraded: "amber", insufficient: "red" };
+    const dqStatus = dq ? String(dq.status || "") : "";
+    let dqText = DQ_TEXT[dqStatus] || (dqStatus ? `数据质量：${dqStatus}` : "");
+    const degradedEvents = dq ? platformNum(dq.degraded_events) : null;
+    if (dqText && degradedEvents !== null && dqStatus !== "ok") dqText += `（降级事件 ${degradedEvents}）`;
+    const dqBadge = dqText
+      ? `<span class="badge ${DQ_CLS[dqStatus] || "gray"}">${escapeHtml(dqText)}</span>` : "";
+    const badgeText = narrativeOk ? "叙述总结已生成" : `叙述总结未生成（${reasonText}）`;
     const note = narrativeOk
-      ? `叙述报告：${statusText}｜传播风险分级不判定真假；E 为代理估计值；巡检报告不做真假判断`
-      : `本轮未生成叙述性报告（${statusText}），以下为代码汇总｜传播风险分级不判定真假；E 为代理估计值；巡检报告不做真假判断`;
+      ? `叙述总结：已生成｜传播风险分级不判定真假；E 为代理估计值；巡检报告不做真假判断`
+      : `叙述总结未生成（${reasonText}）；计数与来源事实为代码汇总，仍有效｜传播风险分级不判定真假；E 为代理估计值；巡检报告不做真假判断`;
     return `
         <div class="chat-card-title">🗂️ ${escapeHtml(title)}<span class="badge gray">巡检报告</span></div>
-        ${summary ? `<p class="chat-insight-sub">${escapeHtml(summary)}</p>` : ""}
+        ${summaryHtml}
+        ${recommendationsHtml}
         ${analysisHtml}
+        ${factsHtml}
         <div class="chat-badges">
-          <span class="badge ${narrativeOk ? "green" : "gray"}">${escapeHtml(statusText)}</span>
-          <span class="badge gray">话题 ${Number(counts.queries) || 0} · 候选 ${Number(counts.candidates) || 0} · 深查 ${Number(counts.verified) || 0} · 高危+紧急 ${highUrgent} 条</span>
+          <span class="badge ${narrativeOk ? "green" : "gray"}">${escapeHtml(badgeText)}</span>
+          ${dqBadge}
+          <span class="badge gray">${escapeHtml(statBits.join(" · "))}</span>
         </div>
         <p class="chat-insight-note muted">${escapeHtml(note)}</p>
         ${asOfLine(report.as_of)}`;
