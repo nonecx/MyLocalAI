@@ -423,8 +423,8 @@ class FusionGuardTests(FusionTestBase):
                          [r.url for r in out["results"]])
 
     def test_default_assembly_unchanged_without_api_sources(self):
-        # 未配置 API 源（空源清单 + 默认后端环境）：default_providers 仍返回爬虫两源，
-        # 装配契约与加融合逻辑前逐位一致。
+        # 未配置 API 源（空源清单 + 默认后端环境）：default_providers 返回
+        # 360 + 头条后备 + 百度（2026-12-19 起头条进入默认网页源）。
         with tempfile.TemporaryDirectory() as tmp:
             path = _write_tmp_sources(tmp, {"schema_version": 1, "sources": []})
             with mock.patch.object(search_mod, "_SEARCH_SOURCES_PATH", path), \
@@ -433,7 +433,7 @@ class FusionGuardTests(FusionTestBase):
                 env.pop("RUMOR_SEARCH_API_URL", None)
                 providers = search_mod.default_providers()
         self.assertEqual([type(p).__name__ for p in providers],
-                         ["So360Provider", "BaiduProvider"])
+                         ["So360Provider", "ToutiaoProvider", "BaiduProvider"])
 
 
 if __name__ == "__main__":

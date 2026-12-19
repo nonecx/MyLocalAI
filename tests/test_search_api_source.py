@@ -323,7 +323,7 @@ class SearchApiSourceBitwiseGuardTests(unittest.TestCase):
             env.pop("RUMOR_SEARCH_API_URL", None)
             providers = search_mod.default_providers()
         self.assertEqual([type(p).__name__ for p in providers],
-                         ["So360Provider", "BaiduProvider"])
+                         ["So360Provider", "ToutiaoProvider", "BaiduProvider"])
 
     def test_search_all_output_shape_unchanged_without_api_sources(self):
         path = _write_tmp_sources(self._tmp.name, {"schema_version": 1, "sources": []})
@@ -358,13 +358,13 @@ class SearchApiSourceBitwiseGuardTests(unittest.TestCase):
         self.assertFalse(out.get("blocked", False))
 
     def test_default_providers_fallback_unchanged_when_backends_empty(self):
-        # RUMOR_SEARCH_BACKENDS 显式置空且无 API 源：兜底 [So360, Baidu] 与从前一致。
+        # RUMOR_SEARCH_BACKENDS 显式置空且无 API 源：兜底 [So360, 头条, Baidu]。
         path = _write_tmp_sources(self._tmp.name, {"schema_version": 1, "sources": []})
         with mock.patch.object(search_mod, "_SEARCH_SOURCES_PATH", path), \
                 mock.patch.dict(os.environ, {"RUMOR_SEARCH_BACKENDS": " "}):
             providers = search_mod.default_providers()
         self.assertEqual([type(p).__name__ for p in providers],
-                         ["So360Provider", "BaiduProvider"])
+                         ["So360Provider", "ToutiaoProvider", "BaiduProvider"])
 
     def test_bundled_sources_without_keys_not_assembled(self):
         # 包内文件声明了 bing/bocha，但密钥缺失 → "enabled + 密钥共同决定"的启用
@@ -381,7 +381,7 @@ class SearchApiSourceBitwiseGuardTests(unittest.TestCase):
                                       side_effect=AssertionError("不应发请求")):
                 providers = search_mod.default_providers()
         self.assertEqual([type(p).__name__ for p in providers],
-                         ["So360Provider", "BaiduProvider"])
+                         ["So360Provider", "ToutiaoProvider", "BaiduProvider"])
 
     def test_bundled_sources_with_keys_assembled_first(self):
         # 两个密钥都配上 → API 源进默认装配且排在爬虫源前面（专用 API 优先口径）。
@@ -393,7 +393,7 @@ class SearchApiSourceBitwiseGuardTests(unittest.TestCase):
             providers = search_mod.default_providers()
         self.assertEqual([type(p).__name__ for p in providers],
                          ["ApiSearchProvider", "ApiSearchProvider",
-                          "So360Provider", "BaiduProvider"])
+                          "So360Provider", "ToutiaoProvider", "BaiduProvider"])
         self.assertEqual([p.name for p in providers[:2]], ["bing", "bocha"])
         # 只配一把钥匙：只有对应的源进装配。
         with mock.patch.dict(os.environ, {"BING_SEARCH_API_KEY": "test-key",
@@ -402,7 +402,8 @@ class SearchApiSourceBitwiseGuardTests(unittest.TestCase):
             env.pop("RUMOR_SEARCH_BACKENDS", None)
             providers = search_mod.default_providers()
         self.assertEqual([type(p).__name__ for p in providers],
-                         ["ApiSearchProvider", "So360Provider", "BaiduProvider"])
+                         ["ApiSearchProvider", "So360Provider",
+                          "ToutiaoProvider", "BaiduProvider"])
 
 
 class SearchApiSourceFailureCounterTests(unittest.TestCase):
