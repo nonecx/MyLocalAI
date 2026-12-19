@@ -212,8 +212,16 @@ cp .env.example .env        # Windows PowerShell: Copy-Item .env.example .env
 
 **① 源优先级**：结构化源优先于网页解析源，顺序固定为
 `search_sources.json` 的 API 源（`sources`，bing/bocha）→ RSS/Atom 源（`rss_sources`）→
-网页解析源（`RUMOR_SEARCH_BACKENDS=so360,baidu`，默认）。结构化源结果稳定、无验证码，
-是生产推荐形态；一个结构化源都没启用时装配结果与从前完全一致（既有守卫用例锁定）。
+网页解析源（`RUMOR_SEARCH_BACKENDS=so360,toutiao,baidu`，默认）。结构化源结果稳定、无验证码，
+是生产推荐形态；一个结构化源都没启用时只装配默认网页解析源（既有守卫用例锁定）。
+
+**网页源后备（2026-12-19）**：实测 360 主源会间歇性返回人机验证页并进入 1800 秒冷却，
+百度则稳定 302 跳安全验证；只有 `so360,baidu` 两源时，监测平台巡查会连续多轮 0 候选。
+默认网页源因此改为 `so360,toutiao,baidu`：新增 `ToutiaoProvider`（`so.toutiao.com`
+服务端渲染结果页），在 360/百度不可用时仍返回与监控词相关的候选；其 `/search/jump`
+跳转链接会逐层还原真实 http(s) URL，非 http(s) 目标丢弃，自身 403/验证页与 360 共用冷却表。
+`RUMOR_SEARCH_BACKENDS=so360,baidu` 可显式关闭该后备；`search_all` 的 `engines` 会如实给出
+`toutiao` 槽位（`ok/count/blocked/reason`）。
 
 **② 反爬识别与冷却**：共用判定 `detect_verification_page()` 三路信号任一命中即算拦截页——
 关键词（`wappass`/`captcha`/`geetest`/安全验证/人机验证/异常流量/`unusual traffic`/
@@ -492,7 +500,7 @@ scripts\ci.cmd
 .venv/Scripts/python.exe tests/rumor_agent_e2e.py --out .tmp/verify/out
 ```
 
-离线套件共 3345 个用例（unittest discover 全量；2026-12-18 合并后实测计数；在 mainline 3192 基础上含本次 P0/P1 巡查修复新增/增补 140 例：`tests/test_platform_contract_v2.py`、`tests/test_platform_events.py`、`tests/test_platform_time_fields.py`、`tests/test_llm_json_diagnostics.py` 四个新文件，以及 `tests/test_platform_report.py`/`test_platform_dedup.py`/`test_platform_heat.py`/`test_platform_risk.py`/`test_platform_rules.py`/`test_platform_store.py`/`test_platform_runner.py`/`test_platform_api.py` 等增补；另含本轮预算/进度新增 13 例：`tests/test_platform_runner.py` 7 例、`tests/test_platform_scheduler.py` 4 例、`tests/test_platform_api.py` 2 例；此前 3192 含 10fe1a8 巡查报告修复新增 12 例：`tests/test_platform_report.py` 8 例、`tests/test_llm_resilience.py` 4 例；更早 3180 含 `tests/test_search_telemetry.py` 4 个 observer 专项用例及研究流水线 68/68 定向通过；全量运行结果见下方说明）。新增模型设置自定义提供方恢复提示回归测试于 2026-12-15 实测；2026-12-14 主张适配/资料收集覆盖回归分支实测
+离线套件共 3356 个用例（unittest discover 全量；2026-12-19 检索后备修复新增 11 例 `tests/test_search_toutiao.py` 后实测计数，此前 2026-12-18 合并后为 3345；在 mainline 3192 基础上含本次 P0/P1 巡查修复新增/增补 140 例：`tests/test_platform_contract_v2.py`、`tests/test_platform_events.py`、`tests/test_platform_time_fields.py`、`tests/test_llm_json_diagnostics.py` 四个新文件，以及 `tests/test_platform_report.py`/`test_platform_dedup.py`/`test_platform_heat.py`/`test_platform_risk.py`/`test_platform_rules.py`/`test_platform_store.py`/`test_platform_runner.py`/`test_platform_api.py` 等增补；另含本轮预算/进度新增 13 例：`tests/test_platform_runner.py` 7 例、`tests/test_platform_scheduler.py` 4 例、`tests/test_platform_api.py` 2 例；此前 3192 含 10fe1a8 巡查报告修复新增 12 例：`tests/test_platform_report.py` 8 例、`tests/test_llm_resilience.py` 4 例；更早 3180 含 `tests/test_search_telemetry.py` 4 个 observer 专项用例及研究流水线 68/68 定向通过；全量运行结果见下方说明）。新增模型设置自定义提供方恢复提示回归测试于 2026-12-15 实测；2026-12-14 主张适配/资料收集覆盖回归分支实测
 （该 3069 项基线已含 +17 例：批次降级聚合、监测 0 结果 quality、started_at、证据 domain 双兜底）；2026-12-07 第三轮体验修复后实测
 （+22 例：`tests/test_ux_round2_health_fix.py` 健康可达性、`test_ux_round2_small_fixes.py`
 隐私中文 400 与模型配置 GET→PUT 回环、`test_ux_round2_data_fixes.py` 批次 as_of/监测 0 结果解释/

@@ -478,7 +478,7 @@ class RssProviderTests(_ResilienceTestBase):
         with mock.patch.object(search_mod, "_SEARCH_SOURCES_PATH", path):
             providers = search_mod.default_providers()
         self.assertEqual([type(p).__name__ for p in providers],
-                         ["So360Provider", "BaiduProvider"])
+                         ["So360Provider", "ToutiaoProvider", "BaiduProvider"])
 
     def test_missing_or_bad_pubdate_keeps_item(self):
         xml = ("<rss version=\"2.0\"><channel><item><title>某说法核查</title>"
@@ -533,7 +533,7 @@ class RssProviderTests(_ResilienceTestBase):
                                           "BOCHA_API_KEY": ""}):
             providers = search_mod.default_providers()
         self.assertEqual([type(p).__name__ for p in providers],
-                         ["So360Provider", "BaiduProvider"])
+                         ["So360Provider", "ToutiaoProvider", "BaiduProvider"])
 
     def test_enabled_rss_source_assembled_before_web_sources(self):
         path = self.write_sources({
@@ -547,7 +547,8 @@ class RssProviderTests(_ResilienceTestBase):
             summary = search_mod.source_config_summary()
         # 源优先级：结构化 RSS 源排在网页解析源之前
         self.assertEqual([type(p).__name__ for p in providers],
-                         ["RssProvider", "So360Provider", "BaiduProvider"])
+                         ["RssProvider", "So360Provider", "ToutiaoProvider",
+                          "BaiduProvider"])
         self.assertTrue(summary["sources_configured"])
         self.assertEqual(summary["rss_sources"], ["gov-rss"])
 

@@ -2,8 +2,12 @@
 """检索层：向搜索引擎查询与文本相关的事件，抓取原文做证据。
 
 设计要点（来自对本机网络的实测）：
-  - 360 搜索（so.com）是唯一稳定可用的搜索后端 → 主力；百度首页搜索可用但
-    连续请求会触发验证码（302 跳 wappass.baidu.com）→ 备用，触发后降级 30 分钟。
+  - 360 搜索（so.com）为主力；百度首页搜索连续请求会触发验证码（302 跳
+    wappass.baidu.com），只在最后兜底，触发后降级 30 分钟。
+  - 头条搜索（so.toutiao.com）是网页解析后备源：360 被验证码冷却、百度 302 时
+    仍能返回与查询相关的标题/摘要；默认装配顺序 `so360,toutiao,baidu`。
+    它的结果链接是 toutiao.com 聚合链接（可能包着外部 h5_url），解析时还原并
+    只接受 http/https，避免把跳转地址/非网页协议当来源。
   - 证据以搜索结果摘要为主：很多原文页（公众号、百家号、澎湃）有反爬，全文抓取
     是机会式的，抓不到不影响判定。
   - fetch_article 做了 SSRF 防护：只允许 http/https、逐跳（含每个重定向目标）解析
@@ -69,7 +73,7 @@ import time
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Tuple
-from urllib.parse import quote, urldefrag, urljoin, urlparse
+from urllib.parse import parse_qs, quote, urldefrag, unquote, urljoin, urlparse
 
 import requests
 
@@ -475,6 +479,123 @@ class BaiduProvider:
             results.append(SearchResult(self.name, rank, title, url, snippet, date,
                                         classify_domain(url)))
         return results
+
+
+class ToutiaoProvider:
+    """头条搜索（so.toutiao.com）网页解析后备源。
+
+    存在理由：2026-12-19 实测 360 主源会间歇性返回人机验证页并冷却 1800 秒，
+    百度稳定 302 跳安全验证；此时若没有第二个可用网页源，巡检会连续多轮
+    0 候选（报告只能写"本轮无候选条目"）。头条搜索在同样网络下仍返回与查询
+    相关的 4–5 条结果，作为网页源的后备。
+
+    结果页是服务端渲染的 `l-card` 卡片：标题在 `l-card-title` 里的
+    `/search/jump?...` 跳转链接，摘要在其后的 `l-paragraph`。跳转链接的
+    `url` 参数可能再包一层 `h5_url`（如 https://toutiao.com/group/<id>/）；
+    解析时逐层取真实 URL。只接受 http/https，非法链接丢弃；单条解析失败
+    不影响其他条目。反爬口径与 So360/Baidu 一致：403/429 或解析不出结果且
+    命中验证页 → 共享冷却表；冷却期内零外发。
+    """
+
+    name = "toutiao"
+
+    def search(self, query: str, k: int = 6) -> Tuple[List[SearchResult], Optional[str]]:
+        cooling = source_cooldown(self.name)
+        if cooling.get("active"):
+            return [], (f"头条后端已冷却（{cooling.get('reason')}，"
+                        f"剩余 {int(cooling.get('remaining_s', 0) or 0)} 秒）")
+        url = "https://so.toutiao.com/search?keyword=" + quote(query)
+        try:
+            resp = requests.get(url, headers=_HEADERS, timeout=_SEARCH_TIMEOUT)
+        except requests.RequestException as exc:
+            return [], f"头条请求失败: {type(exc).__name__}"
+        page = getattr(resp, "text", "") or ""
+        if resp.status_code in (403, 429):
+            reason = detect_verification_page(page) or f"头条返回HTTP {resp.status_code}"
+            return [], _note_blocked(self.name, reason)
+        if resp.status_code != 200:
+            return [], f"头条返回HTTP {resp.status_code}"
+        results = self.parse(page)[:k]
+        if not results:
+            reason = detect_verification_page(page)
+            if reason:
+                return [], _note_blocked(self.name, reason)
+        return results, None
+
+    def parse(self, page: str) -> List[SearchResult]:
+        """解析结果页：`l-card` 卡片 → `l-card-title` 标题 + `l-paragraph` 摘要。"""
+        title_re = re.compile(
+            r'<div[^>]*class="[^"]*l-card-title[^"]*"[^>]*>\s*'
+            r'<a[^>]*href="([^"]+)"[^>]*>(.*?)</a>', re.S)
+        matches = list(title_re.finditer(page or ""))
+        results: List[SearchResult] = []
+        for i, match in enumerate(matches):
+            href = _html.unescape(match.group(1)).strip()
+            title = _strip_tags(match.group(2))
+            if not title or not href:
+                continue
+            url = self._resolve_url(href)
+            if not url:
+                continue
+            end = matches[i + 1].start() if i + 1 < len(matches) else len(page)
+            block = page[match.end():min(end, match.end() + 12000)]
+            sm = re.search(
+                r'<div[^>]*class="[^"]*l-paragraph[^"]*"[^>]*>(.*?)</div>',
+                block, re.S)
+            snippet = _strip_tags(sm.group(1)) if sm else ""
+            date = self._card_date(page, match.start(), snippet, url)
+            results.append(SearchResult(
+                self.name, len(results) + 1, title[:200], url, snippet[:1000],
+                date, classify_domain(url)))
+        return results
+
+    @staticmethod
+    def _card_date(page: str, anchor_start: int, snippet: str, url: str) -> Optional[str]:
+        """优先取卡片元数据 createTime（10/13 位时间戳），退回摘要/URL 日期。
+
+        头条卡片在标题前的 data-log/cr-params 里带 ``createTime``；时间戳按
+        北京时间折算成日期。取不到/坏值不影响候选，只是 date=None。
+        """
+        prefix = page[max(0, anchor_start - 8000):anchor_start]
+        stamps = re.findall(r'createTime(?:&quot;|")\s*:\s*(?:&quot;|")(\d{10,13})', prefix)
+        if stamps:
+            try:
+                ts = int(stamps[-1])
+                if ts > 10 ** 11:
+                    ts //= 1000
+                if 946684800 <= ts <= 4102444800:
+                    return time.strftime("%Y-%m-%d", time.gmtime(ts + 8 * 3600))
+            except (ValueError, OverflowError, OSError):
+                pass
+        return extract_date(snippet, url)
+
+    @staticmethod
+    def _resolve_url(href: str) -> str:
+        """从 `/search/jump?...` 中还原真实文章 URL；只接受 http/https。"""
+        raw = (href or "").strip()
+        if raw.startswith("/"):
+            raw = "https://so.toutiao.com" + raw
+        if raw.startswith(("http://", "https://")):
+            candidate = raw
+        else:
+            return ""
+        # 跳转链接可能有两层编码：/search/jump?url=<zlink>&...，zlink 的
+        # 查询串里再带 h5_url=<真实文章>。逐层解析，优先取最内层 h5_url。
+        try:
+            outer = parse_qs(urlparse(candidate).query)
+            if "/search/jump" in urlparse(candidate).path and outer.get("url"):
+                inner = unquote((outer.get("url") or [""])[0])
+                if not inner.startswith(("http://", "https://")):
+                    return ""
+                candidate = inner
+                deep = parse_qs(urlparse(inner).query)
+                h5 = unquote((deep.get("h5_url") or [""])[0])
+                if h5.startswith(("http://", "https://")):
+                    candidate = h5
+        except Exception:          # noqa: BLE001  解析坏链接按非法处理
+            return ""
+        parsed = urlparse(candidate)
+        return candidate if parsed.scheme in ("http", "https") and parsed.hostname else ""
 
 
 class GenericAPIProvider:
@@ -1123,16 +1244,20 @@ def default_providers() -> List[object]:
          无验证码，生产推荐形态）；
       2. search_sources.json 里**已启用**的 RSS/Atom 源（结构化备选：网页源被反爬
          拦住时仍有结果）；
-      3. RUMOR_SEARCH_BACKENDS 声明的网页解析源（逗号分隔：custom-api,so360,baidu，
-         默认 so360,baidu）；配了 RUMOR_SEARCH_API_URL 时 custom-api 才生效。
-    一个结构化源都没启用时返回值与从前逐位一致（既有装配契约不变，守卫用例锁定）。
+      3. RUMOR_SEARCH_BACKENDS 声明的网页解析源（逗号分隔：custom-api,so360,
+          toutiao,baidu，默认 so360,toutiao,baidu）；配了 RUMOR_SEARCH_API_URL 时
+          custom-api 才生效。toutiao 是反爬后备源：360 被验证码冷却/百度 302 时
+          仍可拿到候选；可用 RUMOR_SEARCH_BACKENDS=so360,baidu 显式关掉。
+    一个结构化源都没启用时只装配默认网页源（守卫用例随默认源同步更新）。
     结构化源缺失时 search_all 返回 sources_configured=false，让"只有网页源、遇反爬
     无备用"这件事可见（见 source_config_summary / /api/health）。
     """
     order = [s.strip().lower() for s in
-             os.environ.get("RUMOR_SEARCH_BACKENDS", "so360,baidu").split(",") if s.strip()]
+             os.environ.get("RUMOR_SEARCH_BACKENDS",
+                            "so360,toutiao,baidu").split(",") if s.strip()]
     mapping: Dict[str, Callable[[], object]] = {
         "so360": So360Provider,
+        "toutiao": ToutiaoProvider,
         "baidu": BaiduProvider,
         "custom-api": lambda: GenericAPIProvider(
             os.environ["RUMOR_SEARCH_API_URL"],
@@ -1152,7 +1277,7 @@ def default_providers() -> List[object]:
     structured = _build_api_providers() + _build_rss_providers()
     if structured:
         return structured + out
-    return out or [So360Provider(), BaiduProvider()]
+    return out or [So360Provider(), ToutiaoProvider(), BaiduProvider()]
 
 
 
@@ -1644,8 +1769,8 @@ def _source_summary(provs: List[object]) -> Dict[str, object]:
                    "sources_file_exists": False, "error": ""}
     summary["web_sources"] = [str(getattr(p, "name", "") or type(p).__name__)
                               for p in provs
-                              if isinstance(p, (So360Provider, BaiduProvider,
-                                                GenericAPIProvider))]
+                              if isinstance(p, (So360Provider, ToutiaoProvider,
+                                                BaiduProvider, GenericAPIProvider))]
     return summary
 
 
