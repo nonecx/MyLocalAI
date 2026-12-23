@@ -2,7 +2,7 @@
   "_comment": "热门监测平台规则（platform 包）：改这里而非改代码。加载器见 platform/rules.py。",
   "enabled": false,
   "scan_interval_s": 900,
-  "scan_deadline_s": 300,
+  "scan_deadline_s": 3600,
   "max_queries_per_scan": 5,
   "max_candidates_per_query": 8,
   "screen": {
@@ -10,9 +10,9 @@
     "heat_screen_e": 20
   },
   "deep_verify": {
-    "_comment": "深查（RumorAgent 全链路）预算：单次巡检最多深查几条、总时限多少秒。",
+    "_comment": "深查（RumorAgent 全链路）预算：单次巡检最多深查几条、总时限多少秒（默认 3600 秒 = 1 小时；0/负值由加载器回退默认）。",
     "max_per_scan": 3,
-    "deadline_s": 180
+    "deadline_s": 3600
   },
   "dedup": {
     "_comment": "指纹去重阈值（与 assistant_rules.json 的 fingerprint_threshold 同口径）。",
@@ -29,13 +29,13 @@
     ]
   },
   "report": {
-    "_comment": "巡检报告：每轮巡检结束生成一次报告。LLM 做语言组织与逻辑判断、不做真假判断；enabled=false 时只出代码汇总（counts/topic_stats/highlights/changes，不调 LLM）。max_tokens 是含推理内容的输出预算（high 推理档会先消耗思考 token 再写 JSON），默认 100000、上限 500000；deadline_s 为 [10,600] 秒，默认 600 秒（10 分钟）以容纳 high 推理、完整 JSON 正文、重试/备用链与长报告。",
+    "_comment": "巡检报告：每轮巡检结束生成一次报告。LLM 做语言组织与逻辑判断、不做真假判断；enabled=false 时只出代码汇总（counts/topic_stats/highlights/changes，不调 LLM）。max_tokens 是含推理内容的输出预算（high 推理档会先消耗思考 token 再写 JSON），默认 1000000、上限 5000000；deadline_s 为 [10,3600] 秒，默认 3600 秒（1 小时）以容纳 high 推理、完整 JSON 正文、重试/备用链与长报告。",
     "enabled": true,
     "max_llm_calls": 1,
     "max_entries": 20,
     "max_chars_per_entry": 300,
-    "deadline_s": 600,
-    "max_tokens": 100000,
+    "deadline_s": 3600,
+    "max_tokens": 1000000,
     "max_parse_retries": 1
   },
   "watch_queries": [],

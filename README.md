@@ -1216,7 +1216,7 @@ CLI + 计划任务是另一通道），隐私 fail-closed（外部检索未授�
 - **偏好现取**：平台与订阅链路的每个外发决策点读 `core.privacy.current_preferences()`
   （按文件签名缓存、PUT 后立即失效），隐私面板保存后下一请求即生效、无需重启。
   守护测试：`tests/test_outbound_guard_fix.py`、`tests/test_privacy_freshness_fix.py`。
-- **巡查时限与手动深查豁免**：`platform_rules.json` 的 `scan_deadline_s` 默认 **300 秒**，设为
+- **巡查时限与手动深查豁免**：`platform_rules.json` 的 `scan_deadline_s` 默认 **3600 秒（1 小时）**，设为
   `0` 表示扫描阶段不限时。手动巡查可选“深查/报告不限预算与时限”，只豁免本地深查额度及
   深查/报告 deadline；不保证外部模型、检索服务、网络或供应商自身请求超时/故障成功。自动巡查
   不启用此选项；取消信号、隐私授权、外发安全门和结果保存策略仍照常生效。
@@ -1239,8 +1239,9 @@ CLI + 计划任务是另一通道），隐私 fail-closed（外部检索未授�
 全部或一个启用话题，选单话题时信息流只呈现该话题。
 
 深查热度门槛默认 `screen.heat_screen_e=20`（此前为 30、更早为 40），让更多中等热度候选进入深查；
-本地话术风险命中仍可独立触发。单轮深查数量与时限仍由 `deep_verify.max_per_scan` 和
-`deep_verify.deadline_s` 控制，门槛调低不绕过隐私授权、预算、截止时间或模型服务自身限制。
+本地话术风险命中仍可独立触发。单轮深查数量与时限仍由 `deep_verify.max_per_scan`（默认 3）和
+`deep_verify.deadline_s`（默认 **3600 秒 = 1 小时**）控制，门槛调低不绕过隐私授权、预算、截止时间或模型服务自身限制；
+整轮扫描墙钟 `scan_deadline_s` 同为 3600 秒（1 小时）。
 
 平台页 `POST /api/platform/scan` 支持可选 JSON `{ "query_id": <监控词ID> }`：省略请求体或
 留空时仍巡查全部启用话题；指定 ID 时只对该启用话题执行本次手动巡查、收集条目并生成报告，
@@ -1292,16 +1293,19 @@ CLI + 计划任务是另一通道），隐私 fail-closed（外部检索未授�
   每种降级都有中文原因，title/summary 与每个话题的 `topic_reports` 由代码兜底
   （LLM 正常但个别话题缺失时也按话题字段级兜底，标 `source:"code_fallback"`），
   **绝不为有输出而编**。
-- **输出预算与时限（2026-12-18 修复，后续按用户口径提升）**：`report.max_tokens` 默认
-  **100000**、合法区间 `[200,500000]`（历史：默认 1200→16000→100000，上限
-  4000→32000→500000）；`report.deadline_s` 默认 **600 秒（10 分钟）**、合法区间
-  `[10,600]`（历史 60→180→600）；`report.max_parse_retries` 默认 **1**、合法区间
+- **输出预算与时限（2026-12-19 再提升）**：`report.max_tokens` 默认
+  **1000000**、合法区间 `[200,5000000]`（历史：默认 1200→16000→100000→1000000，上限
+  4000→32000→500000→5000000）；`report.deadline_s` 默认 **3600 秒（1 小时）**、合法区间
+  `[10,3600]`（历史 60→180→600→3600）；`report.max_parse_retries` 默认 **1**、合法区间
   `[0,3]`（解析类失败在同一 deadline 内最多重试次数）。`platform_rules.json`、`platform/rules.py`、
   `platform/report/pipeline.py` 与 `runner._build_report` 的兜底默认同值。
+  同批把巡查时限一并上调：`scan_deadline_s` 300→**3600**、`deep_verify.deadline_s` 180→**3600**，
+  平台 runner 装配 RumorAgent 时把其单条 `deadline_s` 设为 `deep_verify.deadline_s`（不再固定在
+  内置默认 150s 提前掐断）。
   **high 推理档的思考过程同样占用输出预算**：实测 1200/4000 时正文被截断或为空
-  （`finish_reason=length`），8000/16000 才能完整返回 JSON；默认 10 万给多话题洞察、
+  （`finish_reason=length`），8000/16000 才能完整返回 JSON；默认 100 万给多话题洞察、
   重试与备用链留足余量，调低 `max_tokens` 或 `deadline_s` 前先按所用模型的推理档位
-  与报告规模评估；`scan_deadline_s` 等其他规则未改。
+  与报告规模评估。
 - **失败归类口径**：`llm_status` 仍为七态封闭集，但不再把"模型有响应、正文不可用"
   误报成"模型不可用"：
   - 模型输出无法解析（如 `chat_json` 返回「模型返回无法解析的JSON」），以及输出被截断
@@ -1330,7 +1334,7 @@ CLI + 计划任务是另一通道），隐私 fail-closed（外部检索未授�
   上报 `{stage, label, detail, percent, query?, query_index?, query_total?,
   candidate_index?, candidate_total?}`：`preparing`（准备巡查）→ `collecting`
   （采集与初筛，按话题/候选推进，空话题不卡住）→ `verifying`（仅实际进入深查时上报
-  当前话题/候选）→ `reporting`（正在生成巡查报告，说明最长约 10 分钟）→
+  当前话题/候选）→ `reporting`（正在生成巡查报告，说明最长约 1 小时）→
   `finishing`（落库/收尾）；`percent` 单调不降 0–100，回调异常不影响巡查，早退/
   取消/报告失败也收口到 100。`PlatformScheduler` 线程安全保存进行中快照并通过
   `GET /api/platform/status` 的 `progress` 暴露（含后端实时 `elapsed_s`）；手动占位与
@@ -1339,12 +1343,12 @@ CLI + 计划任务是另一通道），隐私 fail-closed（外部检索未授�
   显示 `#platformScanProgress` 进度条（`role="progressbar"` + aria 取值/标签）：阶段
   中文标签、百分比、当前详情、已用时（每 2 秒轮询刷新），无进度/结束/失败即隐藏复位；
   刷新页面若巡检仍在进行可从 `/status` 恢复进度并续轮询；`SCAN_POLL_TIMEOUT_MS` 由
-  150000 调为 **1200000**（20 分钟），覆盖 10 分钟报告阶段，避免进度中途停更。
+  150000 调为 **7500000**（125 分钟），覆盖 1 小时扫描 + 1 小时报告阶段并留 5 分钟余量，避免进度中途停更。
 - **报告是增益面**：报告技能不可用 / LLM 失败 / 落库失败都只留 warning，巡检状态与
   返回绝不被拖累；`skipped`（未授权/无监控词）两条早退路径没有可汇总的一轮，不产报告。
 - 平台内部技能 `patrol-report`（`platform/report/SKILL.md`）**不占十三项用户能力
   枚举**、不新开对话 action；对话侧只经既有只读工具 `platform_feed` 触达。
-- 测试：`tests/test_platform_report.py`（78 例：聚合/分话题隔离/六模块与时间范围/叙述/安全闸/截断/七态降级与错误归类/代码兜底/深查拆分/候选漏斗/comparison/data_quality/notices/时间跨度/`E79` 条目 ID 兼容/六类洞察形状/预算默认 100000/600 与 500001→500000、601→600 边界/解析重试/坏输入/payload 兼容），`tests/test_llm_resilience.py`（15 例，含 `finish_reason=length` 预算耗尽不再把思考草稿当正文、`stop` 兜底保留），`tests/test_platform_scheduler.py`（含手动触发与自动循环进度快照、实时 elapsed_s、结束后 progress=null、旧 StubRunner 兼容），`tests/test_platform_runner.py`（含报告 deadline 兜底 600s、进度阶段/百分比/话题候选字段/回调异常隔离/早退与报告失败收口），`tests/test_platform_api.py`（含 `/status.progress` 透传、进度条 aria/渲染/隐藏复位/轮询超时静态契约）；事件聚类见 `tests/test_platform_events.py`，URL 去重键见 `tests/test_platform_dedup.py`，v15 时间/存量字段与回填见 `tests/test_platform_time_fields.py`，LLM 完成诊断与默认关闭 reasoning 见 `tests/test_llm_json_diagnostics.py`，报告契约 v2 见 `tests/test_platform_contract_v2.py`；另有 `test_platform_heat` / `test_platform_risk` / `test_platform_rules` / `test_platform_store` / `test_platform_tool` 的既有接线与持久化回归。
+- 测试：`tests/test_platform_report.py`（78 例：聚合/分话题隔离/六模块与时间范围/叙述/安全闸/截断/七态降级与错误归类/代码兜底/深查拆分/候选漏斗/comparison/data_quality/notices/时间跨度/`E79` 条目 ID 兼容/六类洞察形状/预算默认 1000000/3600 与 5000001→5000000、3601→3600 边界/解析重试/坏输入/payload 兼容），`tests/test_llm_resilience.py`（15 例，含 `finish_reason=length` 预算耗尽不再把思考草稿当正文、`stop` 兜底保留），`tests/test_platform_scheduler.py`（含手动触发与自动循环进度快照、实时 elapsed_s、结束后 progress=null、旧 StubRunner 兼容），`tests/test_platform_runner.py`（含报告 deadline 兜底 3600s、进度阶段/百分比/话题候选字段/回调异常隔离/早退与报告失败收口），`tests/test_platform_api.py`（含 `/status.progress` 透传、进度条 aria/渲染/隐藏复位/轮询超时静态契约）；事件聚类见 `tests/test_platform_events.py`，URL 去重键见 `tests/test_platform_dedup.py`，v15 时间/存量字段与回填见 `tests/test_platform_time_fields.py`，LLM 完成诊断与默认关闭 reasoning 见 `tests/test_llm_json_diagnostics.py`，报告契约 v2 见 `tests/test_platform_contract_v2.py`；另有 `test_platform_heat` / `test_platform_risk` / `test_platform_rules` / `test_platform_store` / `test_platform_tool` 的既有接线与持久化回归。
 
 ### P0/P1 巡查修复（2026-12-18，报告 schema v2；总 schema v15）
 
@@ -1355,13 +1359,15 @@ CLI + 计划任务是另一通道），隐私 fail-closed（外部检索未授�
 
 **LLM 调用、重试与诊断（截断/仅思考不再混成一句解析失败）**
 
-- `report` 默认规则：`max_tokens=100000`（历史 1200→16000→100000；合法区间
-  `[200,500000]`，旧上限 4000→32000→500000）、
-  `deadline_s=600`（历史 60→180→600；合法区间 `[10,600]`）、`max_parse_retries=1`（夹取
-  0–3）；`deep_verify.deadline_s` 默认 120→180；`report.enabled`、`max_llm_calls=1`、
+- `report` 默认规则：`max_tokens=1000000`（历史 1200→16000→100000→1000000；合法区间
+  `[200,5000000]`，旧上限 4000→32000→500000→5000000）、
+  `deadline_s=3600`（历史 60→180→600→3600；合法区间 `[10,3600]`）、`max_parse_retries=1`（夹取
+  0–3）；`deep_verify.deadline_s` 默认 120→180→3600（1 小时）；`scan_deadline_s` 默认 300→3600；
+  `report.enabled`、`max_llm_calls=1`、
   `max_entries=20`、`max_chars_per_entry=300` 不变。`platform_rules.json`、
   `platform/rules.py`、`pipeline.DEFAULT_REPORT_RULES` 与 `runner._build_report` 的兜底
-  默认同值。**high 推理档的思考过程同样占用输出预算**：实测 1200/4000 时正文被截断或
+  默认同值；平台 runner 装配 RumorAgent 时把单条深查 `deadline_s` 对齐为 `deep_verify.deadline_s`。
+  **high 推理档的思考过程同样占用输出预算**：实测 1200/4000 时正文被截断或
   为空（`finish_reason=length`），8000/16000 才能完整返回 JSON；调低 `max_tokens` 前先
   按所用模型的推理档位留足预算。
 - 报告默认调用 `chat_json(..., extra_params={})`，显式不发送模型注册表的 reasoning 档位；
