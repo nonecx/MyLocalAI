@@ -1103,8 +1103,8 @@ class TestReportWiring(_RunnerTestBase):
         self.assertEqual(len(store.saved_reports), 1)      # 落库一次
         self.assertEqual(store.saved_reports[0]["scan_id"], 1)
 
-    def test_report_deadline_scope_defaults_to_600(self):
-        """rules 缺 report 段时 runner 兜底把报告 deadline 设成 600s（10 分钟）。"""
+    def test_report_deadline_scope_defaults_to_3600(self):
+        """rules 缺 report 段时 runner 兜底把报告 deadline 设成 3600s（1 小时）。"""
         from contextlib import nullcontext
 
         captured = []
@@ -1118,7 +1118,7 @@ class TestReportWiring(_RunnerTestBase):
             summary = runner.scan(queries=["自来水"])
         self.assertEqual(summary["status"], "completed")
         self.assertIn("report", summary)
-        self.assertEqual(captured[-1], 600.0)
+        self.assertEqual(captured[-1], 3600.0)
 
 
 class TestScanProgress(_RunnerTestBase):
@@ -1175,7 +1175,7 @@ class TestScanProgress(_RunnerTestBase):
         reporting = [e for e in events if e["stage"] == "reporting"]
         self.assertTrue(reporting)
         self.assertEqual(reporting[0]["percent"], 90.0)
-        self.assertIn("最长约 10 分钟", reporting[0]["detail"])
+        self.assertIn("最长约 1 小时", reporting[0]["detail"])
         self.assertEqual(events[-1]["stage"], "finishing")
         self.assertEqual(events[-1]["label"], "收尾")
 

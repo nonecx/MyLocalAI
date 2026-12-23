@@ -95,9 +95,10 @@
   };
 
   const SCAN_POLL_MS = 2000;
-  /* 报告阶段 deadline 默认 600s（10 分钟），扫描本身还有 scan_deadline_s；
-     轮询等待上限给 20 分钟，避免进度条在报告阶段中途被前端提前判超时停更。 */
-  const SCAN_POLL_TIMEOUT_MS = 1200000;
+  /* 报告阶段 deadline 默认 3600s（1 小时），扫描本身还有 scan_deadline_s（默认 3600s）；
+     轮询等待上限给 125 分钟（扫描 60 分钟 + 报告 60 分钟 + 5 分钟余量），
+     避免进度条在报告阶段中途被前端提前判超时停更。 */
+  const SCAN_POLL_TIMEOUT_MS = 7500000;
   /* 进度阶段中文兜底：后端事件自带 label 优先；仅缺 label 时按 stage 映射。 */
   const SCAN_PROGRESS_STAGES = {
     preparing: "准备巡查",

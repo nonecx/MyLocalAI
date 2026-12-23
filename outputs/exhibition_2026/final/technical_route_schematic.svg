@@ -1,0 +1,121 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="3200" height="2080" viewBox="0 0 1600 1040">
+<rect width="1600" height="1040" fill="#f2f8fb"/>
+<text x="60" y="40" dominant-baseline="text-before-edge" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="40" font-weight="700" fill="#17374b">判定与生成分离</text>
+<text x="424" y="51" dominant-baseline="text-before-edge" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="26" font-weight="400" fill="#4e6b7c">网络言论分析与谣言识别 · 技术路线</text>
+<text x="60" y="106" dominant-baseline="text-before-edge" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="22" font-weight="400" fill="#4e6b7c">结构化理解  →  确定性判定  →  受控解释与可追溯留痕</text>
+<rect x="60" y="153" width="1480" height="39" rx="7" fill="#dceef4" stroke="#dceef4" stroke-width="1"/>
+<text x="78" y="160" dominant-baseline="text-before-edge" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="20" font-weight="700" fill="#17374b">核心边界：LLM 负责理解与表达；代码掌握分数和标签的最终判定权。</text>
+<text x="60" y="213" dominant-baseline="text-before-edge" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="17" font-weight="700" fill="#307e9b">01  输入与编排</text>
+<text x="340" y="213" dominant-baseline="text-before-edge" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="17" font-weight="700" fill="#307e9b">02  理解 / 结构化数据</text>
+<text x="720" y="213" dominant-baseline="text-before-edge" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="17" font-weight="700" fill="#307e9b">03  三条独立确定性分析链</text>
+<text x="1240" y="213" dominant-baseline="text-before-edge" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="17" font-weight="700" fill="#307e9b">04  结论与留痕</text>
+<rect x="60" y="247" width="210" height="323" rx="14" fill="#ffffff" stroke="#b8d6e1" stroke-width="1"/>
+<rect x="60" y="247" width="6" height="323" rx="2" fill="#307e9b" stroke="#307e9b" stroke-width="1"/>
+<text x="82" y="264" dominant-baseline="text-before-edge" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="23" font-weight="700" fill="#17374b">输入与编排</text>
+<text x="82" y="303" dominant-baseline="text-before-edge" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="16" font-weight="400" fill="#4e6b7c">网络文本 / 对话</text>
+<text x="82" y="332" dominant-baseline="text-before-edge" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="16" font-weight="400" fill="#4e6b7c">文章数、阅读量</text>
+<text x="82" y="361" dominant-baseline="text-before-edge" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="16" font-weight="400" fill="#4e6b7c">留言量等计量</text>
+<text x="82" y="390" dominant-baseline="text-before-edge" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="16" font-weight="400" fill="#4e6b7c"></text>
+<text x="82" y="419" dominant-baseline="text-before-edge" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="16" font-weight="400" fill="#4e6b7c">拒绝预检 / 澄清</text>
+<text x="82" y="448" dominant-baseline="text-before-edge" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="16" font-weight="400" fill="#4e6b7c">白名单与权限校验</text>
+<text x="82" y="477" dominant-baseline="text-before-edge" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="16" font-weight="400" fill="#4e6b7c">历史指纹：先问再查</text>
+<rect x="340" y="247" width="290" height="205" rx="14" fill="#eef6fa" stroke="#b8d6e1" stroke-width="1"/>
+<rect x="340" y="247" width="6" height="205" rx="2" fill="#307e9b" stroke="#307e9b" stroke-width="1"/>
+<text x="362" y="264" dominant-baseline="text-before-edge" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="23" font-weight="700" fill="#17374b">文本 → 结构化信号</text>
+<text x="362" y="303" dominant-baseline="text-before-edge" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="17" font-weight="400" fill="#4e6b7c">LLM 仅做信号抽取</text>
+<text x="362" y="332" dominant-baseline="text-before-edge" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="17" font-weight="400" fill="#4e6b7c">情绪 / 攻击性 / 逻辑</text>
+<text x="362" y="361" dominant-baseline="text-before-edge" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="17" font-weight="400" fill="#4e6b7c">事实声明 / 话术等</text>
+<text x="362" y="390" dominant-baseline="text-before-edge" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="17" font-weight="400" fill="#4e6b7c">经 LLM 网关访问上游</text>
+<rect x="340" y="477" width="290" height="93" rx="14" fill="#edf7f7" stroke="#b8d6e1" stroke-width="1"/>
+<rect x="340" y="477" width="6" height="93" rx="2" fill="#307e9b" stroke="#307e9b" stroke-width="1"/>
+<text x="362" y="494" dominant-baseline="text-before-edge" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="23" font-weight="700" fill="#17374b">计量数据直达评分</text>
+<text x="362" y="533" dominant-baseline="text-before-edge" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="15" font-weight="400" fill="#4e6b7c">文章数 x / 阅读量 y / 留言量 z</text>
+<rect x="720" y="247" width="400" height="89" rx="14" fill="#ffffff" stroke="#b8d6e1" stroke-width="1"/>
+<rect x="720" y="247" width="6" height="89" rx="2" fill="#307e9b" stroke="#307e9b" stroke-width="1"/>
+<text x="742" y="264" dominant-baseline="text-before-edge" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="23" font-weight="700" fill="#17374b">言论分层 · 四档</text>
+<text x="742" y="303" dominant-baseline="text-before-edge" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="16" font-weight="400" fill="#4e6b7c">classic：情绪 s + 攻击性 a + 逻辑 r</text>
+<rect x="720" y="364" width="400" height="89" rx="14" fill="#ffffff" stroke="#b8d6e1" stroke-width="1"/>
+<rect x="720" y="364" width="6" height="89" rx="2" fill="#307e9b" stroke="#307e9b" stroke-width="1"/>
+<text x="742" y="381" dominant-baseline="text-before-edge" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="23" font-weight="700" fill="#17374b">谣言风险 · 五级</text>
+<text x="742" y="420" dominant-baseline="text-before-edge" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="15" font-weight="400" fill="#4e6b7c">rumor：事实声明门槛；可靠反驳证据只抬分</text>
+<rect x="720" y="481" width="400" height="89" rx="14" fill="#edf7f7" stroke="#b8d6e1" stroke-width="1"/>
+<rect x="720" y="481" width="6" height="89" rx="2" fill="#3d929a" stroke="#3d929a" stroke-width="1"/>
+<text x="742" y="498" dominant-baseline="text-before-edge" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="23" font-weight="700" fill="#17374b">关注度 · 闭式评分</text>
+<text x="742" y="537" dominant-baseline="text-before-edge" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="15" font-weight="400" fill="#4e6b7c">attention：E = f(x, y, z)，输入文章/阅读/留言量</text>
+<rect x="1240" y="247" width="300" height="323" rx="14" fill="#ffffff" stroke="#b8d6e1" stroke-width="1"/>
+<rect x="1240" y="247" width="6" height="323" rx="2" fill="#307e9b" stroke="#307e9b" stroke-width="1"/>
+<text x="1262" y="264" dominant-baseline="text-before-edge" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="23" font-weight="700" fill="#17374b">可审计结论</text>
+<text x="1262" y="303" dominant-baseline="text-before-edge" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="17" font-weight="400" fill="#4e6b7c">代码输出分数与标签</text>
+<text x="1262" y="332" dominant-baseline="text-before-edge" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="17" font-weight="400" fill="#4e6b7c">缺失组件显式降级</text>
+<text x="1262" y="361" dominant-baseline="text-before-edge" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="17" font-weight="400" fill="#4e6b7c">并降低置信度</text>
+<text x="1262" y="390" dominant-baseline="text-before-edge" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="17" font-weight="400" fill="#4e6b7c"></text>
+<text x="1262" y="419" dominant-baseline="text-before-edge" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="17" font-weight="400" fill="#4e6b7c">档案 / 结论 / 证据</text>
+<text x="1262" y="448" dominant-baseline="text-before-edge" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="17" font-weight="400" fill="#4e6b7c">写入 SQLite（WAL）</text>
+<text x="1262" y="477" dominant-baseline="text-before-edge" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="17" font-weight="400" fill="#4e6b7c">面向 Web / CLI / MCP</text>
+<polyline points="270,350 340,350" fill="none" stroke="#307e9b" stroke-width="2"/>
+<polygon points="340.00,350.00 330.10,354.78 330.10,345.22" fill="#307e9b"/>
+<polyline points="270,524 340,524" fill="none" stroke="#3d929a" stroke-width="2"/>
+<polygon points="340.00,524.00 330.10,528.78 330.10,519.22" fill="#3d929a"/>
+<polyline points="630,285 720,285" fill="none" stroke="#307e9b" stroke-width="2"/>
+<polygon points="720.00,285.00 710.10,289.78 710.10,280.22" fill="#307e9b"/>
+<polyline points="630,401 720,401" fill="none" stroke="#307e9b" stroke-width="2"/>
+<polygon points="720.00,401.00 710.10,405.78 710.10,396.22" fill="#307e9b"/>
+<polyline points="630,524 720,524" fill="none" stroke="#3d929a" stroke-width="2"/>
+<polygon points="720.00,524.00 710.10,528.78 710.10,519.22" fill="#3d929a"/>
+<polyline points="1120,291 1240,291" fill="none" stroke="#307e9b" stroke-width="2"/>
+<polygon points="1240.00,291.00 1230.10,295.78 1230.10,286.22" fill="#307e9b"/>
+<polyline points="1120,408 1240,408" fill="none" stroke="#307e9b" stroke-width="2"/>
+<polygon points="1240.00,408.00 1230.10,412.78 1230.10,403.22" fill="#307e9b"/>
+<polyline points="1120,525 1240,525" fill="none" stroke="#307e9b" stroke-width="2"/>
+<polygon points="1240.00,525.00 1230.10,529.78 1230.10,520.22" fill="#307e9b"/>
+<text x="660" y="260" dominant-baseline="text-before-edge" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="13" font-weight="400" fill="#4e6b7c">信号</text>
+<text x="650" y="375" dominant-baseline="text-before-edge" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="12" font-weight="400" fill="#4e6b7c">信号 + 证据</text>
+<rect x="60" y="614" width="570" height="121" rx="14" fill="#e7f3f7" stroke="#b8d6e1" stroke-width="1"/>
+<text x="82" y="632" dominant-baseline="text-before-edge" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="22" font-weight="700" fill="#3d929a">条件深读：只解释，不回写判定</text>
+<text x="82" y="673" dominant-baseline="text-before-edge" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="17" font-weight="400" fill="#4e6b7c">默认 E &gt; 66 才触发；也支持 Top-K 等触发模式</text>
+<text x="82" y="701" dominant-baseline="text-before-edge" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="17" font-weight="400" fill="#4e6b7c">深读独立缓存，不进入风险分或主分析缓存</text>
+<polyline points="920,570 920,614" fill="none" stroke="#3d929a" stroke-width="2" stroke-dasharray="8 6"/>
+<polygon points="920.00,614.00 915.22,604.10 924.78,604.10" fill="#3d929a"/>
+<text x="938" y="582" dominant-baseline="text-before-edge" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="14" font-weight="400" fill="#3d929a">满足触发条件</text>
+<rect x="720" y="614" width="400" height="121" rx="14" fill="#edf7f7" stroke="#b8d6e1" stroke-width="1"/>
+<rect x="720" y="614" width="6" height="121" rx="2" fill="#3d929a" stroke="#3d929a" stroke-width="1"/>
+<text x="742" y="631" dominant-baseline="text-before-edge" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="23" font-weight="700" fill="#17374b">受控生成</text>
+<text x="742" y="670" dominant-baseline="text-before-edge" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="17" font-weight="400" fill="#4e6b7c">结构化信号 + 40 项封闭议题</text>
+<text x="742" y="699" dominant-baseline="text-before-edge" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="17" font-weight="400" fill="#4e6b7c">LLM → JSON 解析</text>
+<polyline points="1120,674 1240,674" fill="none" stroke="#3d929a" stroke-width="2" stroke-dasharray="8 6"/>
+<polygon points="1240.00,674.00 1230.10,678.78 1230.10,669.22" fill="#3d929a"/>
+<rect x="1240" y="614" width="300" height="121" rx="14" fill="#edf7f7" stroke="#b8d6e1" stroke-width="1"/>
+<rect x="1240" y="614" width="6" height="121" rx="2" fill="#3d929a" stroke="#3d929a" stroke-width="1"/>
+<text x="1262" y="631" dominant-baseline="text-before-edge" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="23" font-weight="700" fill="#17374b">代码护栏 → 解释</text>
+<text x="1262" y="670" dominant-baseline="text-before-edge" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="15" font-weight="400" fill="#4e6b7c">证据校验 / 禁词 / 反方必填</text>
+<text x="1262" y="699" dominant-baseline="text-before-edge" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="15" font-weight="400" fill="#4e6b7c">丢弃标记降级；全失败用模板</text>
+<text x="60" y="774" dominant-baseline="text-before-edge" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="21" font-weight="700" fill="#17374b">代码展开的六步核验计划</text>
+<text x="398" y="780" dominant-baseline="text-before-edge" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="16" font-weight="400" fill="#4e6b7c">事实取证与传播取证并行；模型不能增删步骤</text>
+<rect x="60" y="846" width="205" height="60" rx="14" fill="#ffffff" stroke="#b8d6e1" stroke-width="1"/>
+<text x="79" y="864" dominant-baseline="text-before-edge" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="20" font-weight="700" fill="#17374b">① 抽取声明</text>
+<rect x="339" y="816" width="215" height="50" rx="14" fill="#edf7f7" stroke="#b8d6e1" stroke-width="1"/>
+<text x="358" y="830" dominant-baseline="text-before-edge" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="18" font-weight="700" fill="#17374b">② 事实取证</text>
+<rect x="339" y="887" width="215" height="50" rx="14" fill="#edf7f7" stroke="#b8d6e1" stroke-width="1"/>
+<text x="358" y="901" dominant-baseline="text-before-edge" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="18" font-weight="700" fill="#17374b">③ 传播取证</text>
+<rect x="658" y="846" width="220" height="60" rx="14" fill="#ffffff" stroke="#b8d6e1" stroke-width="1"/>
+<text x="679" y="864" dominant-baseline="text-before-edge" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="20" font-weight="700" fill="#17374b">④ 逐条评估</text>
+<rect x="978" y="846" width="220" height="60" rx="14" fill="#ffffff" stroke="#b8d6e1" stroke-width="1"/>
+<text x="999" y="864" dominant-baseline="text-before-edge" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="20" font-weight="700" fill="#17374b">⑤ 答案校验</text>
+<rect x="1298" y="846" width="242" height="60" rx="14" fill="#ffffff" stroke="#b8d6e1" stroke-width="1"/>
+<text x="1323" y="864" dominant-baseline="text-before-edge" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="20" font-weight="700" fill="#17374b">⑥ 结果落库</text>
+<polyline points="265,876 303,876" fill="none" stroke="#307e9b" stroke-width="2"/>
+<polyline points="303,876 303,841 339,841" fill="none" stroke="#307e9b" stroke-width="2"/>
+<polygon points="339.00,841.00 329.10,845.78 329.10,836.22" fill="#307e9b"/>
+<polyline points="303,876 303,912 339,912" fill="none" stroke="#307e9b" stroke-width="2"/>
+<polygon points="339.00,912.00 329.10,916.78 329.10,907.22" fill="#307e9b"/>
+<polyline points="554,841 602,841 602,912 554,912" fill="none" stroke="#307e9b" stroke-width="2"/>
+<polyline points="602,876 658,876" fill="none" stroke="#307e9b" stroke-width="2"/>
+<polygon points="658.00,876.00 648.10,880.78 648.10,871.22" fill="#307e9b"/>
+<polyline points="878,876 978,876" fill="none" stroke="#307e9b" stroke-width="2"/>
+<polygon points="978.00,876.00 968.10,880.78 968.10,871.22" fill="#307e9b"/>
+<polyline points="1198,876 1298,876" fill="none" stroke="#307e9b" stroke-width="2"/>
+<polygon points="1298.00,876.00 1288.10,880.78 1288.10,871.22" fill="#307e9b"/>
+<rect x="60" y="969" width="1480" height="34" rx="6" fill="#dceef4" stroke="#dceef4" stroke-width="1"/>
+<text x="77" y="975" dominant-baseline="text-before-edge" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="16" font-weight="700" fill="#17374b">工程支撑   JSON 外置规则  ·  AST 依赖约束  ·  网关：成功缓存 / single-flight / 请求预算  ·  SQLite WAL 留痕</text>
+<text x="60" y="1011" dominant-baseline="text-before-edge" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="13" font-weight="400" fill="#4e6b7c">依据：论文 §3.1—3.8、表1；实验上游模型：deepseek-v4.1-flash；不涉及本地模型训练/微调。</text>
+</svg>

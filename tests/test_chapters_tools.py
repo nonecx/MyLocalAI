@@ -49,6 +49,8 @@ def stub_service(payload=None, error=None):
 
 class ChaptersToolsTestBase(unittest.TestCase):
     def setUp(self):
+        from tests.privacy_test_support import enable_test_persistence
+        enable_test_persistence(self)
         self.service = DossierService(DossierStore(":memory:"))
         self.addCleanup(self.service.close)
         self.registry = ToolRegistry()

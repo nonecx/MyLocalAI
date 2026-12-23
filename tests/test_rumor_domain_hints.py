@@ -18,6 +18,7 @@ collect_evidence 的透传，与"不传逐位不变"守卫。
 
 from __future__ import annotations
 
+import inspect
 import sys
 import unittest
 from pathlib import Path
@@ -176,14 +177,38 @@ class TestPassThrough(unittest.TestCase):
         self.assertIsNone(captured.get("domain_hints"), "不传 → 透传 None")
 
     def test_agent_passes_hints_to_analysis_state(self):
-        """（主线合并后已不适用，删除说明见提交信息）
+        """RumorAgent.analyze(domain_hints=...) 透传到新建 AnalysisState。"""
+        self.assertIn("domain_hints", inspect.signature(RumorAgent.analyze).parameters)
+        recorded = []
 
-        原用例断言 RumorAgent.analyze(domain_hints=...) 向 AnalysisState 透传；
-        主线 rumor/agent.py 尚未接线 domain_hints 参数（冲突按"以最新主线为准"
-        取主线版），透传链只在 rumor/state.py 一层（由上方
-        test_state_passes_hints_to_collect_evidence 覆盖），agent 层无对象可测，
-        故移除。恢复 agent 层接线时随分支版一并恢复本用例。
-        """
+        class _StubState:
+            def __init__(self, text, funcs=None, on_component_done=None,
+                         source_profile=None, domain_hints=None):
+                recorded.append({"text": text, "source_profile": source_profile,
+                                 "domain_hints": domain_hints})
+                self.text = text
+                self.timings = {}
+                self.spans = {}
+
+            def peek(self, name):
+                return None
+
+            def ensure(self, name):
+                return {"error": "stub"}
+
+            def completed(self):
+                return []
+
+        with mock.patch("mylocalai.rumor.agent.AnalysisState", _StubState):
+            agent = RumorAgent(llm=None, use_default_llm=False)
+            agent.analyze(TEXT, domain_hints=HINTS)
+        self.assertEqual(recorded[0]["domain_hints"], HINTS)
+
+        recorded.clear()
+        with mock.patch("mylocalai.rumor.agent.AnalysisState", _StubState):
+            agent2 = RumorAgent(llm=None, use_default_llm=False)
+            agent2.analyze(TEXT)
+        self.assertIsNone(recorded[0]["domain_hints"], "不传 → 不启用领域定向提示")
 
 
 if __name__ == "__main__":

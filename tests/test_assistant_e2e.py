@@ -139,6 +139,8 @@ class AssistantE2EBase(unittest.TestCase):
         cls.client = TestClient(webapp.app)
 
     def setUp(self) -> None:
+        from tests.privacy_test_support import enable_test_persistence
+        enable_test_persistence(self)
         from mylocalai.assistant.loop import AssistantLoop
         from mylocalai.assistant.session_store import SessionStore
         from mylocalai.dossier.service import DossierService

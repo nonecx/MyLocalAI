@@ -412,6 +412,8 @@ class TestRoutingAndAllowlist(EvidenceToolTestBase):
 # ===========================================================================
 class TestRouteContextNoFabrication(unittest.TestCase):
     def setUp(self):
+        from tests.privacy_test_support import enable_test_persistence
+        enable_test_persistence(self)
         self.tmp = TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         # 会话域与档案域同库（tool_runs.dossier_id 有外键，分库会撞 FK）
