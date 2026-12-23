@@ -1168,8 +1168,8 @@ class TestDefaultLLMFn(unittest.TestCase):
         self.assertEqual(payload["llm_status"], "ok")
         self.assertEqual(payload["title"], "模型标题")
         self.assertEqual(seen["kw"]["temperature"], 0)
-        # 默认报告输出预算 100000；显式 extra_params={} 关闭 reasoning
-        self.assertEqual(seen["kw"]["max_tokens"], 100000)
+        # 默认报告输出预算 1000000；显式 extra_params={} 关闭 reasoning
+        self.assertEqual(seen["kw"]["max_tokens"], 1000000)
         self.assertEqual(seen["kw"]["extra_params"], {})
         self.assertEqual(seen["kw"]["namespace"], "platform_report")
 
@@ -1212,8 +1212,8 @@ class TestReportRules(unittest.TestCase):
     def test_default_report_section(self):
         self.assertEqual(pr.DEFAULT_RULES["report"],
                          {"enabled": True, "max_llm_calls": 1, "max_entries": 20,
-                          "max_chars_per_entry": 300, "deadline_s": 600,
-                          "max_tokens": 100000, "max_parse_retries": 1})
+                          "max_chars_per_entry": 300, "deadline_s": 3600,
+                          "max_tokens": 1000000, "max_parse_retries": 1})
 
     def test_package_file_report_valid(self):
         loaded, warnings = pr.load_rules()
@@ -1271,40 +1271,40 @@ class TestReportRules(unittest.TestCase):
         self.assertFalse(any("report" in w for w in warnings))
 
     def test_report_upper_bounds_clamped(self):
-        """500001 夹到 500000、deadline 601 夹到 600；正好等于上限的值原样通过。"""
-        path = self._write({"report": {"deadline_s": 601, "max_tokens": 500001}})
+        """5000001 夹到 5000000、deadline 3601 夹到 3600；正好等于上限的值原样通过。"""
+        path = self._write({"report": {"deadline_s": 3601, "max_tokens": 5000001}})
         loaded, warnings = pr.load_rules(str(path))
-        self.assertEqual(loaded["report"]["max_tokens"], 500000)
-        self.assertEqual(loaded["report"]["deadline_s"], 600)
-        self.assertTrue(any("report.max_tokens=500001" in w for w in warnings))
-        self.assertTrue(any("report.deadline_s=601" in w for w in warnings))
-        path = self._write({"report": {"deadline_s": 600, "max_tokens": 500000}})
+        self.assertEqual(loaded["report"]["max_tokens"], 5000000)
+        self.assertEqual(loaded["report"]["deadline_s"], 3600)
+        self.assertTrue(any("report.max_tokens=5000001" in w for w in warnings))
+        self.assertTrue(any("report.deadline_s=3601" in w for w in warnings))
+        path = self._write({"report": {"deadline_s": 3600, "max_tokens": 5000000}})
         loaded, warnings = pr.load_rules(str(path))
-        self.assertEqual(loaded["report"]["max_tokens"], 500000)
-        self.assertEqual(loaded["report"]["deadline_s"], 600)
+        self.assertEqual(loaded["report"]["max_tokens"], 5000000)
+        self.assertEqual(loaded["report"]["deadline_s"], 3600)
         self.assertFalse(any("report" in w for w in warnings))
 
     def test_patrol_report_coerces_rules(self):
         report = PatrolReport(rules={"max_llm_calls": 99, "max_entries": 0,
                                      "max_chars_per_entry": 10, "enabled": "x",
-                                     "deadline_s": 9999, "max_tokens": 500001,
+                                     "deadline_s": 9999, "max_tokens": 5000001,
                                      "max_parse_retries": 99})
         self.assertEqual(report.rules["max_llm_calls"], 5)
         self.assertEqual(report.rules["max_entries"], 1)
         self.assertEqual(report.rules["max_chars_per_entry"], 50)
         self.assertEqual(report.rules["max_parse_retries"], 3)   # 99 夹取到 3
         self.assertTrue(report.rules["enabled"])   # 坏类型退默认 True
-        self.assertEqual(report.rules["deadline_s"], 600)
-        self.assertEqual(report.rules["max_tokens"], 500000)
+        self.assertEqual(report.rules["deadline_s"], 3600)
+        self.assertEqual(report.rules["max_tokens"], 5000000)
 
     def test_patrol_report_default_budget_and_deadline(self):
         report = PatrolReport()
-        self.assertEqual(report.rules["max_tokens"], 100000)
-        self.assertEqual(report.rules["deadline_s"], 600)
+        self.assertEqual(report.rules["max_tokens"], 1000000)
+        self.assertEqual(report.rules["deadline_s"], 3600)
         report = PatrolReport(rules={})
         self.assertEqual(report.rules, {
             "enabled": True, "max_llm_calls": 1, "max_entries": 20,
-            "max_chars_per_entry": 300, "deadline_s": 600, "max_tokens": 100000,
+            "max_chars_per_entry": 300, "deadline_s": 3600, "max_tokens": 1000000,
             "max_parse_retries": 1})
 
 

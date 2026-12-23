@@ -41,14 +41,15 @@ class TestDefaults(unittest.TestCase):
         self.assertEqual(warnings, [])
         self.assertFalse(loaded["enabled"])
         self.assertEqual(loaded["scan_interval_s"], 900)
+        self.assertEqual(loaded["scan_deadline_s"], 3600)
         self.assertEqual(loaded["screen"]["heat_screen_e"], 20)
         self.assertEqual(loaded["deep_verify"]["max_per_scan"], 3)
-        self.assertEqual(loaded["deep_verify"]["deadline_s"], 180)
+        self.assertEqual(loaded["deep_verify"]["deadline_s"], 3600)
         self.assertEqual(loaded["risk"]["breadth_full_sources"], 8)
         self.assertEqual(loaded["risk"]["levels"]["urgent"], 80)
         self.assertEqual(loaded["report"], {
             "enabled": True, "max_llm_calls": 1, "max_entries": 20,
-            "max_chars_per_entry": 300, "deadline_s": 600, "max_tokens": 100000,
+            "max_chars_per_entry": 300, "deadline_s": 3600, "max_tokens": 1000000,
             "max_parse_retries": 1,
         })
         self.assertEqual(loaded["watch_queries"], [])
@@ -57,15 +58,16 @@ class TestDefaults(unittest.TestCase):
         self.assertEqual(loaded, json.loads(json.dumps(pr.DEFAULT_RULES)))
 
     def test_p0p1_default_values(self):
-        """合并后标定值：报告预算 100000 / 时限 600s（10 分钟），
-        max_parse_retries、深查时限、广度满值、初筛门槛保留 P0/P1 分支取值。"""
+        """合并后标定值（2026-12-19 上调）：报告预算 1000000 / 时限 3600s（1 小时），
+        深查时限与整轮扫描时限同为 3600s；max_parse_retries、广度满值、初筛门槛保留 P0/P1 取值。"""
         d = pr.DEFAULT_RULES
         self.assertEqual(d["screen"]["heat_screen_e"], 20)
         self.assertEqual(d["deep_verify"]["max_per_scan"], 3)
-        self.assertEqual(d["deep_verify"]["deadline_s"], 180)
+        self.assertEqual(d["deep_verify"]["deadline_s"], 3600)
+        self.assertEqual(d["scan_deadline_s"], 3600)
         self.assertEqual(d["risk"]["breadth_full_sources"], 8)
-        self.assertEqual(d["report"]["max_tokens"], 100000)
-        self.assertEqual(d["report"]["deadline_s"], 600)
+        self.assertEqual(d["report"]["max_tokens"], 1000000)
+        self.assertEqual(d["report"]["deadline_s"], 3600)
         self.assertEqual(d["report"]["max_parse_retries"], 1)
         self.assertEqual(d["report"]["max_entries"], 20)
         self.assertEqual(d["report"]["max_chars_per_entry"], 300)
@@ -185,11 +187,11 @@ class TestBadConfig(unittest.TestCase):
         self.assertTrue(any("max_parse_retries" in w and "夹取" in w for w in warnings))
 
     def test_report_budget_bad_types_fall_back_and_clamp(self):
-        p = self._write({"report": {"max_tokens": 500001, "deadline_s": 1,
+        p = self._write({"report": {"max_tokens": 5000001, "deadline_s": 1,
                                     "max_entries": "many", "max_llm_calls": 0}})
         loaded, warnings = pr.load_rules(str(p))
         report = loaded["report"]
-        self.assertEqual(report["max_tokens"], 500000)     # 上界夹取（500001 → 500000）
+        self.assertEqual(report["max_tokens"], 5000000)    # 上界夹取（5000001 → 5000000）
         self.assertEqual(report["deadline_s"], 10)         # 下界夹取
         self.assertEqual(report["max_entries"], 20)        # 坏类型退默认
         self.assertEqual(report["max_llm_calls"], 1)       # 下界夹取

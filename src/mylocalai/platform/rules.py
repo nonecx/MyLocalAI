@@ -35,12 +35,12 @@ DEFAULT_RULES: Dict[str, Any] = {
     "enabled": False,
     "scan_interval_s": 900,
     # 整轮巡查墙钟预算；0 表示不限制。只约束新阶段/新请求，不可硬中断
-    # 已经进入的同步搜索调用。
-    "scan_deadline_s": 300,
+    # 已经进入的同步搜索调用。默认 3600 秒（1 小时）。
+    "scan_deadline_s": 3600,
     "max_queries_per_scan": 5,
     "max_candidates_per_query": 8,
     "screen": {"heat_screen_e": 20},
-    "deep_verify": {"max_per_scan": 3, "deadline_s": 180},
+    "deep_verify": {"max_per_scan": 3, "deadline_s": 3600},
     "dedup": {"fingerprint_threshold": 0.72},
     "risk": {
         "weights": {"heat": 0.4, "growth": 0.15, "breadth": 0.2, "rumor": 0.25},
@@ -56,8 +56,8 @@ DEFAULT_RULES: Dict[str, Any] = {
         "max_llm_calls": 1,
         "max_entries": 20,
         "max_chars_per_entry": 300,
-        "deadline_s": 600,
-        "max_tokens": 100000,
+        "deadline_s": 3600,
+        "max_tokens": 1000000,
         "max_parse_retries": 1,
     },
     "watch_queries": [],
@@ -224,8 +224,8 @@ def _normalize_report(raw: Any) -> Tuple[Dict[str, Any], List[str]]:
       enabled 自己控制，缺段不等于配置错误）；
     - 段不是对象 → 默认 + issue；
     - 逐键校验：enabled 必须 bool；max_llm_calls int 夹取 [1,5]；max_entries int
-      [1,50]；max_chars_per_entry int [50,2000]；deadline_s num [10,600]；
-      max_tokens int [200,500000]；max_parse_retries int [0,3]。坏类型退默认 +
+      [1,50]；max_chars_per_entry int [50,2000]；deadline_s num [10,3600]；
+      max_tokens int [200,5000000]；max_parse_retries int [0,3]。坏类型退默认 +
       issue，越界夹取 + issue。
     """
     default = DEFAULT_RULES["report"]
@@ -245,8 +245,8 @@ def _normalize_report(raw: Any) -> Tuple[Dict[str, Any], List[str]]:
     out["max_entries"] = _report_int(raw, "max_entries", default, 1, 50, issues)
     out["max_chars_per_entry"] = _report_int(raw, "max_chars_per_entry", default,
                                              50, 2000, issues)
-    out["deadline_s"] = _report_num(raw, "deadline_s", default, 10, 600, issues)
-    out["max_tokens"] = _report_int(raw, "max_tokens", default, 200, 500000, issues)
+    out["deadline_s"] = _report_num(raw, "deadline_s", default, 10, 3600, issues)
+    out["max_tokens"] = _report_int(raw, "max_tokens", default, 200, 5000000, issues)
     out["max_parse_retries"] = _report_int(raw, "max_parse_retries", default, 0, 3, issues)
     return out, issues
 

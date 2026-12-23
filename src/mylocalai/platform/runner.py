@@ -87,7 +87,7 @@ PROGRESS_STAGE_LABELS: Dict[str, str] = {
 }
 
 #: 进度百分比区间：准备 0–5、采集+深查 5–90（按话题/候选真实推进）、
-#: 报告 90–94（报告阶段可能长达 10 分钟，进度不按时间伪造）、收尾 94–100。
+#: 报告 90–94（报告阶段可能长达 1 小时，进度不按时间伪造）、收尾 94–100。
 _PROGRESS_PREPARE_END = 5.0
 _PROGRESS_REPORT_START = 90.0
 _PROGRESS_REPORT_DONE = 94.0
@@ -223,8 +223,18 @@ class PlatformRunner:
     def _get_agent(self) -> Any:
         if self._agent is None:
             from mylocalai.rumor import RumorAgent
+            # 深查单条总时限跟随 rules["deep_verify"]["deadline_s"]（默认 3600s）：
+            # RumorAgent 自带 DEFAULT_DEADLINE_S=150s，不再让它在 150s 先掐断。
+            deep_rules = self.rules.get("deep_verify") or {}
+            try:
+                deep_deadline_s = float(deep_rules.get("deadline_s", 3600))
+            except (TypeError, ValueError):
+                deep_deadline_s = 3600.0
+            if deep_deadline_s <= 0:
+                deep_deadline_s = 3600.0
             self._agent = RumorAgent(
                 max_chars=AGENT_MAX_CHARS,
+                deadline_s=deep_deadline_s,
                 funcs={
                     "emotion": _lazy("mylocalai.classic.language", "analyze_emotion"),
                     "aggression": _lazy("mylocalai.classic.language", "analyze_aggression"),
@@ -372,7 +382,7 @@ class PlatformRunner:
         progress = _ProgressEmitter(progress_cb)
         progress.emit("preparing", "正在读取授权与监控话题…", 0.0)
         scan_deadline_s = _nonnegative_float(
-            self.rules.get("scan_deadline_s", 300), 300)
+            self.rules.get("scan_deadline_s", 3600), 3600)
         scan_deadline_at = (time.monotonic() + scan_deadline_s
                             if scan_deadline_s > 0 else None)
         summary: Dict[str, Any] = {
@@ -444,7 +454,7 @@ class PlatformRunner:
         cancelled = False
         revoked = False
         scope_s = (0.0 if unlimited_deep_verify else _nonnegative_float(
-            self.rules.get("deep_verify", {}).get("deadline_s", 120), 120))
+            self.rules.get("deep_verify", {}).get("deadline_s", 3600), 3600))
         if scan_deadline_at is not None and not unlimited_deep_verify:
             scan_left = max(0.0, scan_deadline_at - time.monotonic())
             scope_s = min(scope_s, scan_left) if scope_s > 0 else scan_left
@@ -506,8 +516,8 @@ class PlatformRunner:
         # 报告阶段：status 定稿后才生成（scan_status 要如实进 payload）。
         # 增益面——任何失败只落 warning，不影响下面落账与返回。
         progress.emit("reporting",
-                      "模型正在整理本轮叙述、发现与六类分析（最长约 10 分钟）…",
-                      _PROGRESS_REPORT_START)
+                      "模型正在整理本轮叙述、发现与六类分析（最长约 1 小时）…",
+                       _PROGRESS_REPORT_START)
         self._build_report(summary, scan_id, persist, cancel_check,
                            unlimited_deadline=bool(unlimited_deep_verify))
         report_obj = summary.get("report")
@@ -1043,12 +1053,12 @@ class PlatformRunner:
                 except Exception:  # noqa: BLE001  基准轮缺失只影响环比
                     summary["warnings"].append("上一轮巡检读取失败，报告不含环比")
             # 报告 LLM 调用有独立预算面（rules["report"]["deadline_s"]，默认
-            # 600s（10 分钟）；<=0 不限）——与深查的 deadline scope 同一机制、互不占用。
+            # 3600s（1 小时）；<=0 不限）——与深查的 deadline scope 同一机制、互不占用。
             if unlimited_deadline:
                 scope_s = 0.0
             else:
                 try:
-                    scope_s = float((self.rules.get("report") or {}).get("deadline_s", 600) or 0)
+                    scope_s = float((self.rules.get("report") or {}).get("deadline_s", 3600) or 0)
                 except (TypeError, ValueError):
                     scope_s = 0.0
             from mylocalai.llm import llm_cache
