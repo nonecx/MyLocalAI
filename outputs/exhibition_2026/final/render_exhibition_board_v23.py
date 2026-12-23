@@ -6,8 +6,12 @@ for each; keep the V17 workflow route graphic, center UI and unified validation
 panel unchanged. Output filenames and PDF metadata use V23.
 """
 from pathlib import Path
+import os
 import re
 from PIL import Image, ImageDraw, ImageFont
+# EXHIBITION_SKIP_TEXT=1: draw all graphics but skip text painting (text still
+# recorded in TEXT_LAYER) so downstream tools can rebuild editable text layers.
+SKIP_TEXT=os.environ.get("EXHIBITION_SKIP_TEXT")=="1"
 ROOT=Path(__file__).resolve().parents[1]
 OUT=ROOT/"final"; OUT.mkdir(parents=True,exist_ok=True)
 BG=ROOT/"backgrounds"/"trifold_bg_900x1340_150dpi_compact_v2.png"
@@ -38,7 +42,8 @@ def text(s,x,y,pt=23,color=INK,bold=False,anchor=None,align="left",spacing=1.18,
     y=body_y(y)
     f=font(pt,bold,latin)
     actual_pt=f.size*72/DPI
-    d.multiline_text((mm(x),mm(y)),s,font=f,fill=color,anchor=anchor,align=align,spacing=round(f.size*spacing),stroke_width=stroke_width,stroke_fill=stroke_fill)
+    if not SKIP_TEXT:
+        d.multiline_text((mm(x),mm(y)),s,font=f,fill=color,anchor=anchor,align=align,spacing=round(f.size*spacing),stroke_width=stroke_width,stroke_fill=stroke_fill)
     line_step=(f.size*spacing)/S
     for i,line in enumerate(s.split("\n")):
         if not line: continue
@@ -46,7 +51,8 @@ def text(s,x,y,pt=23,color=INK,bold=False,anchor=None,align="left",spacing=1.18,
         left=float(x)
         if (anchor and anchor[0]=="m") or align=="center": left-=width_mm/2
         elif align=="right": left-=width_mm
-        TEXT_LAYER.append({"text":line,"x_mm":left,"y_mm":y+i*line_step,"pt":actual_pt,"width_mm":width_mm})
+        TEXT_LAYER.append({"text":line,"x_mm":left,"y_mm":y+i*line_step,"pt":actual_pt,"width_mm":width_mm,
+                           "color":list(color),"bold":bool(bold),"latin":bool(latin)})
     return f
 def wrap(s,width,pt=23,bold=False):
     f=font(pt,bold); out=[]; cur=""
@@ -134,8 +140,8 @@ def long_block(title,body,x,y,w,pt=17):
         cx=x+ci*(half+8)
         for li,line in enumerate(col):
             yy_mm=base_t+li*line_h/S
-            d.text((mm(cx),mm(yy_mm)),line,font=f,fill=INK)
-            TEXT_LAYER.append({"text":line,"x_mm":cx,"y_mm":yy_mm,"pt":actual_pt,"width_mm":f.getlength(line)/S})
+            if not SKIP_TEXT: d.text((mm(cx),mm(yy_mm)),line,font=f,fill=INK)
+            TEXT_LAYER.append({"text":line,"x_mm":cx,"y_mm":yy_mm,"pt":actual_pt,"width_mm":f.getlength(line)/S,"color":list(INK),"bold":False,"latin":False})
     bottom_mm=base_t+max(len(c) for c in cols)*line_h/S
     # inverse of body_y so callers can lay out subsequent sections in logical mm
     return 265.0+(bottom_mm-180.0-BODY_EXTRA)/BODY_SCALE
@@ -162,8 +168,9 @@ def long_block_split(title,body,x,y,w,pt,max_bottom):
     for ci,col in enumerate(cols):
         cx=x+ci*(half+8)
         for li,line in enumerate(col):
-            yy=base+li*step; d.text((mm(cx),mm(yy)),line,font=f,fill=INK)
-            TEXT_LAYER.append({"text":line,"x_mm":cx,"y_mm":yy,"pt":f.size*72/DPI,"width_mm":f.getlength(line)/S})
+            yy=base+li*step
+            if not SKIP_TEXT: d.text((mm(cx),mm(yy)),line,font=f,fill=INK)
+            TEXT_LAYER.append({"text":line,"x_mm":cx,"y_mm":yy,"pt":f.size*72/DPI,"width_mm":f.getlength(line)/S,"color":list(INK),"bold":False,"latin":False})
     bottom=265+(base+max(len(c) for c in cols)*step-180-BODY_EXTRA)/BODY_SCALE
     tail="\n".join(paras[chosen:]); assert (prefix+"\n"+tail if tail else prefix)==body
     return bottom,tail
@@ -180,9 +187,10 @@ text(wrap("把查找与核对拆成可检查步骤，让依据与缺口看得见
 for i,(h,desc) in enumerate([("主张可定位","核对哪一句"),("来源可回看","保留链接与时点"),("缺口能说明","未找到不等于证伪")]):
     yy=goal_y+36+i*47; rect(LX,yy,LX+PW,yy+42,(252,253,255),RULE,1.5,.3)
     text(h,LX+4,yy+9,23,BLUE_D,True); text(desc,LX+106,yy+9,23,INK)
-section(LX,1076,"05","结果使用原则")
+rule_y=goal_y+36+3*47+16
+section(LX,rule_y,"05","结果使用原则")
 for i,s in enumerate(["风险分是规则提示，不是真假概率。","来源、原文与证据时点需复核。","没有命中资料，不等于已经证伪。"]):
-    yy=1101+i*55; rect(LX,yy,LX+PW,yy+47,(252,253,255),RULE,1.5,.3)
+    yy=rule_y+25+i*55; rect(LX,yy,LX+PW,yy+47,(252,253,255),RULE,1.5,.3)
     text(wrap(s,210,23,True),LX+8,yy+10,23,INK,True)
 
 BODY_EXTRA=0.0
@@ -248,8 +256,8 @@ for item in DATA_ITEMS:
     d.ellipse(b(CX+2,dy+2.6,CX+4.2,dy+4.8),fill=BLUE)
     for line in wrap(item,DATA_W,DATA_PT).split("\n"):
         yy=body_y(dy)
-        d.text((mm(CX+9),mm(yy)),line,font=df,fill=INK)
-        TEXT_LAYER.append({"text":line,"x_mm":CX+9,"y_mm":yy,"pt":DATA_PT,"width_mm":df.getlength(line)/S})
+        if not SKIP_TEXT: d.text((mm(CX+9),mm(yy)),line,font=df,fill=INK)
+        TEXT_LAYER.append({"text":line,"x_mm":CX+9,"y_mm":yy,"pt":DATA_PT,"width_mm":df.getlength(line)/S,"color":list(INK),"bold":False,"latin":False})
         dy+=DATA_PT*1.14*25.4/72
     dy+=1.2
 if dy>1160: raise ValueError("Unified engineering data block overflows before metric cards: %.1f mm"%dy)
@@ -305,8 +313,8 @@ def inno_block(body,x,y,w,pt=17):
     base_t=body_y(ty)
     for li,line in enumerate(lines):
         yy_mm=base_t+li*line_h/S
-        d.text((mm(x),mm(yy_mm)),line,font=f,fill=INK)
-        TEXT_LAYER.append({"text":line,"x_mm":x,"y_mm":yy_mm,"pt":actual_pt,"width_mm":f.getlength(line)/S})
+        if not SKIP_TEXT: d.text((mm(x),mm(yy_mm)),line,font=f,fill=INK)
+        TEXT_LAYER.append({"text":line,"x_mm":x,"y_mm":yy_mm,"pt":actual_pt,"width_mm":f.getlength(line)/S,"color":list(INK),"bold":False,"latin":False})
     bottom_mm=base_t+len(lines)*line_h/S
     return 265.0+(bottom_mm-180.0-BODY_EXTRA)/BODY_SCALE
 
