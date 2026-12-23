@@ -33,6 +33,8 @@ PAST = "2000-01-01T00:00:00+08:00"  # 可控历史时间：把"更新过没有"�
 
 class SessionStoreTestBase(unittest.TestCase):
     def setUp(self):
+        from tests.privacy_test_support import enable_test_persistence
+        enable_test_persistence(self)
         self.tmp = TemporaryDirectory()
         self.store = SessionStore(Path(self.tmp.name) / "chat.db")
 

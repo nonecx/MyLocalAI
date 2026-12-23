@@ -294,7 +294,16 @@ class TestLoopCostWiring(LoopCostBase):
 
         loop = self.make_loop({"route_llm": route_llm, "verify": verify,
                                "narrate_llm": narrate_llm})
-        with mock.patch.object(llm_client, "create_client", return_value=stub):
+        # This test measures the legacy verify + executor claim-extraction
+        # delta only. The production claim adapter is separately opt-in behind
+        # public-search/public-web authorization and may perform live retrieval;
+        # explicitly deny those capabilities here so the offline fixture stays
+        # network-free and the expected two stubbed LLM calls remain scoped.
+        with mock.patch.object(llm_client, "create_client", return_value=stub), \
+                mock.patch("mylocalai.assistant.tools_verify._external_policy",
+                           return_value=None), \
+                mock.patch("mylocalai.assistant.workflow.claim._external_policy",
+                           return_value=None):
             from mylocalai.assistant.events import EventStream
             events = EventStream()
             out = loop.handle(self.session_id, VERIFY_TEXT, events, None)

@@ -108,6 +108,8 @@ class MCPAssistantTestBase(unittest.TestCase):
     #: tests.test_assistant_loop.isolate_llm。
 
     def setUp(self):
+        from tests.privacy_test_support import enable_test_persistence
+        enable_test_persistence(self)
         isolate_llm(self)
         self.tmp = TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
