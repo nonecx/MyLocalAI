@@ -1,0 +1,272 @@
+{
+  "_comment": "资料收集检索规划器的策略表（planner.py 的口径：子问题分型 → 选信源 → 造检索词 → 按覆盖分配预算）。与 rules.json 分开放：那边的加载器只认扁平的数值/布尔键。改这里不改代码：load_planner_config 逐键做类型校验，缺键/坏类型回退内置默认（DEFAULT_PLANNER_CONFIG），枚举外的分型/变体丢弃。site: 限定只由代码按 sources.json 里 anchor=true 的条目生成，这里的 fallback_hosts 也必须是目录锚点，否则被丢弃。开关在 rules.json 的 planner_enabled（默认 false）。",
+  "version": 1,
+  "site_restricted_max_hosts": 3,
+  "followup_page_reserve": 2,
+  "site_broken_after": 2,
+  "variant_order": [
+    "site",
+    "cue",
+    "site",
+    "neutral",
+    "site"
+  ],
+  "official_tier": "官方权威",
+  "scores": {
+    "material_match": 8,
+    "domain_match": 1,
+    "official_tier": 1,
+    "region_match": 1
+  },
+  "domestic_region_cues": [
+    "中国",
+    "国内",
+    "全国",
+    "大陆",
+    "省",
+    "市",
+    "区",
+    "县",
+    "镇"
+  ],
+  "kinds": {
+    "status": {
+      "cues": [
+        "官方回应",
+        "回应",
+        "通报",
+        "进展",
+        "最新情况",
+        "处理结果",
+        "处置"
+      ],
+      "query_cues": [
+        "通报",
+        "回应"
+      ],
+      "material_types": [
+        "通报",
+        "回应",
+        "权威发布",
+        "处置公示",
+        "公告"
+      ],
+      "fallback_hosts": [
+        "xinhuanet.com",
+        "people.com.cn"
+      ]
+    },
+    "claim": {
+      "cues": [
+        "是否属实",
+        "属实",
+        "真假",
+        "网传",
+        "传闻",
+        "传言",
+        "说法",
+        "谣言"
+      ],
+      "query_cues": [
+        "辟谣",
+        "核查"
+      ],
+      "material_types": [
+        "辟谣",
+        "核查"
+      ],
+      "fallback_hosts": [
+        "piyao.org.cn",
+        "kepuchina.cn"
+      ]
+    },
+    "guideline": {
+      "cues": [
+        "标准",
+        "限量",
+        "限值",
+        "规定",
+        "法规",
+        "办法",
+        "条例",
+        "政策",
+        "许可",
+        "合规"
+      ],
+      "query_cues": [
+        "通知",
+        "办法",
+        "标准"
+      ],
+      "material_types": [
+        "政策发布",
+        "指南",
+        "公告"
+      ],
+      "fallback_hosts": [
+        "xinhuanet.com",
+        "people.com.cn"
+      ]
+    },
+    "study": {
+      "cues": [
+        "研究",
+        "数据",
+        "调查",
+        "实验",
+        "统计",
+        "论文",
+        "样本",
+        "发生率",
+        "比例"
+      ],
+      "query_cues": [
+        "研究",
+        "数据",
+        "调查"
+      ],
+      "material_types": [
+        "科研发布",
+        "数据",
+        "调查",
+        "循证评述",
+        "财报"
+      ],
+      "fallback_hosts": [
+        "cas.cn",
+        "kepuchina.cn"
+      ]
+    },
+    "mechanism": {
+      "cues": [
+        "为什么",
+        "原因",
+        "原理",
+        "机制",
+        "如何导致",
+        "怎么回事",
+        "有什么影响",
+        "危害"
+      ],
+      "query_cues": [
+        "科普",
+        "原理"
+      ],
+      "material_types": [
+        "科普",
+        "指南"
+      ],
+      "fallback_hosts": [
+        "kepuchina.cn",
+        "cas.cn"
+      ]
+    },
+    "general": {
+      "cues": [],
+      "query_cues": [],
+      "material_types": [
+        "权威发布",
+        "新闻"
+      ],
+      "fallback_hosts": [
+        "xinhuanet.com",
+        "people.com.cn"
+      ]
+    }
+  },
+  "domain_keywords": {
+    "public_health": [
+      "传染",
+      "疾病",
+      "症状",
+      "病毒",
+      "就医",
+      "药品",
+      "健康",
+      "致病",
+      "卫生"
+    ],
+    "food_safety": [
+      "食品",
+      "饮料",
+      "奶粉",
+      "中毒",
+      "保质期",
+      "食用",
+      "餐厅"
+    ],
+    "technology": [
+      "芯片",
+      "电池",
+      "显卡",
+      "系统",
+      "软件",
+      "网络",
+      "电脑",
+      "电动车"
+    ],
+    "finance": [
+      "基金",
+      "银行",
+      "贷款",
+      "价格",
+      "财报",
+      "加息",
+      "证券",
+      "保险"
+    ],
+    "policy_law": [
+      "法律",
+      "法院",
+      "开庭",
+      "诉讼"
+    ],
+    "education": [
+      "中考",
+      "招生",
+      "学校",
+      "教师",
+      "学生",
+      "培训",
+      "课程"
+    ],
+    "social_events": [
+      "失踪",
+      "治安",
+      "警方",
+      "遇难",
+      "坍塌",
+      "车祸"
+    ],
+    "environment": [
+      "自来水",
+      "污染",
+      "空气",
+      "噪声",
+      "生态",
+      "台风"
+    ],
+    "history": [
+      "历史",
+      "博物馆",
+      "朝代",
+      "出土"
+    ],
+    "international": [
+      "总统",
+      "议会",
+      "战争",
+      "外交",
+      "欧盟",
+      "美国"
+    ],
+    "celebrity_entertainment": [
+      "明星",
+      "演员",
+      "歌手",
+      "导演",
+      "演唱会",
+      "球队"
+    ]
+  }
+}

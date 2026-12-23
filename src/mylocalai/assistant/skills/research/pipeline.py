@@ -14,6 +14,13 @@
      → partial；预算/取消保留已取得结果；主题过宽/范围依据未锚定 → needs_clarification；
      检索成功但无资料 → completed + gaps（合法空结果，绝不编）。
   - 全离线可测：search_fn / fetch_fn / llm_fn / transport / clock / on_progress 全部可注入。
+  - **证据归属到子问题**（2026-12-12）：检索步骤带子问题 id，来源与证据原样继承，收尾时
+    据此算覆盖；模型中性检索词搜到的证据不归属（不猜）。
+  - **配额到顶不等于运行中止**（2026-12-12）：检索/读页配额用到顶只停止那项开销，摘录与
+    综述照常跑完，之后才标记"预算到顶"（状态仍是 budget_exhausted）；死线、取消、模型
+    预算到顶的处理不变。
+  - **检索规划器**（2026-12-12，默认关闭 `planner_enabled`，口径见 research/planner.py）：
+    开启后检索词与读页顺序按子问题分型和覆盖来规划，site: 限定只由代码按目录锚点生成。
 
 与 collect_core 的关系：预算、运行状态、来源分类、动态权威信号、去重、引文锚定、
 SKILL.md 装配全部复用共享底座；本模块只做编排与综述口径校验，不重复实现那套东西。
@@ -53,6 +60,12 @@ from mylocalai.assistant.skills.collect_core import (
     utc_now_iso,
 )
 from mylocalai.assistant.skills.pipeline import normalize_quote, normalize_text, strip_pii
+from mylocalai.assistant.skills.research.planner import (
+    load_catalog,
+    load_planner_config,
+    load_taxonomy,
+    plan_queries,
+)
 from mylocalai.assistant.skills.transport import strip_query_operators
 from mylocalai.retrieval.sources import tier_rank
 
@@ -104,6 +117,10 @@ DEFAULT_RESEARCH_RULES: Dict[str, Any] = {
     "allow_dynamic_authority": True,
     "max_dynamic_domains": 4,
     "dynamic_min_signals": 2,
+    # 检索规划器（2026-12-12，默认关闭）：开启后检索词由 research/planner.py 规划
+    # （子问题分型 → 选目录锚点站 → site:/线索词/原文变体 → 按子问题覆盖分配预算）。
+    # 关闭时检索词仍是"子问题原文 + 模型中性检索词"，与加这个键之前逐位一致。
+    "planner_enabled": False,
 }
 
 # 数值安全区间（键名锁定；未列出的键按 defaults 类型校验，不夹取）
@@ -251,6 +268,52 @@ def _catalog_anchor_domains() -> set:
     return domains
 
 
+#: 证据核验方式里"能支撑关键发现"的三种（与 classify_source 的 anchor 口径一致）
+_TRUSTED_VERIFICATIONS = frozenset({"catalog_anchor", "verified_site_link", "session_verified"})
+
+
+def _public_sources(entries: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """来源条目 → 输出结构里的 sources（不带 url/sq_id 等内部字段）。"""
+    return [{
+        "source_id": entry["source_id"], "name": entry["name"],
+        "domain": entry["domain"], "tier": entry["tier"],
+        "authority_class": entry["authority_class"],
+        "verification": entry["verification"],
+        "verification_basis": entry["verification_basis"],
+        "verified": entry["verified"],
+    } for entry in entries]
+
+
+def _evidence_counts(st: "_RunState", verified_only: bool = False) -> Dict[str, int]:
+    """每个子问题有几条归属证据（按证据上的 sq_id 数）；不归属的（空串）不计。
+
+    verified_only=True 只数能支撑关键发现的证据：未核验的噪声页也会产出证据，
+    按全部证据数看"每个子问题都覆盖了"，按这个口径才知道哪个还缺可用的证据。
+    """
+    counts: Dict[str, int] = {}
+    for ev in st.data.get("evidence") or []:
+        key = str(ev.get("sq_id") or "") if isinstance(ev, Mapping) else ""
+        if not key:
+            continue
+        if verified_only and str(ev.get("verification") or "") not in _TRUSTED_VERIFICATIONS:
+            continue
+        counts[key] = counts.get(key, 0) + 1
+    return counts
+
+
+def _on_host(url: Any, host: str) -> bool:
+    """URL 的主机是不是落在 host 上（相等或子域）。"""
+    name = _host_of(url)
+    return bool(name) and bool(host) and (name == host or name.endswith("." + host))
+
+
+def _quota_only(st: "_RunState", key: str) -> bool:
+    """`allow(key)` 为 False，是不是只因为配额用完（而不是死线到点或已被别的预算阻断）。"""
+    budget = st.budget
+    return (not budget.allow(key) and not budget.deadline_hit()
+            and not budget.blocked_reason)
+
+
 def _dynamic_classes(authority_config: Mapping[str, Any]) -> frozenset:
     """可尝试动态核验的类别 = 决定性类别 - 媒体类（媒体不动态升格）。"""
     decisive = [c for c in (authority_config.get("decisive_classes") or []) if c]
@@ -270,6 +333,11 @@ class _RunContext:
         self.sources: List[Dict[str, Any]] = []
         self.pages: Dict[str, Tuple[Optional[Dict[str, Any]], Optional[Dict[str, str]]]] = {}
         self.domain_pages: Dict[str, int] = {}
+        # 检索规划器的跨轮记忆：子问题 id → 已发过的变体键（site:0 / cue:0 / …）
+        self.plan_tried: Dict[str, set] = {}
+        # 检索后端不按 site: 限定返回结果（定向检索退化成了普通检索）
+        self.site_broken = False
+        self.site_off_host = 0
 
 
 class _RunState:
@@ -283,6 +351,9 @@ class _RunState:
         self.clarified = False
         self.clarify_reason = ""
         self.failed = False
+        # 哪一项配额（max_searches / max_pages）先用到顶：只停止那项开销，等摘录和
+        # 综述跑完再阻断（见 run 末尾）。一触顶就阻断会让已读的页面一条证据都不出
+        self.quota_hit = ""
         # 本次检索是否全部成功（未被降级/未授权/未执行）：用来区分
         # "搜过了没找到"（completed + 缺口）与"没搜成"（partial）
         self.search_ok = True
@@ -362,6 +433,9 @@ class ResearchSkills:
         self.dynamic_classes = _dynamic_classes(self.authority_config)
         self._fetch_probed = fetch_fn is not None
         self._on_progress: Optional[Callable[[str, int, int], Any]] = None
+        # 规划器策略表只在开启时才读（关闭时不多读一个文件）
+        self._planner_cfg: Optional[Dict[str, Any]] = (
+            load_planner_config() if self._planner_on() else None)
 
     # -- 入口 ---------------------------------------------------------------
 
@@ -402,9 +476,14 @@ class ResearchSkills:
             self._stage_synthesize(st, scope, ctx)
             if round_no >= int(self.rules["max_followup_rounds"]):
                 break
-            if not self._need_followup(st):
+            if not self._need_followup(st, scope, ctx):
                 break
             st.gap("资料覆盖不足，进行了一轮补充检索（受预算约束）")
+
+        # 检索/读页配额先用到了顶：到这里摘录和综述已经跑完，才把"预算到顶"记成阻断
+        # （状态与缺口文字和以前一样），免得读过的页面一条证据都不出
+        if st.quota_hit and not st.budget.blocked_reason:
+            st.budget.block(st.budget.why(st.quota_hit))
 
         self._finalize(st, ctx)
         self._progress(st, _PROGRESS_STAGES[3], 4)
@@ -503,26 +582,58 @@ class ResearchSkills:
 
     def _stage_search_and_read(self, st: _RunState, scope: Mapping[str, Any],
                                ctx: _RunContext) -> None:
-        """代码生成检索词（脱敏 + 剥范围操作符）→ 多查询检索 → URL/标题去重 → 读页。"""
+        """检索步骤（脱敏 + 剥范围操作符；开规划器时另加代码生成的 site: 变体）
+        → 多查询检索 → URL/标题去重 → 读页。
+
+        每一步带 sq_id（子问题 id；模型中性检索词不归属，为空串），一路带到来源和
+        证据上，收尾时据此算子问题覆盖。
+        """
         catalog = _catalog_anchor_domains()
         rows: List[Dict[str, Any]] = []
         attempts = ok = 0
-        queries = self._queries(st, scope)
-        for query in queries:
+        first_round = not ctx.plan_tried      # 要在发检索之前判断（检索会写 plan_tried）
+        steps = self._search_steps(st, scope, ctx)
+        position, replanned = 0, False
+        while position < len(steps):
+            step = steps[position]
+            position += 1
+            query = str(step.get("query") or "")
             if st.is_cancelled() or st.budget.blocked_reason:
                 break
             if not st.budget.allow("max_searches"):
-                st.budget.block(st.budget.why("max_searches"))
+                self._deny_budget(st, "max_searches")
                 st.gap("检索预算已达上限，资料发现不完整")
                 break
+            variant = str(step.get("variant") or "")
+            if variant == "site" and ctx.site_broken:
+                continue      # 后端不认 site:：这一步不发（也不记"已试"）
             attempts += 1
             results = self._do_search(st, query, 8, "sources")
             if st.is_cancelled() or st.budget.blocked_reason:
                 break
             if results is None:
                 continue
+            if variant == "site" and results and not any(
+                    _on_host(row.get("url"), str(step.get("host") or ""))
+                    for row in results if isinstance(row, Mapping)):
+                # 有结果却没有一条落在目标站上：后端多半没按 site: 限定。连续几次都
+                # 这样才判定（有的引擎站内没命中时会返回不相关结果而不是空结果）
+                ctx.site_off_host += 1
+                if not ctx.site_broken and ctx.site_off_host >= int(
+                        self._planner_config().get("site_broken_after") or 2):
+                    ctx.site_broken = True
+                    st.gap("检索后端未按 site: 限定返回结果，后续不再发定向检索")
+            # 发过了（不论有没有结果）才记账：检索不可用的不算，留给补检索轮重试
+            ctx.plan_tried.setdefault(str(step.get("sq_id") or ""), set()).add(
+                str(step.get("key") or query))
             ok += 1
-            rows.extend({**row, "_sq_id": query} for row in results if isinstance(row, dict))
+            rows.extend({**row, "_sq_id": step.get("sq_id") or ""}
+                        for row in results if isinstance(row, dict))
+            if ctx.site_broken and not replanned:
+                # 刚判定后端不认 site:：本轮剩余步骤按新顺序重排（已发过的不会重复），
+                # 否则清单里后面的 site 步骤被跳过，名额不会补给别的检索词
+                steps = self._search_steps(st, scope, ctx)
+                position, replanned = 0, True
 
         if attempts and not ok:
             # 未授权/检索后端全败：不能把"没搜"说成"搜过了没找到"
@@ -553,14 +664,42 @@ class ResearchSkills:
                           "sq_id": row.get("_sq_id") or ""})
         infos.sort(key=lambda item: (0 if item["info"].verification == "catalog_anchor" else 1,
                                      tier_rank(item["info"].tier)))
+        if self._planner_on():
+            # 读页也按子问题覆盖分配：每个子问题（和不归属的候选）里排最前的一页先读，
+            # 各自的第二页排在其后——预算紧时先保证"每个子问题都读到一页"，而不是让
+            # 同一个子问题的几页占掉名额。稳定排序，组内仍按上面的来源等级顺序。
+            wave: Dict[str, int] = {}
+            for item in infos:
+                group = str(item.get("sq_id") or "")
+                wave[group] = wave.get(group, -1) + 1
+                item["_wave"] = wave[group]
+            infos.sort(key=lambda item: item["_wave"])
+            if not first_round:
+                # 补检索轮每个子问题只读排最前的一页：这一轮的目的是给还缺已核验证据
+                # 的子问题补上那一条，额度不花在同一个子问题的后几页上
+                infos = [item for item in infos if item["_wave"] == 0]
+        # 首轮检索完就知道哪些子问题一条目录锚点候选都没搜到：只为它们留读页额度
+        with_anchor = {str(item.get("sq_id") or "") for item in infos
+                       if item["info"].verification == "catalog_anchor"}
+        at_risk = {str(sq.get("sq_id") or "") for sq in scope.get("sub_questions") or []
+                   if isinstance(sq, Mapping)} - with_anchor
+        page_cap = self._round_page_cap(st, ctx, first_round, len(at_risk))
+        known_ids = {entry["source_id"] for entry in ctx.sources}
         self._register_sources(st, infos, catalog, ctx)
 
         # 逐候选读页（受总页数与每域页数双重约束）
+        reserve_hit = False
         for item in infos:
             if st.is_cancelled() or st.budget.blocked_reason:
                 break
+            if page_cap < int(self.rules["max_pages"]) and \
+                    int(st.budget.used.get("max_pages", 0)) >= page_cap:
+                reserve_hit = True
+                st.gap(f"首轮读页数达到上限 {page_cap}（为补检索轮预留额度），"
+                       "部分候选未读取")
+                break
             if not st.budget.allow("max_pages"):
-                st.budget.block(st.budget.why("max_pages"))
+                self._deny_budget(st, "max_pages")
                 st.gap("读页预算已达上限，部分候选未读取")
                 break
             host = item["host"]
@@ -570,6 +709,8 @@ class ResearchSkills:
             if page is None:
                 continue
             ctx.domain_pages[host] = ctx.domain_pages.get(host, 0) + 1
+        if reserve_hit:
+            self._drop_unread(st, ctx, known_ids)
 
     def _register_sources(self, st: _RunState, infos: List[Dict[str, Any]],
                           catalog: set, ctx: _RunContext) -> None:
@@ -632,30 +773,106 @@ class ResearchSkills:
         for entry in sources:
             merged[entry["source_id"]] = entry
         ctx.sources = list(merged.values())
-        st.data["sources"] = [{
-            "source_id": entry["source_id"], "name": entry["name"],
-            "domain": entry["domain"], "tier": entry["tier"],
-            "authority_class": entry["authority_class"],
-            "verification": entry["verification"],
-            "verification_basis": entry["verification_basis"],
-            "verified": entry["verified"],
-        } for entry in ctx.sources]
+        st.data["sources"] = _public_sources(ctx.sources)
 
-    def _queries(self, st: _RunState, scope: Mapping[str, Any]) -> List[str]:
-        """检索词：子问题 + 模型建议；先脱敏，再剥范围操作符。"""
+    @staticmethod
+    def _drop_unread(st: _RunState, ctx: _RunContext, known_ids: set) -> None:
+        """首轮读页额度用完：把这一轮登记了却没读到的候选撤掉（开规划器时才会走到）。
+
+        不撤的话有两个后果：摘录阶段会自己去取这些页，预留额度在同一个 Round 里就
+        被吃掉；补检索轮新找到的候选排在它们后面，轮不到读。之前轮次已登记的来源
+        （known_ids）和已经读到的页一律保留。
+        """
+        keep = [entry for entry in ctx.sources
+                if entry["source_id"] in known_ids or url_key(entry["url"]) in ctx.pages]
+        if len(keep) == len(ctx.sources):
+            return
+        for entry in ctx.sources:
+            if entry not in keep:
+                ctx.infos.pop(entry["source_id"], None)
+        ctx.sources = keep
+        st.data["sources"] = _public_sources(keep)
+
+    def _queries(self, st: _RunState, scope: Mapping[str, Any]
+                 ) -> List[Tuple[str, str]]:
+        """检索词：子问题 + 模型建议；先脱敏，再剥范围操作符。
+
+        返回 (子问题 id, 检索词)：子问题原文带自己的 sq_id；模型建议的中性检索词
+        不归属任何子问题（不猜），sq_id 为空串。检索词本身与顺序不因归属而变。
+        """
         cap = int(self.rules["per_question_max_queries"])
-        raw_queries: List[Any] = [sq["text"] for sq in scope.get("sub_questions") or []]
-        raw_queries.extend(scope.get("queries") or [])
-        out: List[str] = []
-        for raw in raw_queries:
+        raw_queries: List[Tuple[str, Any]] = [
+            (str(sq.get("sq_id") or ""), sq.get("text"))
+            for sq in scope.get("sub_questions") or [] if isinstance(sq, Mapping)]
+        raw_queries.extend(("", raw) for raw in scope.get("queries") or [])
+        out: List[Tuple[str, str]] = []
+        seen: set = set()
+        for sq_id, raw in raw_queries:
             query = strip_query_operators(strip_pii(raw))
-            if query and query not in out:
-                out.append(query)
+            if query and query not in seen:
+                seen.add(query)
+                out.append((sq_id, query))
             if len(out) >= max(cap * int(self.rules["max_sub_questions"]), cap):
                 break
         if not out:
             st.gap("子问题脱敏后无可用检索词")
         return out
+
+    def _planner_on(self) -> bool:
+        return bool(self.rules.get("planner_enabled"))
+
+    def _planner_config(self) -> Dict[str, Any]:
+        if self._planner_cfg is None:
+            self._planner_cfg = load_planner_config()
+        return self._planner_cfg
+
+    def _round_page_cap(self, st: _RunState, ctx: _RunContext, first_round: bool,
+                        at_risk: int = 0) -> int:
+        """本轮读页上限：开规划器时首轮给"没搜到锚点候选的子问题"各留一页，其余就是 max_pages。
+
+        补检索的前提是读页预算还有余；首轮默认就会把 max_pages 读满（候选里噪声页
+        占大头），不留额度的话补检索永远不会触发。只为有风险的子问题留（上限
+        followup_page_reserve、不超过 max_pages 的一半）：首轮就搜到锚点候选的子问题
+        不需要补，给它们留额度只会少读页。first_round 由调用方在发检索之前判断。
+        """
+        max_pages = int(self.rules["max_pages"])
+        if not self._planner_on() or not first_round or \
+                int(self.rules["max_followup_rounds"]) <= 0 or at_risk <= 0:
+            return max_pages
+        reserve = min(int(self._planner_config().get("followup_page_reserve") or 0), at_risk)
+        return max(1, max_pages - min(reserve, max_pages // 2))
+
+    def _search_steps(self, st: _RunState, scope: Mapping[str, Any], ctx: _RunContext
+                      ) -> List[Dict[str, str]]:
+        """本轮要发的检索步骤 [{"sq_id", "query", ...}]；不开规划器时就是现状检索词。"""
+        if not self._planner_on():
+            return [{"sq_id": sq_id, "query": query}
+                    for sq_id, query in self._queries(st, scope)]
+        return self._planner_steps(st, scope, ctx)
+
+    def _planner_steps(self, st: _RunState, scope: Mapping[str, Any], ctx: _RunContext
+                       ) -> List[Dict[str, str]]:
+        """开规划器时的检索步骤（口径见 research/planner.py）。
+
+        传给规划器的覆盖数只算已核验证据：噪声页也会产出（未核验）证据，按全部
+        证据数看每个子问题都"覆盖"了，补检索永远不会启动；缺的是能支撑关键发现的
+        那一条。规划器自身出错不拖垮收集：记一条缺口，退回现状检索词。
+        """
+        planner_scope = dict(scope)
+        planner_scope["question"] = str((st.data.get("scope") or {}).get("question") or "")
+        try:
+            return plan_queries(
+                planner_scope, topic=str(st.data.get("topic") or ""),
+                region=str((st.data.get("scope") or {}).get("region") or ""),
+                catalog=load_catalog(), taxonomy=load_taxonomy(),
+                config=self._planner_config(), rules=self.rules,
+                tried=ctx.plan_tried, evidence_by_sq=_evidence_counts(st, verified_only=True),
+                budget_left=st.budget.remaining("max_searches"),
+                site_broken=ctx.site_broken)
+        except Exception as exc:  # noqa: BLE001
+            st.gap(f"检索规划器异常（{type(exc).__name__}），已退回子问题原文检索")
+            return [{"sq_id": sq_id, "query": query}
+                    for sq_id, query in self._queries(st, scope)]
 
     # -- 阶段 3：摘录（digest/SKILL.md） ------------------------------------
 
@@ -984,12 +1201,20 @@ class ResearchSkills:
             return {}
         return {"text": text, "evidence_ids": ids, "label": "基于资料的整理/推断"}
 
-    def _need_followup(self, st: _RunState) -> bool:
-        """补检索条件：有子问题零证据、或关键发现不足 2 条，且预算仍允许。"""
+    def _need_followup(self, st: _RunState, scope: Optional[Mapping[str, Any]] = None,
+                       ctx: Optional[_RunContext] = None) -> bool:
+        """补检索条件（预算仍允许、未取消的前提下）。
+
+        开检索规划器：有子问题一条已核验证据都没有，且它还有没发过的检索变体
+        （plan_queries 对补检索轮只返回这类步骤，为空即不补）。
+        不开：关键发现不足 2 条——注意这一分支重发的是同一批检索词。
+        """
         if not st.budget.allow("max_searches") or not st.budget.allow("max_pages"):
             return False
         if st.is_cancelled():
             return False
+        if self._planner_on() and scope is not None and ctx is not None:
+            return bool(self._planner_steps(st, scope, ctx))
         return len(st.data["key_findings"]) < 2
 
     # -- 阶段 5：收尾 -------------------------------------------------------
@@ -997,13 +1222,11 @@ class ResearchSkills:
     def _finalize(self, st: _RunState, ctx: _RunContext) -> None:
         """子问题覆盖状态与运行级缺口（代码生成）。
 
-        证据按"发现它的检索词 → 子问题"归属：检索词就是子问题文本（_queries 用
-        sub_questions 生成），所以 sq_id 即来源条目上的 sq_id 字段。
+        证据按"发现它的检索步骤 → 子问题"归属：检索步骤带子问题 id（sq_id），
+        来源和证据原样继承这个字段；模型中性检索词搜到的证据不归属（sq_id 为空），
+        不计入任何子问题的覆盖。
         """
-        by_sq: Dict[str, int] = {}
-        for ev in st.data["evidence"]:
-            key = str(ev.get("sq_id") or "")
-            by_sq[key] = by_sq.get(key, 0) + 1
+        by_sq = _evidence_counts(st)
         for sq in st.data["sub_questions"]:
             count = by_sq.get(str(sq.get("sq_id") or ""), 0)
             sq["evidence_count"] = count
@@ -1110,6 +1333,20 @@ class ResearchSkills:
         entry["ok"] = True
         return obj, ""
 
+    @staticmethod
+    def _deny_budget(st: _RunState, key: str) -> None:
+        """某项计数预算不能再花：记下原因，由调用方停止这项开销。
+
+        只是配额用到顶 → 先不阻断整次运行（摘录与综述照常跑，run 末尾再阻断）；
+        死线到点或已被别的预算阻断 → 立即阻断。以前配额一触顶就立即阻断，结果是
+        读满了 max_pages 页却在主循环里直接跳出，摘录阶段根本不执行，缺口还写成
+        "本次没有取得可定位引文"。
+        """
+        if _quota_only(st, key):
+            st.quota_hit = st.quota_hit or key
+            return
+        st.budget.block(st.budget.why(key))
+
     def _do_search(self, st: _RunState, query: str, k: int, stage: str) -> Optional[list]:
         """一次检索。返回 None=检索不可用/降级（已记 error+gap），[]=合法空结果。"""
         if self.search_fn is None:
@@ -1118,7 +1355,7 @@ class ResearchSkills:
             st.search_ok = False
             return None
         if not st.budget.allow("max_searches"):
-            st.budget.block(st.budget.why("max_searches"))
+            self._deny_budget(st, "max_searches")
             return None
         if st.is_cancelled():
             return None
@@ -1182,7 +1419,7 @@ class ResearchSkills:
             ctx.pages[key] = (None, error)
             return None, error
         if not st.budget.allow("max_pages"):
-            st.budget.block(st.budget.why("max_pages"))
+            self._deny_budget(st, "max_pages")
             return None, None
         if st.is_cancelled():
             return None, None

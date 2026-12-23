@@ -1,5 +1,5 @@
 {
-  "_comment": "资料收集流水线的预算与开关（契约 §4.2）。改这里不改代码：load_rules 会做类型校验，缺键/坏类型逐键回退内置默认，数值越界夹到安全区间，未知键丢弃。计数类键（max_searches/max_pages/max_llm_calls）由 collect_core.CollectBudget 记账，其余键由 pipeline 自行按上限截断。",
+  "_comment": "资料收集流水线的预算与开关（契约 §4.2）。改这里不改代码：load_rules 会做类型校验，缺键/坏类型逐键回退内置默认，数值越界夹到安全区间，未知键丢弃。计数类键（max_searches/max_pages/max_llm_calls）由 collect_core.CollectBudget 记账，其余键由 pipeline 自行按上限截断。planner_enabled（默认 false）：开启后检索词由 planner.py 按 planner.json 规划（子问题分型 → 选目录锚点站 → 按子问题覆盖分配检索预算）；关闭时检索词是子问题原文 + 模型中性检索词。",
   "max_input_chars": 500,
   "max_sub_questions": 4,
   "per_question_max_queries": 2,
@@ -18,5 +18,6 @@
   "near_dup_threshold": 0.9,
   "allow_dynamic_authority": true,
   "max_dynamic_domains": 4,
-  "dynamic_min_signals": 2
+  "dynamic_min_signals": 2,
+  "planner_enabled": false
 }

@@ -109,6 +109,29 @@ def _ids(value: Any) -> List[str]:
     return [str(x) for x in (value or []) if str(x or "").strip()]
 
 
+def _evidence_sq_ids(item: Dict[str, Any]) -> List[str]:
+    """证据所属的子问题：显式的 sq_ids 优先，否则取流水线写的单数 sq_id。
+
+    流水线的证据只带 sq_id（发现它的检索步骤所属的子问题；模型中性检索词搜到的
+    为空串）。此前这里只读复数 sq_ids，真实运行的卡片上永远是空的。
+    """
+    return _ids(item.get("sq_ids")) or _ids([item.get("sq_id")])
+
+
+def _finding_sq_ids(finding: Dict[str, Any],
+                    evidence_sq: Dict[str, List[str]]) -> List[str]:
+    """关键发现所属的子问题：显式的 sq_ids 优先，否则由它引用的证据派生（代码判定）。"""
+    explicit = _ids(finding.get("sq_ids"))
+    if explicit:
+        return explicit
+    out: List[str] = []
+    for evidence_id in _ids(finding.get("evidence_ids")):
+        for sq_id in evidence_sq.get(evidence_id, []):
+            if sq_id not in out:
+                out.append(sq_id)
+    return out
+
+
 def _source_view(source: Dict[str, Any]) -> Dict[str, Any]:
     """来源紧凑视图（cards.js renderResearch 的字段口径；verified 决定分级区）。"""
     return {"source_id": str(source.get("source_id") or ""),
@@ -125,7 +148,7 @@ def _evidence_view(item: Dict[str, Any]) -> Dict[str, Any]:
     """证据紧凑视图：quote 逐字透传（截断改写会让"可定位引文"失去意义）。"""
     span = item.get("quote_span")
     return {"evidence_id": str(item.get("evidence_id") or ""),
-            "sq_ids": _ids(item.get("sq_ids")),
+            "sq_ids": _evidence_sq_ids(item),
             "source_id": str(item.get("source_id") or ""),
             "name": str(item.get("name") or ""),
             "domain": str(item.get("domain") or ""),
@@ -167,6 +190,7 @@ def _research_card(result: Dict[str, Any]) -> Dict[str, Any]:
     analysis = data.get("analysis") if isinstance(data.get("analysis"), dict) else {}
     errors = [e for e in (result.get("errors") or []) if isinstance(e, dict)]
     status = str(result.get("status") or "")
+    evidence_sq = {str(e.get("evidence_id") or ""): _evidence_sq_ids(e) for e in evidence}
     card: Dict[str, Any] = {
         "card_type": "research",
         "status": status,
@@ -181,7 +205,7 @@ def _research_card(result: Dict[str, Any]) -> Dict[str, Any]:
                            "evidence_count": int(q.get("evidence_count") or 0)}
                           for q in sub_questions],
         "key_findings": [{"finding_id": str(f.get("finding_id") or ""),
-                          "sq_ids": _ids(f.get("sq_ids")),
+                          "sq_ids": _finding_sq_ids(f, evidence_sq),
                           "statement": str(f.get("statement") or ""),
                           "evidence_ids": _ids(f.get("evidence_ids")),
                           "support_level": str(f.get("support_level") or "")}
