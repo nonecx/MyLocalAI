@@ -33,6 +33,8 @@ class ProfileStoreTestBase(unittest.TestCase):
     """临时库夹具：一个默认档案 + 一个可自由操作的第二档案。"""
 
     def setUp(self):
+        from tests.privacy_test_support import enable_test_persistence
+        enable_test_persistence(self)
         from mylocalai.dossier.profiles import ProfileStore
         self.tmp = TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
@@ -351,6 +353,8 @@ def _loop_stubs():
 
 class TestLoopRolePresentation(unittest.TestCase):
     def setUp(self):
+        from tests.privacy_test_support import enable_test_persistence
+        enable_test_persistence(self)
         from mylocalai.assistant.events import EventStream
         from mylocalai.assistant.loop import AssistantLoop
         from mylocalai.assistant.session_store import SessionStore
@@ -451,6 +455,8 @@ class TestProfilesApi(unittest.TestCase):
         cls.client = TestClient(webapp.app)
 
     def setUp(self):
+        from tests.privacy_test_support import enable_test_persistence
+        enable_test_persistence(self)
         from mylocalai.dossier.profiles import ProfileStore
         from mylocalai.dossier.service import DossierService
         from mylocalai.dossier.store import DossierStore

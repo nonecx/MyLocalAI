@@ -337,6 +337,8 @@ class LoopTestBase(unittest.TestCase):
     #: 前提（stub verify 的结论落库）会变。共用工具见
     #: tests.test_assistant_loop.isolate_llm。
     def setUp(self):
+        from tests.privacy_test_support import enable_test_persistence
+        enable_test_persistence(self)
         isolate_llm(self)
         self.tmp = TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)

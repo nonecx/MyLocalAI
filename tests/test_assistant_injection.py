@@ -140,6 +140,8 @@ def stub_narrate(text="证据只支持以下判断：两条独立信源互相矛
 
 class InjectionTestBase(unittest.TestCase):
     def setUp(self):
+        from tests.privacy_test_support import enable_test_persistence
+        enable_test_persistence(self)
         self.tmp = TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         env = mock.patch.dict(os.environ)

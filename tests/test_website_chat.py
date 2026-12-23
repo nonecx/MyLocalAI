@@ -141,6 +141,8 @@ class ChatApiTestBase(unittest.TestCase):
         cls.client = TestClient(webapp.app)
 
     def setUp(self) -> None:
+        from tests.privacy_test_support import enable_test_persistence
+        enable_test_persistence(self)
         from mylocalai.assistant.session_store import SessionStore
         self.tmp = TemporaryDirectory()
         self.store = SessionStore(Path(self.tmp.name) / "dossier.db")
@@ -359,6 +361,8 @@ class TestSessionRenameApi(unittest.TestCase):
         cls.client = TestClient(webapp.app)
 
     def setUp(self) -> None:
+        from tests.privacy_test_support import enable_test_persistence
+        enable_test_persistence(self)
         from mylocalai.assistant.session_store import SessionStore
         from mylocalai.dossier.profiles import ProfileStore
         from mylocalai.dossier.service import DossierService

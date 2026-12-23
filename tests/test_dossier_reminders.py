@@ -61,6 +61,8 @@ class DossierReadTestBase(unittest.TestCase):
     """公共脚手架：独立临时库 + 服务门面 + 一个预置齐全数据的档案。"""
 
     def setUp(self):
+        from tests.privacy_test_support import enable_test_persistence
+        enable_test_persistence(self)
         self.tmp = TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.store = DossierStore(Path(self.tmp.name) / "dossier.db")

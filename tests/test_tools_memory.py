@@ -42,6 +42,8 @@ def verify_result(label="疑似谣言"):
 
 class ToolsMemoryTestBase(unittest.TestCase):
     def setUp(self):
+        from tests.privacy_test_support import enable_test_persistence
+        enable_test_persistence(self)
         self.tmp = TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.service = DossierService(DossierStore(":memory:"))

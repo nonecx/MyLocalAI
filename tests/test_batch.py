@@ -75,6 +75,8 @@ def _rules(**batch) -> dict:
 
 class BatchTestBase(unittest.TestCase):
     def setUp(self):
+        from tests.privacy_test_support import enable_test_persistence
+        enable_test_persistence(self)
         from mylocalai.assistant.tools_batch import run_batch
         from mylocalai.dossier.batches import BatchStore
         from mylocalai.dossier.service import DossierService
@@ -412,6 +414,8 @@ class TestBatchApi(unittest.TestCase):
         cls.client = TestClient(webapp.app)
 
     def setUp(self):
+        from tests.privacy_test_support import enable_test_persistence
+        enable_test_persistence(self)
         from mylocalai.dossier.batches import BatchStore
         from mylocalai.dossier.profiles import ProfileStore
         from mylocalai.dossier.service import DossierService
