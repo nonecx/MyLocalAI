@@ -569,8 +569,8 @@ UI 契约与 PUT /api/privacy/preferences 接口用例；第五波新增 221 例
 另 2026-11-24 同分支整分支合并（用户裁决：冲突以最新主线为准）带入的增量：
 检索多源融合 `tests/test_search_fusion.py` / `tests/test_search_api_source.py`、
 LLM 韧性 `tests/test_llm_resilience.py`、提示注入防护 `tests/test_injection_guard.py`、
-平台领域检索提示 `tests/test_rumor_domain_hints.py` 五模块（绑定主线未接线功能的
-少量用例未纳入）；
+平台领域检索提示 `tests/test_rumor_domain_hints.py` 五模块（领域提示已由
+`RumorAgent.analyze(domain_hints=...)` 接入并追加 `site:` 定向补搜）；
 **M4 起由 `tests.test_readme_counts` 自动校验此数字与 mock 闸门条数，改动后须同步回写**）：
 M1-M3 的全部回归（详见 git 历史），加上 M4 新增模块：
 **成本真实计数**（llm_client 进程级计数器：真实上游调用数 + usage tokens，缓存命中/
