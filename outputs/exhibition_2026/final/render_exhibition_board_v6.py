@@ -74,6 +74,25 @@ text("面向网络信息的智能处理与分析平台",450,57,38,BLUE,True,anch
 text("项目属性：可运行应用原型  ·  项目编号：待主办方提供",450,98,23,BLUE_D,True,anchor="ma",align="center")
 text("项目范围：网络文本 · 公开资料 · 人工复核",450,126,23,MUTED,anchor="ma",align="center")
 rule(20,151,880,BLUE,.45)
+# V7: two logos in the title area — logo1 (snake/crane line mark) top-left,
+# logo2 (round school badge) top-right; white background made transparent first.
+TMP=Path(r"C:\Users\文强.Chen\AppData\Local\Temp")
+def load_logo_white_to_alpha(p,thresh=242):
+    img=Image.open(p).convert("RGBA")
+    img.putdata([(0,0,0,0) if (r>thresh and g>thresh and b>thresh) else (r,g,b,a)
+                 for (r,g,b,a) in img.getdata()])
+    return img
+LOGO1_POS_MM=(30.0,16.0)   # logo1 top-left, height 40mm
+LOGO2_POS_MM=(835.0,16.0)  # logo2 top-right, diameter 35mm
+logo1=load_logo_white_to_alpha(TMP/"logo1.png")
+h1=mm(40.0); w1=round(h1*logo1.width/logo1.height)
+logo1=logo1.resize((w1,h1),Image.Resampling.LANCZOS)
+im.paste(logo1,(mm(LOGO1_POS_MM[0]),mm(LOGO1_POS_MM[1])),logo1)
+logo2=load_logo_white_to_alpha(TMP/"logo2.png")
+h2=mm(35.0); w2=round(h2*logo2.width/logo2.height)
+logo2=logo2.resize((w2,h2),Image.Resampling.LANCZOS)
+im.paste(logo2,(mm(LOGO2_POS_MM[0]),mm(LOGO2_POS_MM[1])),logo2)
+d=ImageDraw.Draw(im)
 # Replace the oversized motif band with topic navigation, not page-position labels.
 LX,CX,RX=24,324,624; PW=252
 d.rectangle((0,mm(151),W,mm(226)),fill=(247,249,251))
@@ -286,7 +305,7 @@ def update_pdf_boxes_and_text(base_path, out_path, runs, pixel_size, dpi, bleed_
     cid_obj=b"<< /Type /Font /Subtype /CIDFontType0 /BaseFont /STSong-Light /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /DW 1000 >>"
     cmap_obj=b"<< /Length "+str(len(cmap)).encode("ascii")+b" >>\nstream\n"+cmap+b"endstream"
     stream_obj=b"<< /Length "+str(len(stream)).encode("ascii")+b" >>\nstream\n"+stream+b"endstream"
-    info_title="MyLocalAI 三折展板 V6".encode("utf-16-be").hex().upper().encode("ascii")
+    info_title="MyLocalAI 三折展板 V7".encode("utf-16-be").hex().upper().encode("ascii")
     info_obj=b"<< /Title <FEFF"+info_title+b"> /Producer (Pillow raster proof + searchable CMYK PDF preflight) >>"
     objects=[(2,page_dict),(6,info_obj),(7,font_obj),(8,cid_obj),(9,cmap_obj),(11,stream_obj)]
     out=bytearray(data)
@@ -316,14 +335,14 @@ prev=im.resize((1200,1787),Image.Resampling.LANCZOS); pd=ImageDraw.Draw(prev)
 for fx in (300,600):
     x=round(fx*1200/900)
     for y in range(0,prev.height,18): pd.line((x,y,x,min(y+9,prev.height)),fill=(174,201,225),width=1)
-prev.save(OUT/"exhibition_trifold_900x1340_preview_v6.png",optimize=True)
-im.save(OUT/"exhibition_trifold_900x1340_150dpi_RGB_v6.png",format="PNG",dpi=(150,150),optimize=True)
+prev.save(OUT/"exhibition_trifold_900x1340_preview_v7.png",optimize=True)
+im.save(OUT/"exhibition_trifold_900x1340_150dpi_RGB_v7.png",format="PNG",dpi=(150,150),optimize=True)
 bleed_rgb=make_bleed(im,BLEED_PX)
 bleed_cmyk=bleed_rgb.convert("CMYK")
-bleed_cmyk.save(OUT/"exhibition_trifold_900x1340_150dpi_CMYK_v6.tif",format="TIFF",compression="tiff_lzw",dpi=(150,150))
-base_pdf=OUT/"_exhibition_board_v6_base.pdf"
+bleed_cmyk.save(OUT/"exhibition_trifold_900x1340_150dpi_CMYK_v7.tif",format="TIFF",compression="tiff_lzw",dpi=(150,150))
+base_pdf=OUT/"_exhibition_board_v7_base.pdf"
 bleed_cmyk.save(base_pdf,format="PDF",resolution=150,quality=95)
-for dest in (OUT/"exhibition_trifold_900x1340_150dpi_CMYK_v6.pdf",OUT/"exhibition_trifold_900x1340_150dpi_CMYK.pdf"):
+for dest in (OUT/"exhibition_trifold_900x1340_150dpi_CMYK_v7.pdf",OUT/"exhibition_trifold_900x1340_150dpi_CMYK.pdf"):
     preflight=update_pdf_boxes_and_text(base_pdf,dest,TEXT_LAYER,bleed_cmyk.size,DPI,BLEED_PX)
 base_pdf.unlink()
 print("done",im.size,"dpi",DPI,"bleed px",BLEED_PX,"fold/edge-safe text spans",text_count,"preflight",preflight)
