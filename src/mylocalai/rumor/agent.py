@@ -257,15 +257,18 @@ class RumorAgent:
     # ------------------------------------------------------------------ #
     def analyze(self, text: str,
                 cancel_check: Optional[Callable[[], bool]] = None,
-                state: Optional[AnalysisState] = None) -> Dict[str, Any]:
+                state: Optional[AnalysisState] = None,
+                domain_hints: Optional[List[str]] = None) -> Dict[str, Any]:
         """全链路分析。cancel_check（可选，§5.3 协作取消）：分析期间被轮询，命中即
         停止开算新组件并提前收尾——返回已完成组件的降级结论（mode="cancelled"）。
         不传时行为与无此参数时逐位一致。
 
         state（可选，编排层共享状态）：非 None 时复用调用方注入的 AnalysisState
         （claims/markers 等已算过的组件按 compute-once 不重算）；None 时自建状态，
-        行为逐位不变。注意：本方法仍会对 text 做 sanitize/截断——共享方的文本一致性
-        由调用方保证（应传入与本方法相同的规整/截断口径处理过的同一文本，见
+        行为逐位不变。domain_hints（可选，平台领域线程）只在自建 state 时装配，
+        共享 state 的领域提示由编排层负责，避免调用方覆盖共享状态。
+        注意：本方法仍会对 text 做 sanitize/截断——共享方的文本一致性由调用方保证
+        （应传入与本方法相同的规整/截断口径处理过的同一文本，见
         workflow.claim._prepare_text）。
         """
         t0 = time.perf_counter()
@@ -282,9 +285,15 @@ class RumorAgent:
             # 只在自建状态时生效——装配责任在共享状态的创建方，见 workflow.claim._state_funcs）。
             pass
         else:
-            state = AnalysisState(text, self.funcs,
-                                  on_component_done=self.on_component_done,
-                                  source_profile=self.source_profile)
+            state_kwargs = {
+                "on_component_done": self.on_component_done,
+                "source_profile": self.source_profile,
+            }
+            # None 表示未启用，省略可选关键字以保持旧构造路径逐位兼容；
+            # 空列表仍按显式传入值透传，交给 evidence 层按空提示处理。
+            if domain_hints is not None:
+                state_kwargs["domain_hints"] = domain_hints
+            state = AnalysisState(text, self.funcs, **state_kwargs)
         mode, agent_error = "agent", ""
         trace: Dict[str, Any] = {"tools_called": [], "llm_turns": 0, "final_text": ""}
 
